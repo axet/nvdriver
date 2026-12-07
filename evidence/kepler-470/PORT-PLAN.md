@@ -1,0 +1,264 @@
+# GK107M port plan — bringing Kepler up in `nvidia_rs`
+
+Status: **plan of record** (2026-12-07). Supersedes ad-hoc notes in
+[`REA.md`](REA.md) §"Open items"; those findings stay as evidence.
+Target: NVIDIA `nvidia_rs.ko` (clean-room Rust driver, 580.178.04 parity
+baseline) on the real `GK107M` card (`10de:0fe9`, GT 750M Mac Edition,
+`0000:01:00.0` on mbp113), REA-sourced from **470.256.02**
+(`nv-kernel.o_binary`, sha256 `d6451862…b1de`).
+
+The goal is *exact behavior*, not approximation: every register sequence,
+struct layout, status code and error ordering ported from 470 must be
+REA-verified before it is written, verified offline before it is run, and
+verified on silicon step by step (repo 7-step loop, `AGENTS.md` §1).
+
+---
+
+## 1. What already exists (proven, in tree)
+
+All uncommitted on the working tree; container builds pass
+`cargo fmt/clippy/test`, `make modules`, `tools/check_kernel_module.py`.
+
+| Piece | Where | State |
+|---|---|---|
+| `ArchFamily::Kepler` keyed on boot arch `0x0e` | `src/nvidia/src/gpu/chip_arch.rs` | done |
+| `ChipId::Gk104/Gk1107/Gk107` (impl `0x04/0x06/0x07`), `MmuVersion::Kepler` | `chip_arch.rs`, `legacy_hal.rs` | identity only |
+| `KEPLER_PROFILES` (3 entries) | `src/nvidia/src/gpu/legacy_hal_data.rs:225` | identity/class data from the 470 chip table |
+| `KEPLER_PRODUCTS` (22 `GK107M` IDs) + `is_kepler_device()` | `src/nvidia/src/hardware.rs` | admission ahead of the 580 legacy blacklist |
+| Dual probe gate: PCI ID **and** `(boot42 arch 0x0e, impl)` → `ArchFamily::Kepler` | `src/nvidia/kernel/gpu.rs:874` (`KernelGpu::prepare`) | done, admission test passes |
+| `KEPLER_INVENTORY` read-only diagnostic | `src/nvidia/kernel/adapter_start.rs:231` | captured in live probe #1 |
+| First-open refusal `-EOPNOTSUPP` before any BAR0 write | `adapter_start.rs:2320` (`boot_maxwell_pascal_pre_gsp_inner`), `rmapi_engine.rs:3676/5238` (`activate_legacy`), `firmware_pack.rs:79` (`request_legacy`) | intentional; removed incrementally per phase below |
+
+**Live probe #1** (`live-probe-1.log`, 2026-12-07) proved: insmod rc=0,
+nouveau unbind/bind clean, device nodes created, one `open()` returns
+errno 95 *before any write*, no hang, taint unchanged (`12801`), nouveau
+rebound, display intact. The read-only register inventory is the silicon
+baseline every later phase is checked against.
+
+## 2. What REA has established so far (470.256.02)
+
+All offsets are `.text`-relative vaddrs unless noted. Ghidra loads the same
+object at `objdump_vaddr + 0x16110e0` (verified: `_nv022908rm` objdump
+`0x44e3d0` ↔ Ghidra `0x1a5f4b0`).
+
+- **Chip identity**: GK107 → chip-table entry (file off `0xadd920`, 113×12 B)
+  → HAL index `0x11` = class 0, bit 17. Class-0 dispatch mask in both FB
+  HAL constructors is `1<<bit & 0x1ffb8000 != 0` (bit 17 ∈ mask).
+- **FB HAL constructor** `_nv003073rm` @ `0x884390` (27 916 B): for GK107
+  slot `0xdb8` ← `_nv030112rm`, which **decompiles to an empty no-op**;
+  slot `0x12e8` is **NULL**. So neither `_nv030509rm` (`0x100ce0`) nor
+  `_nv030508rm` (`0x1183a4`) is installed — consistent with silicon: both
+  registers read the unimplemented sentinel (`0xbadf1000`/`0xbadf1100`).
+  The GK107 FB size therefore comes from a path **not yet found**.
+- **Dead-code finding**: `_nv022908rm`/`_nv022909rm` (FBPA enable mask from
+  `0x22438`/`0x22554`/`0x2243c` + fuse `0xff00006e`, cached at `pDev+0xe58`)
+  are referenced *only* by `_nv003116rm` @ `0x8b1f30` (9 996 B), which
+  itself has **no callers and no pointer references anywhere in the object**
+  (verified via `readelf -rW` over all three rela sections plus a raw
+  4-byte scan; the only raw hits are `.symtab` entries). These functions
+  must **not** be ported as the Kepler sizing path; the live consumer of the
+  FBPA mask (if any) is still to be found.
+- **No immediate CSTATUS reads**: no code references `0x11020c`, `0x10f20c`,
+  `0x10020c`, `0x100200`, `0x10120c` as immediates. Kepler FB sizing is not
+  a Maxwell-style immediate-read sum (the 580 path
+  `_nv043986rm`/`_nv043987rm` in `src/nvidia/src/mmu/vram.rs` does **not**
+  carry over). Candidate cluster found but not yet decompiled:
+  `_nv029470rm` (≥11 references to `0x20c`).
+- **Silicon FB-size candidates** (probe #1 `[O]`): `0x10f20c` = `0x400`,
+  `0x11020c` = `0x400`; PTOP block `0x22430..0x2245c` = `1,2,2,2,4,3,4,0…`
+  (same offsets as the 580 Maxwell constants `MAXWELL_NUM_FBPS`/`NUM_FBPAS`
+  in `vram.rs`); `0x22554` = 0; `0x100c00..0x100c1c` = `fff00000,
+  11111311,11111111,11111111,00fecef0,badf1000,80800000,0`. The card is
+  2 GiB, so a decode of `0x400` per FBPA × 2 FBPAs = 2 GiB is the expected
+  outcome — but the 470 decode must be confirmed, not assumed.
+- **Falcon control** (pre-boot, `[O]`): PMU `0x10a100` = `0x20`, FECS
+  `0x409100` = `0x10`, GPCCS `0x41a100` = `0x10` — all implemented. SEC2
+  `0x87100` = `0xbadf1100` — **wrong base for GK107**; the 470 code
+  references `0x87000` in `_nv022998rm+0x18` and `_nv037334rm` (chip-gated
+  selection still to be traced).
+- **Classes present**: `0xa097` KEPLER_3D, `0xa0c0` KEPLER_COMPUTE_A,
+  `0xa06f` GPFIFO_A, `0xa06c` CHANNEL_GROUP_A, `0xa0b5` DMA_COPY_A,
+  `0xa140` INLINE_TO_MEMORY_B; display is EVO `v02_01` (base `0x917d`
+  core class), not NVDisplay.
+- **Toolchain**: local pyghidra works
+  (`GHIDRA_INSTALL_DIR=/workspace/.rea/ghidra-root/usr/share/ghidra`,
+  `JAVA_HOME=/workspace/.rea/jdk25/usr/lib/jvm/java-25-openjdk-amd64`,
+  `.rea/venv/bin/python`); helpers `.rea/batch_decomp.py` (multi-function
+  decompile → `/tmp/opencode/decomp/`), `.rea/xrefs.py` (needs analysis;
+  project opened with `analyze=False` has no xref tables),
+  `.rea/sym470.py` (objdump immediate/callee mapper). The ghidra MCP
+  server is down (ECONNREFUSED); retry opportunistically, pyghidra is the
+  fallback. Shared Ghidra project stays read-only.
+
+## 3. Method (binding for every phase)
+
+1. **REA first**: decompile/disassemble the exact 470 functions and their
+   callees; record struct offsets, bitmasks, error ordering, register
+   sequences in `REA.md` with `[A]/[D]/[E]` tags; silicon readings get `[O]`.
+2. **Implement faithfully** in the existing legacy-HAL structure
+   (`mmu_v1`, `pre_gsp_boot`, `fifo` reuse with Kepler parameters — the
+   decision of 2026-12-07), no placeholder stubs, no guessed constants.
+3. **Offline first**: unit/oracle tests using the probe-#1 register values
+   and synthetic 470 traces; `tools/check_*` where applicable. Nothing
+   touches silicon before this passes.
+4. **Live, incrementally**: each unlocked subsystem gets its own mbp113
+   probe round via `gists/kepler_live_probe.sh` (detached, `EXIT`-trap
+   cleanup, `hung_task_timeout_secs=120` + `hung_task_panic=1` +
+   `panic=30` + `panic_on_oops=1` safety net, restore on exit), one GPU,
+   bring-up levels via the `bringup=` module param, baseline read-only
+   inventory before/after. A timeout is a stop signal, never a retry.
+5. **Docs as you go**: `REA.md` (findings), `README.md` +
+   `docs/PARITY_AND_UNLOCKS.md` (status per unlocked subsystem), evidence
+   logs per probe round.
+
+Repo gates (must stay green between phases): `cargo fmt --all --check`,
+`cargo clippy --workspace --all-targets -- -D warnings`,
+`cargo test --workspace`, `make modules`,
+`tools/check_kernel_module.py` (+ `tests/kernel-module-gate`).
+`tools/validate_all.sh` cannot fully run in this container (host-specific
+scripts); run the runnable subset per phase and the full 36/36 on a host
+where it applies before any merge discussion.
+
+Machine safety (`AGENTS.md` §2) applies to geodd03; mbp113 follows the same
+rules: never sysfs-reset the GPU, never trace the stock driver, reboots are
+the user's decision, keep one root shell open during probes.
+
+---
+
+## Phase A — FB geometry and VRAM sizing (first unlock)
+
+**Goal**: `read_vram_bytes_for_family(Kepler, …)` returns the true size
+(`2 GiB` expected) from a 470-verified algorithm; offline-tested against
+probe-#1 values. No register writes yet.
+
+- **A1. Find the 470 sizing path** (REA):
+  - Decompile `_nv029470rm` (the `0x20c` cluster) and `_nv029425rm`,
+    `_nv029763rm`, `_nv030460rm` (other `0x20c` sites); identify which read
+    a per-FBPA window register on Kepler and what the `0x20c`-offset word is
+    (CSTATUS-equivalent? stride? broadcast vs per-FBPA?).
+  - Systematically extract every `_nv003073rm` FB-HAL slot GK107 gets:
+    evaluate the class-0/bit-17 path (`1<<17 & 0x1ffb8000`) for all ~150
+    `0x1ffb8000` sites in `/tmp/opencode/nv003073.c`; map each slot offset
+    to its handler; look for size/geometry handlers (compare with the 580
+    slot semantics already ported in `vram.rs`).
+  - Find the live consumer of the FBPA-enable concept on Kepler (the
+    `_nv022908/9` pair is dead code — do not port it): search for writers
+    of `pDev+0xe58`-equivalent fields or for the PTOP `0x22438/0x2243c`
+    readers that *are* referenced.
+  - Resolve `0x400` → bytes with the exact 470 shift/mask; cross-check
+    `0x22438`/`0x2243c` (=2) against the FBPA/FBP count used.
+  - Record everything in `REA.md` with function addresses.
+- **A2. Implement** `ArchFamily::Kepler` arm in
+  `src/nvidia/src/mmu/vram.rs` mirroring the verified algorithm (same
+  `valid`/`VRAM_BYTES_PLAUSIBLE` gating as other families; `0xbad…`
+  sentinels rejected).
+- **A3. Offline tests**: unit test fed with the probe-#1 inventory values
+  (expect 2 GiB); negative tests (`0xbadf…`, zero, all-ones, implausible
+  sum) must return `None`. Add the live values to the oracle fixture set.
+- **A4. Live probe #2** (read-only): enable sizing in the prepare path but
+  keep the first-open refusal; verify the computed size is logged and
+  equals 2 GiB on silicon. Exit: probe-#2 log in `evidence/kepler-470/`.
+
+## Phase B — Boot HAL port (pre-GSP, in 470 order)
+
+Each subsystem below is its own REA → implement → offline-test → live-verify
+cycle; the `-EOPNOTSUPP` refusals
+(`adapter_start.rs:2320`, `rmapi_engine.rs:3676/5238`,
+`firmware_pack.rs:79`) are removed **only** when the whole chain for that
+subsystem is ported and offline-tested. Order follows the 470 boot graph,
+not convenience:
+
+- **B1. PMC init**: clocks/strap/intr masks/boot scratch; REA the 470 PMC
+  init entry (find via `_nv003073rm`-sibling constructors and the device
+  construct path); live-check `0x200` PMC_ENABLE semantics.
+- **B2. PFB/FB init**: FBPA enable (Phase A result), per-FBPA init
+  sequence, memory size publish, MC/BB config. This is the largest and
+  riskiest phase — every write sequence REA'd from the exact 470 handler,
+  including error ordering and the assert paths (`_nv032177rm`-style
+  `0xe1a5f3a`-class error codes seen in the mask helpers).
+- **B3. SEC2**: find the real GK107 Falcon base (trace `_nv022998rm`/
+  `_nv037334rm` chip-gated selection around `0x87000` vs `0x87100`;
+  silicon says `0x87100` is unimplemented). Then the SEC2 boot sequence
+  (IMEM/SMEM/CTXSW loads, init pipeline). Kepler SEC2 also hosts the
+  copy-engine paths — coordinate with B7.
+- **B4. FECS/GPCCS**: bases confirmed implemented (`0x409100`/`0x41a100`);
+  REA the 470 signed-FW bundle handling and determine whether GK107 has ACR
+  at all (`legacy_hal.rs:193` notes ACR bundle selection unported; the repo
+  currently treats Kepler like GM10x/GM20x "ACR not supported" — verify
+  against 470 rather than assuming).
+- **B5. PMU/devinit**: `0x10a100` implemented; REA the Kepler PMU boot and
+  devinit sequence (470 names TBD), including any PMU firmware load.
+- **B6. GR**: context init, SW notify, runlist for `0xa097`/`0xa06f`/
+  `0xa06c`; REA the 470 GR init and channel-group setup.
+- **B7. FIFO/DMA/copy**: `0xa0b5` DMA copy, `0xa140` inline-to-memory;
+  engine count and class assignment (open item in `REA.md`).
+- **Firmware packs**: `LoadedPack::request_legacy` currently refuses
+  Kepler (`firmware_pack.rs:79`); the Kepler pack name is a reserved
+  identifier. Decide from B3/B4 REA whether Kepler needs a pack at all
+  (pre-GSP chips may boot from devinit/FW images differently) and port
+  extraction only if 470 does.
+
+Live verification per subsystem: extend `KEPLER_INVENTORY` with the
+subsystem's post-state registers, run probe rounds with `bringup=` levels,
+compare against the 470-derived expectations; any divergence → REA the
+failing handler and its caller before patching (root cause, never symptom).
+
+## Phase C — MMU and UVM
+
+- REA the 470 Kepler MMU format (page-table layout, invalidation/purge
+  sequences) and confirm or refute the current `MmuVersion::Kepler = 0`
+  placeholder and the "reuse `mmu_v1`" assumption (`legacy_hal.rs:218`).
+- Port the format behind the existing MMU HAL; offline-test against 470
+  traces (`tools/mock_gv100_diff.py`-style oracles where applicable).
+- UVM ioctls: parity-test open/map/unmap against recorded 470 behavior
+  once Phase B gives a working RM.
+
+## Phase D — Live unlock and CUDA smoke (mbp113)
+
+1. Probe rounds per Phase B subsystem (one GPU, safety net, baseline
+   before/after, `EXIT`-trap cleanup, nouveau rebound afterwards).
+2. Once RM ioctls answer: `nvidia-smi`-equivalent device query through our
+   rmapi node, then CUDA smoke (device query, alloc/free, H2D/D2H/D2D,
+   kernel launch) if/when userspace can talk to `nvidia_rs` on mbp113.
+3. Every transcript and register dump saved under `evidence/kepler-470/`
+   with `[O]` tags; `REA.md` updated with divergences and fixes.
+4. Stop conditions: any hang → report to user, hand over
+   `tools/emergency_reboot.sh --confirm` procedure (do not run it
+   unasked); any `D`-state task or new taint bit → stop GPU work, health
+   check first.
+
+## Phase E — Stretch (explicitly out of near-term scope)
+
+- Display/KMS/Wayland on Kepler: needs boot HAL + EVO display classes
+  (`v02_01`, `0x917d` family) + KMS + userspace. Panel stays on nouveau;
+  not attempted until Phases A–D are done and the user wants it.
+- GK104/GK106/GK108 bring-up: identity is admitted; boot HAL is
+  GK107-first, then re-validated per chip via the same gates.
+- NVDEC/NVENC class assignment confirmation (open item in `REA.md`).
+
+## Risks and known traps
+
+- **Sentinel semantics**: `0xbadf1000`/`0xbad0011f`/`0xbadf1100` are
+  "register not implemented", never data. Any ported algorithm must reject
+  them (the `valid`/`0xbad` filters in `vram.rs` are the pattern).
+- **Dead code in 470**: the `_nv003116rm`/`_nv022908/9` finding shows the
+  blob contains unreferenced paths. Never port a function just because it
+  looks relevant — confirm a live reference chain first.
+- **580 bias**: anything sourced from the 580 binary (e.g. the Maxwell
+  CSTATUS-sum constants) must be re-verified against 470 for Kepler; the
+  repo's `MAXWELL_FBPA_CSTATUS = 0x11020c` convention is *not* evidence
+  for Kepler until 470 says so.
+- **Object-file artifacts**: relocation offsets in `readelf -rW` are
+  section vaddrs; calls/stores of local functions appear as
+  `R_X86_64_32S` on immediate fields inside `.text` (e.g.
+  `movq $imm32, 0x4d0(%rdi)`), and "no references" conclusions need the
+  raw-byte scan as a second check.
+- **Hardware safety**: no sysfs reset/remove, no `setpci` bridge resets, no
+  mmiotrace of the stock driver, no rebind back to stock `nvidia.ko` after
+  `nvidia_rs`/`vfio-pci` touched a GPU, reboots are the user's call.
+
+## Progress log
+
+- 2026-12-07: identity plumbing + probe #1 done (this plan written).
+  Phase A started: FB HAL slot extraction, `_nv029470rm` cluster and the
+  dead-code finding recorded in §2.
