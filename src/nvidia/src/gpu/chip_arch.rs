@@ -73,6 +73,10 @@ impl BootId {
 /// GPU architecture families supported by `nvdriver` (Maxwell–Blackwell + 620.70.06 Rubin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchFamily {
+    /// Kepler (`GK10x`, `PMC_BOOT_42` arch `0x0e`). Out of the 580.178.04
+    /// baseline; identity/class data is sourced from 470.256.02 (the last
+    /// branch that supports Kepler). The pre-GSP HAL is not yet ported.
+    Kepler,
     Maxwell1,
     Maxwell2,
     Pascal,
@@ -88,9 +92,10 @@ pub enum ArchFamily {
 }
 
 impl ArchFamily {
-    /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x11..=0x1c`) to its family.
+    /// Maps the 6-bit `PMC_BOOT_42` architecture field (`0x0e`, `0x11..=0x1c`) to its family.
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0e => Some(Self::Kepler),
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
             0x13 => Some(Self::Pascal),
@@ -109,17 +114,17 @@ impl ArchFamily {
     /// GMMU page-table format version for this architecture family.
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
-            Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
+            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
             Self::Pascal | Self::Volta | Self::Turing | Self::Ampere | Self::Ada => MmuFormat::Ver2,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin => MmuFormat::Ver3,
         }
     }
 
-    /// Returns `true` for pre-GSP architectures (Maxwell, Pascal, Volta).
+    /// Returns `true` for pre-GSP architectures (Kepler, Maxwell, Pascal, Volta).
     pub const fn is_pre_gsp(self) -> bool {
         matches!(
             self,
-            Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
         )
     }
 
@@ -186,7 +191,17 @@ pub const fn is_gpfifo_class(class_id: u16) -> bool {
 pub const fn is_copy_engine_class(class_id: u16) -> bool {
     matches!(
         class_id,
-        0xb0b5 | 0xc0b5 | 0xc1b5 | 0xc3b5 | 0xc5b5 | 0xc6b5 | 0xc7b5 | 0xc8b5 | 0xc9b5 | 0xcab5
+        0xa0b5
+            | 0xb0b5
+            | 0xc0b5
+            | 0xc1b5
+            | 0xc3b5
+            | 0xc5b5
+            | 0xc6b5
+            | 0xc7b5
+            | 0xc8b5
+            | 0xc9b5
+            | 0xcab5
     )
 }
 
@@ -215,6 +230,10 @@ impl PrimaryClasses {
 /// firmware and physical qualification policies remain unchanged.
 pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
     match (family, boot42_impl) {
+        // Kepler (`GK10x`): KEPLER_COMPUTE_A / KEPLER_3D / KEPLER_CHANNEL_GPFIFO_A /
+        // KEPLER_DMA_COPY_A. `_nv023851rm` starts with the default 3D class
+        // `0xa097` before scanning its 20 x 0x18 per-chip table.
+        (ArchFamily::Kepler, _) => PrimaryClasses::new(0xa0c0, 0xa097, 0xa06f, 0xa0b5),
         (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
         (ArchFamily::Pascal, 0) => PrimaryClasses::new(0xc0c0, 0xc097, 0xc06f, 0xc0b5),
@@ -248,7 +267,9 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let classes = primary_classes(family, boot42_impl);
     let usermode_class = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => None,
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+            None
+        }
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -591,5 +612,43 @@ mod tests {
         assert_eq!(t264.mmu_format, MmuFormat::Ver3);
         assert!(!t264.gsp_default);
         assert!(tegra_soc_profile_for_boot0(0x0000_0000).is_none());
+    }
+
+    #[test]
+    fn kepler_gk107_identity_resolves_from_470_chip_table() {
+        // 470.256.02 chip table: HAL index 0x11 => (arch, impl) = (0x0e, 0x07).
+        let boot42 = (0x0e << 24) | (0x07 << 20);
+        let id = BootId::from_pmc_boot(0x0e00_0011, boot42);
+        assert_eq!(id.boot42_arch(), 0x0e);
+        assert_eq!(id.implementation, 0x07);
+        assert_eq!(id.arch_family(), Some(ArchFamily::Kepler));
+        assert!(ArchFamily::Kepler.is_pre_gsp());
+        assert!(!ArchFamily::Kepler.uses_gsp_rm());
+        assert_eq!(ArchFamily::Kepler.mmu_format(), MmuFormat::Ver1);
+
+        let prof = profile_for(0x0e, 0x07).expect("GK107 must resolve");
+        assert_eq!(prof.family, ArchFamily::Kepler);
+        assert_eq!(prof.three_d_class, 0xa097);
+        assert_eq!(prof.compute_class, 0xa0c0);
+        assert_eq!(prof.channel_class, 0xa06f);
+        assert_eq!(prof.copy_engine_class, 0xa0b5);
+        assert_eq!(prof.usermode_class, None);
+        assert!(is_gpfifo_class(prof.channel_class));
+        assert!(is_copy_engine_class(prof.copy_engine_class));
+        // 580.178.04 `_nv031458rm` supports GSP only above arch 0x15, so a
+        // Kepler tuple never carries GSP firmware metadata.
+        assert!(!prof.gsp_supported);
+        assert!(!prof.gsp_default);
+        assert_eq!(prof.gsp_firmware, None);
+
+        assert_eq!(
+            arch_classes(ArchFamily::Kepler, 0x07),
+            (0xa0c0, 0xa097, 0xa06f, 0xa0b5)
+        );
+        // Only the three arch-0x0e Kepler parts are identity-known; arch 0x0f
+        // (GK110/GK208) was not part of this bring-up.
+        assert!(profile_for(0x0e, 0x04).is_some());
+        assert!(profile_for(0x0e, 0x06).is_some());
+        assert!(profile_for(0x0f, 0x00).is_none());
     }
 }

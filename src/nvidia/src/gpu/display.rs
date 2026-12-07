@@ -54,6 +54,27 @@ impl DisplayProfile {
     /// `nv-kernel.o_binary` `.rodata` per-chip `class_db` tables (`ENGINE_KERNEL_DISPLAY`).
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
+            // Kepler uses the EVO display path. The channel classes below are
+            // REA-confirmed from 470.256.02 `_nv028833rm`; the display/EVO
+            // user classes (`disp_class`, `sf_user_class`, `capabilities_class`)
+            // and head/SOR limits are not yet traced, so `disp_class == 0`
+            // keeps `is_supported()` false. The Kepler boot path is refused
+            // before display initialization.
+            ArchFamily::Kepler => Self {
+                family,
+                disp_class: 0,
+                sf_user_class: 0,
+                capabilities_class: 0,
+                core_channel_class: 0x917d,
+                window_channel_class: 0x927c,
+                window_imm_channel_class: 0x917b,
+                cursor_channel_class: 0x917a,
+                overlay_channel_class: 0x917e,
+                max_heads: 0,
+                max_sors: 0,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             ArchFamily::Maxwell1 => Self {
                 family,
                 disp_class: 0x9470,
@@ -232,11 +253,19 @@ impl DisplayProfile {
         }
     }
 
+    /// `false` when this family's display class table is not yet ported
+    /// (currently only Kepler). Callers must refuse display init rather than
+    /// program a zero class.
+    pub const fn is_supported(&self) -> bool {
+        self.disp_class != 0
+    }
+
     /// Returns the BAR0 offset of `NV_FUSE_STATUS_OPT_DISPLAY` for `family`:
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Maxwell1
+            ArchFamily::Kepler
+            | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal
             | ArchFamily::Volta
@@ -347,6 +376,16 @@ pub struct MediaEngineProfile {
 impl MediaEngineProfile {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            // Kepler media class IDs are not yet REA-confirmed from 470.256.02;
+            // `nvdec_class == 0` is the explicit "not ported" sentinel and the
+            // Kepler boot path is refused before media engine init.
+            (ArchFamily::Kepler, _) => Self {
+                family,
+                nvdec_class: 0,
+                nvenc_class: None,
+                nvjpg_class: None,
+                ofa_class: None,
+            },
             (ArchFamily::Maxwell1, _) => Self {
                 family,
                 nvdec_class: 0xb0b0,
@@ -441,6 +480,12 @@ impl MediaEngineProfile {
                 ofa_class: Some(0xd1fa),
             },
         }
+    }
+
+    /// `false` when this family's media class table is not yet ported
+    /// (currently only Kepler). Callers must not program a zero NVDEC class.
+    pub const fn is_supported(&self) -> bool {
+        self.nvdec_class != 0
     }
 }
 

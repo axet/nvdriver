@@ -210,6 +210,9 @@ pub fn read_vram_bytes_for_family(
     use crate::gpu::chip_arch::ArchFamily;
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match family {
+        // Kepler's `0x100ce0` / `0x1183a4` geometry HAL selection is not yet
+        // REA-ported from 470.256.02; do not guess a sizing path.
+        ArchFamily::Kepler => return None,
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
             // 0x100ce0 fallback rather than fail the final range check.

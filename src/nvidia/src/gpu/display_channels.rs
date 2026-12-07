@@ -254,7 +254,10 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
+        // Kepler GK10x shares the EVO (`dispAllocChannel_v02_01`) display path
+        // with Maxwell/Pascal; 470.256.02 `.text` contains only the EVO variant
+        // for these parts (not `dispAllocChannel_v03_00` NVDisplay).
+        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
             regs::NV_UDISP_EVO_SFUSER_BASE
         }
         ArchFamily::Volta

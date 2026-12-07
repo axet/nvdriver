@@ -3685,6 +3685,11 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
+        if profile.id.is_kepler() {
+            // Kepler runtime HAL is not ported; never map it onto Pascal v2
+            // semantics (which would program the wrong MMU/USERD path).
+            return Err(-95);
+        }
         self.gpu_id = gpu_id;
         self.pci = pci;
         self.arch_mode = if profile.id.is_maxwell() {

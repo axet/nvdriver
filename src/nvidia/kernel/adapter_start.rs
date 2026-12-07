@@ -207,10 +207,62 @@ static INVENTORY: [(u32, u32); 23] = [
     (0x0041_a240, 1),
 ];
 
+/// Read-only Kepler (`GK10x`) registers logged when `hardware_inventory=1`.
+///
+/// The list exists to settle 470.256.02 REA questions against real silicon
+/// before any Kepler write path is enabled: identity, PTOP topology and FB
+/// partition masks (`0x22438` FBP count, `0x22554` FBPA override bitmap,
+/// `0x2243c`/`0x22450`/`0x22458` scalars read by the 470 `_nv03026xrm`
+/// helpers), the candidate local-memory-size words (`0x100ce0` family used by
+/// `_nv030509rm`, `0x11020c` per-FBP `CSTATUS` as in `gf100_ram_probe_fbpa_amount`,
+/// `0x1183a4` from `_nv030508rm`), PTIMER, and the Falcon control registers of
+/// the engines Kepler boot needs (`PMU` `0x10a000`, `FECS` `0x409000`,
+/// `GPCCS` `0x41a000`, `SEC2` `0x87000`). Every access is a single read.
+///
+/// Live GK107 result (2026-12-07, `evidence/kepler-470/live-probe-1.log`):
+/// `0x100ce0` and `0x1183a4` read back the NVIDIA "not implemented"
+/// signature (`0xbadf1000` / `0xbadf1100`), confirming the 470 HAL does not
+/// size GK107 VRAM through `_nv030509rm`/`_nv030508rm`. `0xa8..0xb4` and
+/// `0x21c00..0x21c1c` likewise return `0x0bad0011f`/`0xbadf1000`, so those
+/// Maxwell-derived offsets do not exist on Kepler. `0xa8` is not
+/// `PMC_BOOT_42`; that register is `0xa00` and did read real identity.
+static KEPLER_INVENTORY: [(u32, u32); 16] = [
+    (0x0000_0000, 2),   // PMC_BOOT_0/1
+    (0x0000_00a8, 4),   // 0xa8 block (not PMC_BOOT_42): unimplemented on GK107
+    (0x0000_0200, 1),   // PMC_ENABLE
+    (0x0002_2430, 12),  // PTOP scalar topology block (0x22438 FBP count, 0x2243c ...)
+    (0x0002_2540, 8),   // PTOP 0x22548 / 0x22554 (FBPA override bitmap)
+    (0x0002_1c00, 8),   // fuse block near 0x21c14 (Maxwell-only; unimplemented on GK107)
+    (0x0010_0c00, 8),   // NV_PFB_CSTATUS/geometry candidates
+    (0x0010_0ce0, 1),   // 470 `_nv030509rm` word (unimplemented on GK107)
+    (0x0010_f20c, 1),   // Maxwell broadcast FBPA CSTATUS
+    (0x0011_020c, 4),   // FBPA0 CSTATUS + following words (not per-FBPA stride)
+    (0x0011_83a4, 1),   // 470 `_nv030508rm` word (unimplemented on GK107)
+    (0x0000_9400, 4),   // PTIMER
+    (0x0010_a100, 1),   // PMU FALCON_CPUCTL
+    (0x0008_7100, 1),   // SEC2 FALCON_CPUCTL (unimplemented at this GK107 offset)
+    (0x0040_9100, 1),   // FECS FALCON_CPUCTL
+    (0x0041_a100, 1),   // GPCCS FALCON_CPUCTL
+];
+
 /// Diagnostic only. It performs no writes and is not part of initialization.
 fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
     let mut guard = unsafe { lease.lock_register_io() }?;
     for &(first, count) in INVENTORY.iter() {
+        for index in 0..count {
+            let offset = first + index * 4;
+            let value = guard.read(offset)?;
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    Ok(())
+}
+
+/// Diagnostic only: Kepler has no 580-era inventory table, so read the words
+/// the 470.256.02 REA still needs to resolve. No write is made.
+fn log_kepler_inventory(lease: &GpuLease) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    for &(first, count) in KEPLER_INVENTORY.iter() {
         for index in 0..count {
             let offset = first + index * 4;
             let value = guard.read(offset)?;
@@ -2320,6 +2372,20 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     runtime: bool,
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
+
+    // Kepler is recognized (identity, classes, admission) but its 470.256.02
+    // pre-GSP HAL — devinit, MMU format, FIFO/runlist, GR/FECS/PMU/ACR and the
+    // signed firmware bundles — is not yet ported. Refuse before touching BAR0,
+    // requesting firmware, or consuming any profile capability field.
+    if profile.id.is_kepler() {
+        // Read-only diagnostic: the 470.256.02 HAL has no 580-era inventory, so
+        // this settles the topology/memory-size/Falcon register questions the
+        // REA still has to answer before any Kepler write path is enabled.
+        if unsafe { nv_rs_hardware_inventory() } {
+            log_kepler_inventory(lease)?;
+        }
+        return Err(-95);
+    }
 
     let pci = lease.pci_token();
     unsafe {

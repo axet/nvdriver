@@ -328,6 +328,10 @@ const _: () = {
 ///   and `BLACKWELL_COMPUTE_B` (`0xcec0`).
 pub const fn arch_uvm_classes(family: ArchFamily) -> (u32, u32, u32, u32) {
     match family {
+        // Kepler `KEPLER_CHANNEL_GPFIFO_A` / `KEPLER_DMA_COPY_A` / `KEPLER_COMPUTE_A`.
+        // UVM for Kepler is not yet ported from 470.256.02, so this is a class
+        // identity only (no engine count / subcontext semantics claimed).
+        ArchFamily::Kepler => (0xa06f, 0xa0b5, 0xa0c0, 0),
         ArchFamily::Maxwell1 => (0xa16f, 0xb0b5, 0xb0c0, 0),
         ArchFamily::Maxwell2 => (0xb06f, 0xb0b5, 0xb1c0, 0),
         ArchFamily::Pascal => (0xc06f, 0xc0b5, 0xc0c0, 0),
