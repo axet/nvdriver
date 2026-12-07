@@ -45,25 +45,38 @@ object at `objdump_vaddr + 0x16110e0` (verified: `_nv022908rm` objdump
   → HAL index `0x11` = class 0, bit 17. Class-0 dispatch mask in both FB
   HAL constructors is `1<<bit & 0x1ffb8000 != 0` (bit 17 ∈ mask).
 - **FB HAL constructor** `_nv003073rm` @ `0x884390` (27 916 B): for GK107
-  slot `0xdb8` ← `_nv030112rm`, which **decompiles to an empty no-op**;
-  slot `0x12e8` is **NULL**. So neither `_nv030509rm` (`0x100ce0`) nor
-  `_nv030508rm` (`0x1183a4`) is installed — consistent with silicon: both
-  registers read the unimplemented sentinel (`0xbadf1000`/`0xbadf1100`).
-  The GK107 FB size therefore comes from a path **not yet found**.
-- **Dead-code finding**: `_nv022908rm`/`_nv022909rm` (FBPA enable mask from
-  `0x22438`/`0x22554`/`0x2243c` + fuse `0xff00006e`, cached at `pDev+0xe58`)
-  are referenced *only* by `_nv003116rm` @ `0x8b1f30` (9 996 B), which
-  itself has **no callers and no pointer references anywhere in the object**
-  (verified via `readelf -rW` over all three rela sections plus a raw
-  4-byte scan; the only raw hits are `.symtab` entries). These functions
-  must **not** be ported as the Kepler sizing path; the live consumer of the
-  FBPA mask (if any) is still to be found.
-- **No immediate CSTATUS reads**: no code references `0x11020c`, `0x10f20c`,
-  `0x10020c`, `0x100200`, `0x10120c` as immediates. Kepler FB sizing is not
-  a Maxwell-style immediate-read sum (the 580 path
-  `_nv043986rm`/`_nv043987rm` in `src/nvidia/src/mmu/vram.rs` does **not**
-  carry over). Candidate cluster found but not yet decompiled:
-  `_nv029470rm` (≥11 references to `0x20c`).
+  (class-0 / bit-17) slot `0xdb8` ← `_nv030112rm` (empty `repz ret` no-op),
+  slot `0x12e0` ← `_nv030599rm` @ `0x882940` and slot `0x12e8` ←
+  `_nv030507rm` @ `0x882950`, both 6-byte `mov $0x56,%eax; ret`
+  (`NV_ERR_NOT_SUPPORTED`) stubs. (An earlier revision recorded `0x12e8` as
+  NULL; disassembly corrects that.) So neither `_nv030509rm` (`0x100ce0`) nor
+  `_nv030508rm` (`0x1183a4`) — installed only on the class-1 path — runs for
+  GK107, consistent with silicon: both registers read the unimplemented
+  sentinel (`0xbadf1000`/`0xbadf1100`).
+- **Dead-code finding (triple-confirmed)**: the CSTATUS-summing family
+  `_nv003072/74/75/76/79rm`, `_nv003116rm` @ `0x8b1f30`, `_nv003143rm` and
+  their callee trees (`_nv029763rm`, `_nv029470/425rm`, `_nv030952rm`,
+  `_nv022908/9rm`, `_nv025365rm`, `_nv023896rm`, `_nv024939rm`,
+  `_nv025363/64rm`) all have **0 in-edges** under the corrected name-keyed
+  reachability model (`gists/kepler_liveness.py`; 16095/38815 FUNC reachable,
+  supersedes `.rea/liveness.py`). The four leading `_nv003074-077rm` "calls"
+  at the top of `_nv003073rm`'s decompile are Ghidra mislabels (rel32=0).
+  None of these may be ported as the Kepler sizing path.
+- **No CSTATUS reads exist at all** (decisive): the immediates `0x10020c`,
+  `0x10f20c`, `0x11020c`, `0x11120c` have **zero** references in `.text`,
+  live or dead (`gists/kepler_live_size_readers.py` streams the full objdump and
+  attributes each hit). Kepler FB sizing is not a Maxwell-style
+  immediate-read sum (the 580 path `_nv043986rm`/`_nv043987rm` in
+  `src/nvidia/src/mmu/vram.rs` does **not** carry over). The apparent
+  "live `0x20c` readers" `_nv038610rm`/`_nv038609rm` are display/EDID
+  functions (false positive: `0x20c` is a struct field, constants `0xed4`/
+  `0x1a286` are display timings). The live `0x100ce0`/`0x100800` readers
+  (`_nv031115rm`, `_nv030055rm`) only *configure* those registers, and the
+  chip table (`0xadd920`, `{class, impl, 0}` rows) has no size field.
+  **Conclusion: 470 has no register/table sizing path for GK107** — see
+  [`REA.md`](REA.md) "Phase A1 resolution". The size must come from
+  devinit/VBIOS (non-register) or the hardware-exposed `CSTATUS` (probe #1:
+  `0x400`/partition). Decision point for Phase A below.
 - **Silicon FB-size candidates** (probe #1 `[O]`): `0x10f20c` = `0x400`,
   `0x11020c` = `0x400`; PTOP block `0x22430..0x2245c` = `1,2,2,2,4,3,4,0…`
   (same offsets as the 580 Maxwell constants `MAXWELL_NUM_FBPS`/`NUM_FBPAS`
@@ -131,23 +144,28 @@ the user's decision, keep one root shell open during probes.
 (`2 GiB` expected) from a 470-verified algorithm; offline-tested against
 probe-#1 values. No register writes yet.
 
-- **A1. Find the 470 sizing path** (REA):
-  - Decompile `_nv029470rm` (the `0x20c` cluster) and `_nv029425rm`,
-    `_nv029763rm`, `_nv030460rm` (other `0x20c` sites); identify which read
-    a per-FBPA window register on Kepler and what the `0x20c`-offset word is
-    (CSTATUS-equivalent? stride? broadcast vs per-FBPA?).
-  - Systematically extract every `_nv003073rm` FB-HAL slot GK107 gets:
-    evaluate the class-0/bit-17 path (`1<<17 & 0x1ffb8000`) for all ~150
-    `0x1ffb8000` sites in `/tmp/opencode/nv003073.c`; map each slot offset
-    to its handler; look for size/geometry handlers (compare with the 580
-    slot semantics already ported in `vram.rs`).
-  - Find the live consumer of the FBPA-enable concept on Kepler (the
-    `_nv022908/9` pair is dead code — do not port it): search for writers
-    of `pDev+0xe58`-equivalent fields or for the PTOP `0x22438/0x2243c`
-    readers that *are* referenced.
-  - Resolve `0x400` → bytes with the exact 470 shift/mask; cross-check
-    `0x22438`/`0x2243c` (=2) against the FBPA/FBP count used.
-  - Record everything in `REA.md` with function addresses.
+- **A1. Find the 470 sizing path** (REA) — **search complete 2026-12-07,
+  negative result**: 470.256.02 has **no live register/table sizing path for
+  GK107**. Eliminated (full evidence + addresses in [`REA.md`](REA.md)
+  "Phase A1 resolution"): the FB-HAL size slots are `0x56` stubs
+  (`_nv030599rm`/`_nv030507rm`); the CSTATUS-summing family is dead (0
+  in-edges); the absolute CSTATUS offsets have zero references; the live
+  `0x100ce0`/`0x100800` readers only configure; the "live `0x20c`" pair is
+  display/EDID; the chip table has no size field. 470's size must come from
+  devinit/VBIOS (non-register) or from the hardware-exposed `CSTATUS`
+  (probe #1: `0x400`/partition × 2). **Decision required** before A2:
+  - **(a) exact devinit/VBIOS parity** — REA the 470 devinit/VBIOS
+    memory-size publish path. Highest fidelity, but devinit is an opaque
+    per-chip blob and the source is not a register read; high effort,
+    uncertain extractability, and our clean-room driver has no VBIOS to parse
+    the same way.
+  - **(b) hardware-verified `CSTATUS` arm** — size GK107 from the per-FBPA
+    `CSTATUS` sum the silicon already reports (`0x400` MiB/partition). Matches
+    470's *effective* size, not a 470 register sequence; must not reuse the
+    Maxwell fuse-based enable mask (the `0x21c00` fuse block is absent on
+    GK107), so the FBPA-enable source + per-FBPA stride need REA/live
+    confirmation (probe #2 dumps `0x11120c`).
+  Record the chosen rationale in `REA.md` before implementing.
 - **A2. Implement** `ArchFamily::Kepler` arm in
   `src/nvidia/src/mmu/vram.rs` mirroring the verified algorithm (same
   `valid`/`VRAM_BYTES_PLAUSIBLE` gating as other families; `0xbad…`
@@ -262,3 +280,12 @@ failing handler and its caller before patching (root cause, never symptom).
 - 2026-12-07: identity plumbing + probe #1 done (this plan written).
   Phase A started: FB HAL slot extraction, `_nv029470rm` cluster and the
   dead-code finding recorded in §2.
+- 2026-12-07 (later): **A1 search complete — negative result.** Corrected
+  liveness model (`gists/kepler_liveness.py`, name-keyed; 16095/38815 reachable)
+  triple-confirmed the CSTATUS-summing family dead; `gists/kepler_live_size_readers.py`
+  proved zero references to all absolute CSTATUS offsets. FB-HAL size slots
+  corrected to `0x56` stubs (`_nv030599rm`/`_nv030507rm`, not NULL); the
+  "live `0x20c`" lead (`_nv038610rm`/`_nv038609rm`) is display/EDID; chip
+  table has no size field. 470 has no register/table GK107 sizing path —
+  size is devinit/VBIOS-published or hardware-`CSTATUS`. Decision point
+  (a)/(b) recorded in Phase A1; awaiting direction before A2.
