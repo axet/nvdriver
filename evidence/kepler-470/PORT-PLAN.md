@@ -201,6 +201,20 @@ not convenience:
 - **B1. PMC init**: clocks/strap/intr masks/boot scratch; REA the 470 PMC
   init entry (find via `_nv003073rm`-sibling constructors and the device
   construct path); live-check `0x200` PMC_ENABLE semantics.
+  *Progress 2026-12-08:* the dedicated PMC/INTR HAL cluster (`_nv003108/3109rm`)
+  is DEAD in 470; all live PMC access is thunk-idiom (vtable dispatch), no direct
+  BAR0 writes. The slot-0x13d8 tree (`_nv003093rm`) installs per-chip
+  interrupt-setup handlers, **but GK107 (w10=0x11, w14=14) installs none of them**
+  (rigorous guard enumeration — `REA.md` B1.3). Chipinfo words now fully mapped
+  (`_nv002949rm`/`_nv003185rm`/`_nv003188rm`). Boot chain mapped
+  `rm_init_adapter`→`_nv000712rm`→`_nv000711rm`→`_nv011947rm`; `_nv000712rm` is
+  memory-region setup (NOT PMC init) and `_nv011947rm` is a **read-only** PMC
+  discovery orchestrator (pure vtable dispatch). `func_0x0206d600` resolved as a
+  Ghidra artifact (indirect `__x86_indirect_thunk_rax` dispatch). The 0x143xxxx
+  "HAL table" is a record table via accessor stubs (`_nv003439rm` is a record
+  walker); ctor lineage corrected (`_nv003273rm`→`_nv003545rm`). Remaining B1:
+  identify GK107's HAL row + the class-0xc PMC handlers it installs, and pin the
+  concrete BAR0 write primitive. See `REA.md` B1.1–B1.9.
 - **B2. PFB/FB init**: FBPA enable (Phase A result), per-FBPA init
   sequence, memory size publish, MC/BB config. This is the largest and
   riskiest phase — every write sequence REA'd from the exact 470 handler,
