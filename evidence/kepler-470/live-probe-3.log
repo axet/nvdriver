@@ -1,0 +1,148 @@
+================ 2026-12-08T07:20:02+03:00 start ================
+--- preflight ---
+taint=12801
+driver: nouveau
+active
+inactive
+no graphical processes
+--- safety net ---
+set hung_task_timeout_secs=120
+set hung_task_panic=1
+set panic=30
+set panic_on_oops=1
+--- insmod 2026-12-08T07:20:02+03:00 ---
+insmod rc=0
+crw-rw-rw- 1 root root 10, 262 Dec  8 07:20 /dev/nvidia-rs-rmapi-ctl
+crw-rw-rw- 1 root root 10, 263 Dec  8 07:20 /dev/nvidia-rs-uvm
+--- unbind nouveau 2026-12-08T07:20:02+03:00 ---
+unbind rc=0
+driver now: driver
+--- bind nvidia_rs 2026-12-08T07:20:02+03:00 ---
+bind rc=0
+driver now: nvidia_rs
+--- first open, expect errno 95 2026-12-08T07:20:02+03:00 ---
+open errno=95 (ENOTSUP: Operation not supported)
+open rc=0
+--- dmesg since marker ---
+[ 3050.570680] KEPLER-LIVE3-1796703602
+[ 3050.622295] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=0)
+[ 3050.716953] Console: switching to colour dummy device 80x25
+[ 3050.765121] vga_switcheroo: disabled
+[ 3050.770629] nvidia_rs 0000:01:00.0: Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)
+[ 3050.784762] nvidia_rs: open-trace: glue-enter
+[ 3050.784769] nvidia_rs 0000:01:00.0: bringup note 4c4700f0 00000002
+[ 3050.784773] nvidia_rs 0000:01:00.0: bringup note 4c4700f0 00000003
+[ 3050.784775] nvidia_rs 0000:01:00.0: bringup note 4c4700f0 00000004
+[ 3050.784776] nvidia_rs 0000:01:00.0: bringup note 4c4700f0 00000005
+[ 3050.784787] nvidia_rs 0000:01:00.0: inventory 000000 0e7290a2
+[ 3050.784790] nvidia_rs 0000:01:00.0: inventory 000004 00000000
+[ 3050.785266] nvidia_rs 0000:01:00.0: inventory 0000a8 bad0011f
+[ 3050.785742] nvidia_rs 0000:01:00.0: inventory 0000ac bad0011f
+[ 3050.786218] nvidia_rs 0000:01:00.0: inventory 0000b0 bad0011f
+[ 3050.786694] nvidia_rs 0000:01:00.0: inventory 0000b4 bad0011f
+[ 3050.786696] nvidia_rs 0000:01:00.0: inventory 000200 fc37b1ff
+[ 3050.786700] nvidia_rs 0000:01:00.0: inventory 022430 00000001
+[ 3050.786704] nvidia_rs 0000:01:00.0: inventory 022434 00000002
+[ 3050.786708] nvidia_rs 0000:01:00.0: inventory 022438 00000002
+[ 3050.786711] nvidia_rs 0000:01:00.0: inventory 02243c 00000002
+[ 3050.786715] nvidia_rs 0000:01:00.0: inventory 022440 00000004
+[ 3050.786718] nvidia_rs 0000:01:00.0: inventory 022444 00000003
+[ 3050.786722] nvidia_rs 0000:01:00.0: inventory 022448 00000004
+[ 3050.786725] nvidia_rs 0000:01:00.0: inventory 02244c 00000000
+[ 3050.786729] nvidia_rs 0000:01:00.0: inventory 022450 00000000
+[ 3050.786733] nvidia_rs 0000:01:00.0: inventory 022454 00000000
+[ 3050.786736] nvidia_rs 0000:01:00.0: inventory 022458 00000000
+[ 3050.786740] nvidia_rs 0000:01:00.0: inventory 02245c 00000000
+[ 3050.786743] nvidia_rs 0000:01:00.0: inventory 022540 00000000
+[ 3050.786747] nvidia_rs 0000:01:00.0: inventory 022544 00000000
+[ 3050.786751] nvidia_rs 0000:01:00.0: inventory 022548 00000000
+[ 3050.786754] nvidia_rs 0000:01:00.0: inventory 02254c 00000000
+[ 3050.786758] nvidia_rs 0000:01:00.0: inventory 022550 00000000
+[ 3050.786761] nvidia_rs 0000:01:00.0: inventory 022554 00000000
+[ 3050.786765] nvidia_rs 0000:01:00.0: inventory 022558 00000000
+[ 3050.786768] nvidia_rs 0000:01:00.0: inventory 02255c 00000000
+[ 3050.786774] nvidia_rs 0000:01:00.0: inventory 021c00 badf1000
+[ 3050.786780] nvidia_rs 0000:01:00.0: inventory 021c04 badf1000
+[ 3050.786786] nvidia_rs 0000:01:00.0: inventory 021c08 badf1000
+[ 3050.786792] nvidia_rs 0000:01:00.0: inventory 021c0c badf1000
+[ 3050.786799] nvidia_rs 0000:01:00.0: inventory 021c10 badf1000
+[ 3050.786805] nvidia_rs 0000:01:00.0: inventory 021c14 badf1000
+[ 3050.786811] nvidia_rs 0000:01:00.0: inventory 021c18 badf1000
+[ 3050.786817] nvidia_rs 0000:01:00.0: inventory 021c1c badf1000
+[ 3050.786820] nvidia_rs 0000:01:00.0: inventory 100c00 fff00000
+[ 3050.786824] nvidia_rs 0000:01:00.0: inventory 100c04 11111311
+[ 3050.786827] nvidia_rs 0000:01:00.0: inventory 100c08 11111111
+[ 3050.786831] nvidia_rs 0000:01:00.0: inventory 100c0c 11111111
+[ 3050.786835] nvidia_rs 0000:01:00.0: inventory 100c10 00ff5ff0
+[ 3050.786838] nvidia_rs 0000:01:00.0: inventory 100c14 badf1000
+[ 3050.786842] nvidia_rs 0000:01:00.0: inventory 100c18 80800000
+[ 3050.786846] nvidia_rs 0000:01:00.0: inventory 100c1c 00000000
+[ 3050.786850] nvidia_rs 0000:01:00.0: inventory 100ce0 badf1000
+[ 3050.786853] nvidia_rs 0000:01:00.0: inventory 10f20c 00000400
+[ 3050.786856] nvidia_rs 0000:01:00.0: inventory 11020c 00000400
+[ 3050.786859] nvidia_rs 0000:01:00.0: inventory 110210 80007171
+[ 3050.786861] nvidia_rs 0000:01:00.0: inventory 110214 00000000
+[ 3050.786863] nvidia_rs 0000:01:00.0: inventory 110218 01001101
+[ 3050.786866] nvidia_rs 0000:01:00.0: inventory 1183a4 badf1100
+[ 3050.786869] nvidia_rs 0000:01:00.0: inventory 100800 00000002
+[ 3050.786873] nvidia_rs 0000:01:00.0: inventory 111200 028f9800
+[ 3050.786876] nvidia_rs 0000:01:00.0: inventory 111204 02669000
+[ 3050.787041] nvidia_rs 0000:01:00.0: inventory 111208 badf1000
+[ 3050.787043] nvidia_rs 0000:01:00.0: inventory 11120c 00000400
+[ 3050.787045] nvidia_rs 0000:01:00.0: inventory 111210 80002c2c
+[ 3050.787048] nvidia_rs 0000:01:00.0: inventory 111214 00000000
+[ 3050.787050] nvidia_rs 0000:01:00.0: inventory 111218 01001101
+[ 3050.787053] nvidia_rs 0000:01:00.0: inventory 11121c 00000001
+[ 3050.787055] nvidia_rs 0000:01:00.0: inventory 111220 1902d023
+[ 3050.787058] nvidia_rs 0000:01:00.0: inventory 111224 0a02090a
+[ 3050.787060] nvidia_rs 0000:01:00.0: inventory 111228 0508080c
+[ 3050.787063] nvidia_rs 0000:01:00.0: inventory 11122c 3c110a0b
+[ 3050.787065] nvidia_rs 0000:01:00.0: inventory 009400 3b5e8560
+[ 3050.787541] nvidia_rs 0000:01:00.0: inventory 009404 bad0011f
+[ 3050.788017] nvidia_rs 0000:01:00.0: inventory 009408 bad0011f
+[ 3050.788493] nvidia_rs 0000:01:00.0: inventory 00940c bad0011f
+[ 3050.788497] nvidia_rs 0000:01:00.0: inventory 10a100 00000020
+[ 3050.788499] nvidia_rs 0000:01:00.0: inventory 087100 badf1100
+[ 3050.788503] nvidia_rs 0000:01:00.0: inventory 409100 00000010
+[ 3050.788507] nvidia_rs 0000:01:00.0: inventory 41a100 00000010
+[ 3050.788509] nvidia_rs 0000:01:00.0: inventory 10020c badf1100
+[ 3050.788538] nvidia_rs 0000:01:00.0: inventory 10120c badf1000
+[ 3050.788540] nvidia_rs 0000:01:00.0: inventory 10220c badf1100
+[ 3050.788542] nvidia_rs 0000:01:00.0: inventory 10320c badf1100
+[ 3050.788546] nvidia_rs 0000:01:00.0: inventory 10420c deadbeef
+[ 3050.788549] nvidia_rs 0000:01:00.0: inventory 10520c badf1300
+[ 3050.788553] nvidia_rs 0000:01:00.0: inventory 10620c deadbeef
+[ 3050.788555] nvidia_rs 0000:01:00.0: inventory 10720c badf1100
+[ 3050.788559] nvidia_rs 0000:01:00.0: inventory 10820c 00000000
+[ 3050.788563] nvidia_rs 0000:01:00.0: inventory 10920c 00000000
+[ 3050.788566] nvidia_rs 0000:01:00.0: inventory 10a20c 00000000
+[ 3050.788569] nvidia_rs 0000:01:00.0: inventory 10b20c badf1100
+[ 3050.788571] nvidia_rs 0000:01:00.0: inventory 10c20c badf1100
+[ 3050.788573] nvidia_rs 0000:01:00.0: inventory 10d20c badf1100
+[ 3050.788575] nvidia_rs 0000:01:00.0: inventory 10e20c badf1100
+[ 3050.788577] nvidia_rs 0000:01:00.0: inventory 10f20c 00000400
+[ 3050.788580] nvidia_rs 0000:01:00.0: inventory 11020c 00000400
+[ 3050.788582] nvidia_rs 0000:01:00.0: inventory 11120c 00000400
+[ 3050.788584] nvidia_rs 0000:01:00.0: inventory 11220c badf2012
+[ 3050.788587] nvidia_rs 0000:01:00.0: inventory 11320c badf2013
+[ 3050.788589] nvidia_rs 0000:01:00.0: inventory 11420c badf1100
+[ 3050.788591] nvidia_rs 0000:01:00.0: inventory 11520c badf1100
+[ 3050.788593] nvidia_rs 0000:01:00.0: inventory 11620c badf1100
+[ 3050.788595] nvidia_rs 0000:01:00.0: inventory 11720c badf1100
+[ 3050.788597] nvidia_rs 0000:01:00.0: inventory 11820c badf1100
+[ 3050.788600] nvidia_rs 0000:01:00.0: inventory 11920c badf1100
+[ 3050.788602] nvidia_rs 0000:01:00.0: inventory 11a20c badf1100
+[ 3050.788604] nvidia_rs 0000:01:00.0: inventory 11b20c badf1100
+[ 3050.788606] nvidia_rs 0000:01:00.0: inventory 11c20c badf1100
+[ 3050.788608] nvidia_rs 0000:01:00.0: inventory 11d20c 00000400
+[ 3050.788611] nvidia_rs 0000:01:00.0: inventory 11e20c 00000400
+[ 3050.788614] nvidia_rs 0000:01:00.0: inventory 11f20c 00000400
+[ 3050.788622] nvidia_rs 0000:01:00.0: bringup note 4c470009 80000000
+[ 3050.788623] nvidia_rs 0000:01:00.0: bringup note 4c47000a 00000000
+--- Kepler VRAM sizing notes (expect 4c470009 80000000 / 4c47000a 00000000 = 2 GiB) ---
+[ 3050.788622] nvidia_rs 0000:01:00.0: bringup note 4c470009 80000000
+[ 3050.788623] nvidia_rs 0000:01:00.0: bringup note 4c47000a 00000000
+--- cleanup 2026-12-08T07:20:02+03:00 ---
+final driver: nouveau
+nouveau              3366912  0
+================ 2026-12-08T07:20:08+03:00 end ================

@@ -179,7 +179,15 @@ probe-#1 values. No register writes yet.
   keep the first-open refusal; verify the computed size is logged and
   equals 2 GiB on silicon. Exit: probe-#3 log in `evidence/kepler-470/`.
   (Probe #2 already dumped every input the arm reads; probe #3 verifies the
-  *computed* result end-to-end.)
+  *computed* result end-to-end.) — done 2026-12-08. The sizing arm runs on
+  the Kepler first-open refusal path (gated on `hardware_inventory`, so a
+  production open stays a pure refusal) and logged `0x80000000`/`0x0`
+  (bring-up notes `0x4c470009`/`0x4c47000a`) = **2 GiB** on the real card;
+  the open still returned errno 95 and cleanup was clean. Evidence:
+  [`REA.md`](REA.md) "Live probe #3",
+  [`live-probe-3.log`](live-probe-3.log),
+  [`gists/kepler_live_probe3.sh`](../../gists/kepler_live_probe3.sh).
+  **Phase A complete.**
 
 ## Phase B — Boot HAL port (pre-GSP, in 470 order)
 
@@ -304,3 +312,15 @@ failing handler and its caller before patching (root cause, never symptom).
   A3 (offline tests fed with the live values) implemented; next is A4
   (live-verify the computed size). Evidence: `REA.md` "Live probe #2",
   `live-probe-2.log`, `gists/kepler_live_probe2.sh`.
+- 2026-12-08 (later): **A4 done — probe #3 verified the sizing arm
+  end-to-end; Phase A complete.** The Kepler arm now runs on the first-open
+  refusal path (gated on `hardware_inventory`, best-effort so the `-95`
+  refusal errno is never altered) and logged `0x80000000`/`0x0` via bring-up
+  notes `0x4c470009`/`0x4c47000a` = 2 GiB on the real GK107M; open still
+  errno 95, inventory re-read the identical size words, cleanup clean
+  (nouveau rebound, taint 12801 baseline, no D-state). Volatile status words
+  drifted again (`0x110210`/`0x111210`) while the `CSTATUS` size words stayed
+  `0x400` across all three probes. Evidence: `REA.md` "Live probe #3",
+  `live-probe-3.log`, `gists/kepler_live_probe3.sh`. Next: Phase B (boot HAL
+  port — SEC2 base, PMU/FECS/GPCCS, devinit), removing `-EOPNOTSUPP`
+  incrementally per subsystem.

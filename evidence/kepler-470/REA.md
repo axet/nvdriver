@@ -279,6 +279,43 @@ instruction's own address inside `_nv038733rm`). They lie outside
 `[0, NUM_FBPAS)` and cannot affect the sum; identity unresolved. Only worth a
 window dump if a future chip shows different topology behaviour.
 
+## Live probe #3 — GK107M sizing arm verified end-to-end (2026-12-08) `[O]`
+
+Third read-only probe (module sha256 `1c4d8545…`, container build,
+`hardware_inventory=1`), same detached procedure and safety net as probes
+#1/#2 (script: [`gists/kepler_live_probe3.sh`](../../gists/kepler_live_probe3.sh);
+full log: [`live-probe-3.log`](live-probe-3.log)). Purpose: run the
+implemented `read_kepler_fb_bytes` arm (Phase A2) end-to-end on the first-open
+refusal path and confirm the *computed* size — not just the raw registers — is
+the card's physical 2 GiB.
+
+Result — the sizing arm logged, via bring-up notes `0x4c470009`/`0x4c47000a`
+(low/high 32-bit halves):
+
+```
+bringup note 4c470009 80000000   ← VRAM low  = 0x80000000
+bringup note 4c47000a 00000000   ← VRAM high = 0x00000000
+                                = 0x00000000_80000000 = 2 GiB
+```
+
+The arm reproduces the probe-#2 hand-computation exactly: Σ over the two
+PTOP-counted FBPAs of `CSTATUS & 0x1ffff` MiB = `0x400 + 0x400` = 2048 MiB.
+The inventory in the same open re-read the identical size words
+(`0x11020c`=`0x400`, `0x11120c`=`0x400`, `0x2243c`=2, `0x11220c`=`0xbadf2012`)
+and the same dead candidates (`0x10020c`/`0x100ce0`/`0x1183a4`/`0x21c14` all
+`0xbad…`). The first open still returned errno 95 (`ENOTSUP`) — the sizing is
+a read-only diagnostic on the refusal path and did not change the refusal.
+Cleanup was clean (final driver nouveau, taint unchanged at the 12801
+baseline, no D-state tasks).
+
+The volatile status words drifted again vs probe #2 (`0x110210`:
+`0x80006666`→`0x80007171`, `0x111210`: `0x80002626`→`0x80002c2c`),
+re-confirming they are dynamic status bits, while the `CSTATUS` size words
+stayed stable at `0x400` across all three probes. **Phase A is complete:**
+the Kepler FB sizing path is measured on silicon (probe #2), implemented and
+unit-tested against the measured values (Phase A2/A3), and verified
+end-to-end on the real card (probe #3).
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
