@@ -382,4 +382,20 @@ failing handler and its caller before patching (root cause, never symptom).
   `/dev/console` into the initramfs staging tree by bind mount because the
   container lacks `CAP_MKNOD`. `tools/validate_all.sh --offline` now reports
   no failures (3 optional steps SKIP: stock-580 parity binaries, GSP-620
-  headers, GP106 oracles); guest EDU tests pass in QEMU/KVM.
+  headers, GP106 oracles); guest EDU tests pass in QEMU/KVM.- 2026-12-08 (rebase): **branch rebased onto `origin/master`** (182 upstream
+  commits, base `cf955f97` → `793ed464`), before starting B2, because upstream
+  changed exactly the files B2 will touch (`adapter_start.rs`,
+  `legacy_hal.rs`, `vram.rs`, `hardware.rs`, kernel shims, `Makefile`). The 14
+  Kepler commits replay cleanly; content conflicts were confined to Kepler's
+  own doc rows (`README.md`, `docs/PARITY_AND_UNLOCKS.md`, `diagnostic.c`,
+  `hardware.rs`) and to the regenerated
+  `reports/kernel-module-codegen-validation.json`, which was taken from
+  upstream and refreshed later. The two report-only commits were dropped and
+  replaced by one regeneration on the rebased tree. Upstream's new
+  `stable_indexes_preserve_all_original_admission_and_product_precedence`
+  test mirrors `product()`/`pci_admitted()` over all 16-bit device IDs and had
+  to learn the Kepler extension (commit `4ee3159f`). `validate_all.sh
+  --offline` is green (2085 tests, 0 failed; same 3 optional SKIPs + `live`),
+  and probe #5 re-ran the B1 baseline on the rebased module with bit-identical
+  results. Evidence: `REA.md` "Live probe #5", `live-probe-5.log`.
+  Next: **B2 — PFB/FB init.**
