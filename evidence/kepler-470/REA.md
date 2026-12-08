@@ -931,6 +931,224 @@ recorded `PMC_ENABLE = 0xfc37b1ff` before our first BAR0 touch, consistent
 with VBIOS/devinit having programmed it, and probe #4 recorded both
 `INTR_EN_0/1 = 0`, so nothing in this phase may arm interrupts either.
 
+## Phase B2 — PFB/FB init REA (2026-12-08) `[D]`
+
+Question: which PFB/FB registers does 470 program for GK107 during adapter
+init, and does the driver enable the FBPAs or publish VRAM geometry itself?
+
+Answer: **the device/FB HAL writes nothing in the FBPA/MC aperture.** FBPA
+training/enable, MC configuration and the memory-size register all come from
+VBIOS devinit and are only read/consumed, never written, by the device/FB HAL.
+B2 is therefore a second verify-only step, and the MMU plumbing that *does*
+touch `0x100xxx` belongs to Phase C, not B2. The FBPA writes that do exist in
+470 are a ClockManager timing replay and an FB-address-pair control path
+(§B2.4b) — clock-domain and page/address programming, not memory init — so they
+are excluded from the B2 write set rather than overlooked.
+
+### B2.1 Method — emulate the device/FB HAL constructor, not the decompiler
+
+`_nv002850rm` @0x88b0a0 (objdump vaddr) is the only relocation-named caller of
+the device/FB HAL constructor; it initialises the object's self-pointers
+(`+0x1b8`/`+0x1a0`/`+0x1a8`/`+0x1b0`) and **tail-jumps** to `_nv003073rm`
+@0x884390 (`jmp` at 0x88b0ee, relocation field 0x88b0ef). `_nv003073rm` is
+0x6d0c bytes and writes the function-pointer table at object offsets
+`+0x78 … +0x1358`, calling four sub-constructors `_nv003074rm`…`_nv003077rm`
+for the chip-sensitive rows.
+
+Reading that 4203-line decompile by hand (and chasing `func_0x0206dXXX`
+indirect-call artifacts) is error-prone, so the table was recovered by
+**running the constructor in Unicorn** against the relocated 470 object:
+
+```
+gists/kepler_hal_slots.py 0x11 0 14        # GK107 (w10=0x11 w12=0 w14=14)
+gists/kepler_hal_slots.py 0x11 1 14        # GK107, runtime w12=1
+gists/kepler_hal_slots.py 0x11 2 14        # GK107, runtime w12=2
+gists/kepler_hal_slots.py 0x14 0 14        # GM107 (w10=0x14)
+gists/kepler_hal_slots.py 0x17 0 14        # GP107 (w10=0x17)
+```
+
+The harness is `tools/rmapi_binary_emulator.py` (already used for the 470/580
+oracle work). Kernel externals are stubbed to 0; the constructor only reads the
+three chipinfo words (`+0x10`/`+0x12`/`+0x14`) and writes the table, so no
+fixture is needed. **The sub-constructors must not be stubbed** — the first
+version that did so produced byte-identical tables for GK107 and GM107, which
+was the tell that the chip-sensitive slots live inside them.
+
+Dumps are checked in under `evidence/kepler-470/hal-slots-*.txt` (591 stores
+each, 208 of them in the first 0x1000 bytes, `rc=0`). Cross-check against the
+hand REA: slot `+0xdb8` = `_nv030112rm` @0x883480, exactly as B1.11 found
+independently. Variant differences: w0→w1 20 slots, w0→w2 60, GK107→GM107 24,
+GK107→GP107 22.
+
+### B2.2 What the table already settles
+
+- `_nv030970rm` (slot 0x07f0) reads `0x100770`/`0x100778` and writes
+  `0x100750`/`0x100770`/`0x100778`; `0x11c100` in it is a **chip-class
+  bitmap** (`bt %rdx,%rcx`, i.e. `0x11c100 >> chipid & 1`), not an address.
+  The same bitmap appears in `_nv029919rm`, `_nv030113rm`, `_nv030968rm`,
+  `_nv029977rm`, `_nv030727rm`, `_nv030952rm` — six of the eight "FBPA
+  immediate" hits in a naive scan were this constant.
+- `_nv030610rm` (slot 0x1268) installs register **access windows** for the
+  ranges `0x13ca00..0x13caff` and `0x13c900..0x13c97f` via `_nv035979rm`
+  (fifth/sixth arguments are range bounds, not writes).
+- The GK107 table differs from GM107 at exactly the chip-gated rows
+  (`0x0358`, `0x0380`, `0x0390`, `0x0398`, `0x03b8`, `0x03c0`, …), and from
+  GM107 only at `0x1268` (`_nv030610rm` vs `_nv030609rm`) within the first
+  0x1000 bytes — the FB/device HAL split is real and chip-parameterised.
+
+### B2.3 PFB-aperture write census (constant offsets)
+
+Two independent passes, both reproducible with
+`gists/kepler_hal_pfb_census.py <slot-dump>`:
+
+1. **Direct masked-write funnel** (`_nv035993rm` / `_nv035994rm` /
+   `_nv033221rm`, SysV argument 4 = BAR0 offset in `%ecx`), resolved by
+   walking back from each funnel call site to the nearest write of `%ecx`.
+   Only **six** installed GK107 slots write a constant PFB register:
+
+   | slot | function | constant PFB registers |
+   |---|---|---|
+   | 0x0548 | `_nv030788rm` | `0x100c34` |
+   | 0x0730 | `_nv030298rm` | `0x100760`, `0x100764`, `0x100768` |
+   | 0x0a40 | `_nv030723rm` | `0x100d74` |
+   | 0x0b60 | `_nv031087rm` | `0x100cac`, `0x100cb0` (reads `0x100c80`) |
+   | 0x0c60 | `_nv030964rm` | `0x100800` |
+   | 0x0d88 | `_nv030584rm` | `0x100c10` |
+
+   None is in the FBPA/MC aperture. Their meaning is the MMU/L2 plumbing the
+   repo already models for Maxwell:
+   `0x100c10` = sysmem flush buffer (`kmemsysProgramSysmemFlushBuffer_GM107`,
+   `acr_bringup.rs`/`bar1_bringup.rs`), `0x100cac`/`0x100cb0` = MMU atomic
+   capability (`_nv031087rm` polls `0x100c80` bit 15 before setting
+   `0x80000000`), `0x100800` is the field `_nv030506rm` reads as
+   `>>28 & 7`, and `0x1007xx`/`0x100d74` are the L2/flush config words.
+2. **Indirect write services** (not censused by the funnel relocation):
+   - `_nv031129rm` (slot 0x0748) is a per-partition masked write whose
+     register offset is *argument 4 from its (indirect) caller*; it has zero
+     relocation-named callers, i.e. it is an RM-control service, not an init
+     path.
+   - `_nv030970rm` (slot 0x07f0) writes `0x100710`/`0x100750` via
+     `__x86_indirect_thunk_rax` (the funnel target resolved at runtime), and
+     only when `pParams->0x46a0 != 0` (runtime L2 config).
+   - `_nv030769rm` (slot 0x1260) writes the VBIOS PROM window
+     `0x700000 + offset`, not PFB.
+
+### B2.4 The device/FB HAL never touches the FBPA/MC aperture
+
+The funnel census only finds *constant* offsets. To close the
+dynamically-computed case, take the transitive closure of direct
+`R_X86_64_PC32/PLT32` calls from **all 591 installed slots** and intersect it
+with every function in the object that materialises an immediate in
+`[0x110000,0x120000)` (excluding the `0x11c100` bitmap):
+
+```
+slots: 591   functions: 38813
+closure depth 7   functions 925   FBPA/MC hits 0
+```
+
+The 925-function closure is the entire reachable driver surface behind this
+HAL table, and not one of them contains any FBPA (`0x110xxx`), PFB-config
+(`0x118xxx`) or MC constant. The 108 functions in the object that do contain
+such constants (`_nv009510rm`, `_nv009926rm`/`_nv009927rm`, `_nv019399rm`,
+`_nv0344xxrm`, `_nv040181rm`, …) are reached from clock/perf, FB address-pair,
+FIFO/LTC and RM-control paths (B2.4b), none of which is installed in this
+table. `0x110000`/`0x118xxx` also never appear as a shifted base (`$0x110`,
+`$0x118`) in this closure.
+
+**Scope limit:** indirect dispatch (`call *%rax` retpoline) cannot be followed
+statically; `_nv031129rm` above is exactly such a generic service. It is not a
+boot-path object method: it is installed at slot 0x748 of the *ClockManager*
+table (B2.4b), and the only writes that table performs at init time are clock
+programming.
+
+### B2.4b The FBPA writers that do exist: ClockManager timing, and an address pair
+
+A second pass over the whole object (not just this HAL table) finds two groups
+of installed HAL methods that write the FBPA aperture. Neither is memory init.
+
+**ClockManager timing replay.** `_nv015283rm` (objdump 0x17a7b0) is a
+table-replay service. It builds
+`offset = 0x110000 | (index & 0x3fff) | desc->+0x10` and writes
+`desc->+0x8` there through `_nv035994rm`, after asserting
+`index <= desc->+0xc`. The `0x110000 | …` form is why a plain `$0x110000`
+immediate scan misses it; B2.1's funnel census resolves it because the offset
+is an argument to the masked-write primitive.
+
+It is installed at slot **0x848** of a **105-slot** table built by
+`_nv003049rm` (slots 0x728..0xa68), not by the device/FB constructor:
+
+```
+_nv003468rm                (alloc 0x2340, objSetImpl _nv001709rm default = stub)
+  → _nv002788rm            (construct, interface _nv002498rm)
+    → _nv003047rm          (chip-gated HAL install)
+      → _nv003049rm        (105 slots; +0x848 = _nv015283rm)
+```
+
+`_nv001709rm` (`.rodata` sec-offset 0x142d120 → vaddr 0x142d140) begins with
+`{0x2340, 0xbcadd3}`, and **`0xbcadd3` is the ClockManager class magic** —
+`analysis/closed-driver-580/first-open-spine.md` §2.3 row `+0x2058 … 0xbcadd3
+ClockManager`, and the 580 setter `_nv030241rm` stores `0xbcadd3` at the
+ClockManager field. The descriptor's `+0x10` function is `_nv003196rm`, a
+5-byte `mov $0x56,%eax; ret` stub, i.e. it is the *default* implementation
+table; the real constructor is `_nv003468rm` @0x797e40 (338 bytes, first
+instruction `mov $0x2340,%edi`) and `gists/kepler_clockmanager_class.py`
+re-derives all of this from the object. The 105 slots agree independently: 32
+of them carry register immediates and they are dominated by PLLs (62 hits in
+`0x137xxx`, 20 in `0x132xxx`, e.g. `_nv015700rm` writes `0x137300`/`0x137310`/
+`0x1373ec..0x1373f8` and `0x132040`). This is clock/PLL programming; the FBPA
+write is a clock-domain FBPA timing update, not FBPA enable or training.
+
+Consequence for the port: FBPA **enable/training** still has no 470 write path
+(§B2.5), but FBPA **timing** registers are written by the clock domain. Those
+belong to the clock/perf phase (where the repo already programs PLLs on
+Maxwell), not to B2, and they must be ported with the ClockManager HAL and its
+VBIOS clock tables — never replayed blind from a guessed table.
+
+**The FBPA address-pair control path.** `_nv009926rm` / `_nv009927rm` write the
+64-bit FBPA pair `0x110040` (low) / `0x110044` (high) with an address produced
+by `_nv029580rm(param_2, 1, 0)` plus a caller-supplied offset, and
+`_nv009928rm` writes the pair `0x1103c0`/`0x1103c4`. They are installed by
+`_nv003122rm` (immediate function-pointer stores, `R_X86_64_32S`) and called
+only from `_nv025722rm`/`_nv025747rm`/`_nv025723rm`/`_nv025748rm`, which walk a
+per-entry table at `param_2 + 0x2f60` and set `+0x723` on the subdevice. That
+is an address-programming control path (bad-page/retired-page or scrub-address
+style), not an enable/training sequence: it is not installed in the device/FB
+HAL table and it does not run from the FB HAL install. Its exact feature name
+must be established when that class is ported; it is out of B2.
+
+**Remaining `0x118xxx` PFB-config constants** (`_nv0344xxrm`, `_nv040181rm`,
+…, all outside the 925-function closure) belong to FIFO/LTC and RM-control
+classes and are likewise not part of FB init.
+
+
+### B2.5 B2 conclusion and the port decision
+
+- **FBPA enable / per-FBPA init / MC / BB config: verify-only, like B1.**
+  Silicon agrees: probes #1–#3 read a valid per-FBPA `CSTATUS` sum
+  (`0x11020c` + `0x11120c` = 2 GiB) and `PMC_ENABLE` already programmed before
+  any `nvidia_rs` BAR0 access, i.e. devinit trained memory. The driver must
+  inherit this state, not recreate it. The ClockManager's FBPA *timing* writes
+  (§B2.4b) do not change this: they are clock programming and are deferred to
+  the clock phase with the rest of the ClockManager HAL.
+- **VRAM geometry publish:** Phase A's negative result is corroborated from
+  the table side: the GK107 row set contains no accepted register-sizing
+  method for this chip (the max-address reader `_nv030508rm` at `0x1183a4` is
+  not installed anywhere in the GK107/GM107/GP107 tables), so our CSTATUS-sum
+  sizing arm remains the only path and needs no 470 write parity.
+- **MMU plumbing:** the six constant PFB writes are MMU/L2 setup that Phase C
+  (UVM) and the existing Maxwell pre-GSP path already cover; port them there,
+  not here.
+- **Open for B5:** whether 470 ever *re-runs* devinit on Kepler (the
+  `RMExecuteDevinitOnPmu` BIT token, and `_nv023448rm`/`_nv023351rm` which
+  read/modify `0x2240c` bit 1). That is PMU/Falcon work, not PFB/FB register
+  programming, and does not change the B2 write set.
+
+**Next B2 action:** no new silicon probe is required for the absence result.
+The only B2 register reads worth logging are the state we now know we inherit
+(`0x100c80` MMU ctrl, `0x100cac`/`0x100cb0` atomic cap, `0x100c10` flush
+buffer, `0x100800` config field); fold them into the B3 SEC2 probe so one
+hardware round covers both.
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):

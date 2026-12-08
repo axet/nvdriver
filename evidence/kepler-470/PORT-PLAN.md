@@ -237,6 +237,31 @@ not convenience:
   riskiest phase — every write sequence REA'd from the exact 470 handler,
   including error ordering and the assert paths (`_nv032177rm`-style
   `0xe1a5f3a`-class error codes seen in the mask helpers).
+  *B2 conclusion 2026-12-08:* **there is no GK107 FBPA/MC/BB write to
+  port.** The full device/FB HAL table was recovered by emulating
+  `_nv003073rm` (591 slots; `gists/kepler_hal_slots.py`,
+  `evidence/kepler-470/hal-slots-*.txt`), and the direct-call closure from
+  every installed slot (925 functions, depth 7) contains **zero** function
+  with an immediate in the FBPA/MC aperture `[0x110000,0x120000)` — the
+  `0x11c100` hits are a chip-class bitmap. Only six slots write a constant
+  PFB register, all MMU/L2 plumbing in `0x100xxx` (`0x100c10` sysmem flush
+  buffer, `0x100cac`/`0x100cb0` MMU atomic cap, `0x100800`, `0x1007xx`,
+  `0x100d74`) and therefore Phase C / existing-Maxwell work, not B2.
+  FBPA training/enable and memory configuration are inherited from VBIOS
+  devinit (probes #1–#3 already read a valid 2 GiB CSTATUS sum and a
+  programmed `PMC_ENABLE`). The FBPA writes that do exist are outside B2: the
+  **ClockManager** HAL table (`_nv003049rm`, 105 slots, class magic
+  `0xbcadd3`) replays FBPA *timing* values (`_nv015283rm`) as part of clock
+  programming — the rest of that table is PLL registers in
+  `0x137xxx`/`0x132xxx` — and a separate control-path class
+  (`_nv003122rm`-installed `_nv009926rm`/`_nv009927rm`/`_nv009928rm`) writes
+  the FBPA address pairs `0x110040`/`0x110044` and `0x1103c0`/`0x1103c4`.
+  Neither is FB init; both move to their own phases (clock/perf, and the
+  class that owns that control path). B2 is **verify-only**, like B1; the
+  only remaining question (does 470 re-run devinit on Kepler?) is B5 (PMU).
+  Evidence: `REA.md` B2.1–B2.5, `gists/kepler_hal_pfb_census.py`,
+  `evidence/kepler-470/hal-slots-gk107-pfb-census.txt`.
+  Next: **B3 — SEC2** (fold the B2 verify reads into the first SEC2 probe).
 - **B3. SEC2**: find the real GK107 Falcon base (trace `_nv022998rm`/
   `_nv037334rm` chip-gated selection around `0x87000` vs `0x87100`;
   silicon says `0x87100` is unimplemented). Then the SEC2 boot sequence
@@ -399,3 +424,37 @@ failing handler and its caller before patching (root cause, never symptom).
   and probe #5 re-ran the B1 baseline on the rebased module with bit-identical
   results. Evidence: `REA.md` "Live probe #5", `live-probe-5.log`.
   Next: **B2 — PFB/FB init.**
+- 2026-12-08 (B2 closure): B2 was expected to be the largest write-porting
+  phase, but the 470 GK107 HAL turns out to have **no FBPA/MC/BB write at
+  all**. The device/FB HAL table (`_nv002850rm` → `_nv003073rm`, plus
+  sub-constructors `_nv003074..77rm`) was dumped by Unicorn emulation for
+  GK107 (`w12` 0/1/2), GM107 and GP107 (591 slots each; 20/60/24/22
+  chip-sensitive differences; slot `+0xdb8` reproduces B1.11's hand REA
+  exactly). A direct-call closure over all installed slots (925 functions,
+  depth 7) intersects the set of functions with an `[0x110000,0x120000)`
+  immediate in **zero** places; `0x11c100` is a chip-class bitmap, not an
+  address. Six slots write a constant PFB register and all are MMU/L2
+  plumbing in `0x100xxx` (`_nv030584rm` `0x100c10` sysmem flush buffer,
+  `_nv031087rm` `0x100cac`/`0x100cb0` atomic cap after polling `0x100c80`,
+  `_nv030298rm`/`_nv030970rm` `0x1007xx`, `_nv030964rm` `0x100800`,
+  `_nv030723rm` `0x100d74`, `_nv030788rm` `0x100c34`), i.e. Phase C work.
+  `_nv031129rm` is a generic per-partition write service with no init caller.
+  FBPA enable/training, MC config and geometry are inherited from VBIOS
+  devinit. Two caveats found afterwards and resolved: (a) `_nv015283rm`
+  writes `0x110000 | idx | desc->+0x10` (bounds-checked table replay) and is
+  installed at slot 0x848 of the 105-slot **ClockManager** table
+  `_nv003049rm` (class descriptor `_nv001709rm` = `{0x2340, 0xbcadd3}`;
+  `0xbcadd3` is the ClockManager magic in the 580 first-open spine, and the
+  table's immediates are dominated by `0x137xxx`/`0x132xxx` PLLs) — clock-domain
+  FBPA timing, so it moves to the clock/perf phase; (b) `_nv009926rm`/
+  `_nv009927rm`/`_nv009928rm` write the FBPA address pairs `0x110040`/`0x110044`
+  and `0x1103c0`/`0x1103c4` from a translated address table, installed by
+  `_nv003122rm` and reached only from `_nv02572x`/`_nv02574x` — a control path,
+  not FB init. B2 is therefore **verify-only**, and no extra silicon round is
+  needed to establish it; the B2 state reads (`0x100c80`, `0x100cac`/`cb0`,
+  `0x100c10`, `0x100800`) fold into the first B3 SEC2 probe. Remaining
+  devinit-trigger question moved to B5 (PMU). Evidence: `REA.md` B2.1–B2.5,
+  `gists/kepler_hal_slots.py`, `gists/kepler_hal_pfb_census.py`,
+  `gists/kepler_clockmanager_class.py`, `evidence/kepler-470/hal-slots-*.txt`,
+  `evidence/kepler-470/clockmanager-class-proof.txt`.
+  Next: **B3 — SEC2.**
