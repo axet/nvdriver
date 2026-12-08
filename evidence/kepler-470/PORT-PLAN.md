@@ -262,11 +262,17 @@ not convenience:
   Evidence: `REA.md` B2.1–B2.5, `gists/kepler_hal_pfb_census.py`,
   `evidence/kepler-470/hal-slots-gk107-pfb-census.txt`.
   Next: **B3 — SEC2** (fold the B2 verify reads into the first SEC2 probe).
-- **B3. SEC2**: find the real GK107 Falcon base (trace `_nv022998rm`/
-  `_nv037334rm` chip-gated selection around `0x87000` vs `0x87100`;
-  silicon says `0x87100` is unimplemented). Then the SEC2 boot sequence
-  (IMEM/SMEM/CTXSW loads, init pipeline). Kepler SEC2 also hosts the
-  copy-engine paths — coordinate with B7.
+- **B3. SEC2**: **closed as verify-only (2026-12-08).** SEC2 is not
+  instantiated on GK107: GK107's engine-table getter is `_nv020449rm` (8 rows
+  selected by chipinfo `w10 = 0x11`), which has no `0x28c40800` row; silicon's
+  `NV_PTOP_DEVICE_INFO` enumerates exactly those 8 device types and no SEC2;
+  and the SEC2 window `0x87000` reads `0xbadf1100` (six independent reads).
+  470 registers the SEC2 HAL ctor but never constructs the object, and all
+  SEC2/ACR paths sit behind the presence predicate (bit 38). No SEC2 boot
+  sequence is ported; Kepler GR firmware is the host-pushed FECS/GPCCS load
+  of B4, and the Kepler firmware pack stays a refusal. Read-only BAR0 access
+  (`gists/kepler_bar0_read.py`, no unbind) is the preferred probe method from
+  now on. Evidence: `REA.md` §B3, `device-info-gk107.txt`, `bar0-b3.txt`.
 - **B4. FECS/GPCCS**: bases confirmed implemented (`0x409100`/`0x41a100`);
   REA the 470 signed-FW bundle handling and determine whether GK107 has ACR
   at all (`legacy_hal.rs:193` notes ACR bundle selection unported; the repo
@@ -342,6 +348,16 @@ failing handler and its caller before patching (root cause, never symptom).
 - **Hardware safety**: no sysfs reset/remove, no `setpci` bridge resets, no
   mmiotrace of the stock driver, no rebind back to stock `nvidia.ko` after
   `nvidia_rs`/`vfio-pci` touched a GPU, reboots are the user's call.
+- **Never unbind nouveau with a live graphical session**: `isolate
+  multi-user.target` reporting `inactive` is not enough — `gnome-shell` can
+  survive for seconds and tearing the DRM device down under it oopses the
+  kernel. Probe scripts must hard-stop if any `gnome-shell`/`Xwayland`/`mutter`
+  process remains (`reports/incident-2026-12-08-mbp113-probe6-reboot.md`).
+- **Prefer read-only BAR0 access** (`gists/kepler_bar0_read.py`): mmap
+  `resource0` read-only and pread the offsets; no unbind, no module, desktop
+  untouched. Probe #6/B3 showed the values match the driver-read inventory
+  bit-for-bit, so register questions that need no writes no longer require a
+  bind/unbind round.
 
 ## Progress log
 
@@ -458,3 +474,24 @@ failing handler and its caller before patching (root cause, never symptom).
   `gists/kepler_clockmanager_class.py`, `evidence/kepler-470/hal-slots-*.txt`,
   `evidence/kepler-470/clockmanager-class-proof.txt`.
   Next: **B3 — SEC2.**
+- 2026-12-08 (B3): **B3 closed as verify-only — SEC2 is not instantiated on
+  GK107.** The engine-list getter for `w10 = 0x11` is `_nv020449rm` (8 rows at
+  .data `0xa91300`), not the 17-row `_nv020452rm`; its flags column is exactly
+  the PTOP device-type set read from silicon ({0,1,2,3,8,9,10,11} → GRAPHICS,
+  CE0, CE1, CE2, 0x718b3d00, 0x40446900, NVDEC, NVENC), and it contains no
+  `0x28c40800` row, so no SEC2 engine object is constructed and every
+  SEC2/ACR path (all gated on presence bit 38) stays unreachable. Silicon: the
+  `NV_PTOP_DEVICE_INFO` enumeration matches those 8 rows exactly, and the
+  SEC2 window `0x87000` (the `{base,class}` table's SEC2 base for this family)
+  reads `0xbadf1100` for the sixth time, with no falcon in
+  `0x84100..0x8a100` at that offset. Kepler GR firmware is therefore the
+  host-pushed FECS/GPCCS load (B4); the Kepler firmware pack remains a refusal.
+  The reads were taken with the new read-only userspace BAR0 path
+  (`gists/kepler_bar0_read.py`) — no unbind, no module, desktop untouched.
+  Also recorded: the earlier `_nv020452rm` attribution for GK107 was wrong
+  (fixed in `REA.md` §B3.2), and the `_nv000597rm` writer is `_nv040615rm`
+  (allocates `0x22240` and stores at 0x7421df; filled by `_nv027657rm`).
+  Probe #6 (the bind/unbind variant) aborted badly first: it unbound nouveau
+  while `gnome-shell` was still exiting, the kernel oopsed and the machine
+  rebooted; `reports/incident-2026-12-08-mbp113-probe6-reboot.md` has the
+  timeline and the hard gate now in the script.

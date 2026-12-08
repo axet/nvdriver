@@ -232,7 +232,7 @@ static INVENTORY: [(u32, u32); 23] = [
 /// live path; the 18 wr32 call sites use engine windows). B1 is therefore a
 /// verify-only step, and `0x140`/`0x144` are read here to confirm devinit
 /// pre-programmed the interrupt masks just like `PMC_ENABLE`.
-static KEPLER_INVENTORY: [(u32, u32); 19] = [
+static KEPLER_INVENTORY: [(u32, u32); 22] = [
     (0x0000_0000, 2),   // PMC_BOOT_0/1
     (0x0000_00a8, 4),   // 0xa8 block (not PMC_BOOT_42): unimplemented on GK107
     (0x0000_0140, 2),   // PMC_INTR_EN_0/1 (Kepler): read-only, devinit-programmed
@@ -253,6 +253,14 @@ static KEPLER_INVENTORY: [(u32, u32); 19] = [
     (0x0008_7100, 1),   // SEC2 FALCON_CPUCTL (unimplemented at this GK107 offset)
     (0x0040_9100, 1),   // FECS FALCON_CPUCTL
     (0x0041_a100, 1),   // GPCCS FALCON_CPUCTL
+    // B3: 470's own device enumeration. `_nv020317rm`/`_nv031811rm` read
+    // NV_PTOP_DEVICE_INFO(i) at 0x22700 for i in 0..0x40; 470's `{base, class}`
+    // table maps class 0x28c40800 (SEC2) to base 0x87000. First read of this
+    // range on GK107 (read-only BAR0 probe, `gists/kepler_bar0_read.py`).
+    (0x0002_2700, 64),
+    // B3: B2 verify words 470 writes in the MMU/L2 plumbing (same round).
+    (0x0010_0c80, 1),
+    (0x0010_0cac, 2),
 ];
 
 /// Probe #2 strided sweep: `(first, stride, count)` words. Reads the `+0x20c`
@@ -260,7 +268,13 @@ static KEPLER_INVENTORY: [(u32, u32); 19] = [
 /// (`0x10020c..0x11f20c`), so the per-FBPA stride and the FBPA1 partition
 /// location are measured on silicon instead of assumed from Maxwell's
 /// `((0x110 + i) << 12) + 0x20c` layout. Read-only, like the table above.
-static KEPLER_INVENTORY_STRIDED: [(u32, u32, u32); 1] = [(0x0010_020c, 0x1000, 32)];
+static KEPLER_INVENTORY_STRIDED: [(u32, u32, u32); 2] = [
+    (0x0010_020c, 0x1000, 32),
+    // B3: every candidate Falcon window in 0x84000..0x8a000, FALCON_CPUCTL at
+    // +0x100. 470's SEC2 base is 0x87000; a real Falcon reads 0x10/0x20 there
+    // (FECS/GPCCS/PMU do), a hole reads 0xbadf*.
+    (0x0008_4100, 0x1000, 7),
+];
 
 /// Diagnostic only. It performs no writes and is not part of initialization.
 fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {

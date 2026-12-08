@@ -66,6 +66,34 @@ file is the current entry point; go to the history file for detail on any item.
   invocation that satisfies both hosts keeps the user's HOME inside a single root wrapper:
   `sudo env HOME=/home/<user> PATH="/home/<user>/.cargo/bin:$PATH" SKIP_VOLTA_FOREVER=1 MODPROBE_ARGS="..." ./install.sh`.
 
+## 0-K. Kepler GK107M bring-up, phases A–B3 (2026-12-07..08)
+
+Second hardware target next to the V100/VFIO work: a MacBook Pro (`mbp113`, `root@10.10.5.74`) with a
+GK107M `10de:0fe9`, 2 GiB, bound to nouveau. Port is from **470.256.02** (580.178.04 drops Kepler), same
+REA-first rules as the rest of the repo. Plan of record: `evidence/kepler-470/PORT-PLAN.md`; analysis:
+`evidence/kepler-470/REA.md`.
+
+- **Phase A (done, live-verified):** FB geometry/VRAM sizing. Per-FBPA `CSTATUS` sum
+  (`0x11020c` + `0x11120c`, `[16:0]` MiB `<<20`) = 2 GiB, enable bound = PTOP `NUM_FBPAS` (`0x2243c` = 2).
+  Kepler sizing runs only behind `hardware_inventory=1`; the production Kepler open is still a pure
+  `-EOPNOTSUPP` refusal with zero BAR0 access.
+- **B1 PMC (verify-only):** GK107 never writes `PMC_ENABLE`/`INTR_ENABLE` in 470; silicon confirms
+  `0x140`/`0x144` = 0 and `0x200` = `0xfc37b1ff` (devinit-programmed).
+- **B2 PFB/FB (verify-only):** 470's device/FB HAL ctor chain installs no FBPA/MC aperture writes; the six
+  constant PFB writes are MMU/L2 plumbing (Phase C). Inherited state read back: `0x100c80` = 0x00208000,
+  `0x100cac` = 0x018554e2, `0x100cb0` = 0x20000006.
+- **B3 SEC2 (closed verify-only, 2026-12-08):** SEC2 is not instantiated on GK107. 470's engine-list getter
+  for chipinfo `w10 = 0x11` is `_nv020449rm` (8 rows), which has no `0x28c40800` row; silicon's
+  `NV_PTOP_DEVICE_INFO` enumerates exactly those 8 device types and no SEC2; the SEC2 window `0x87000`
+  reads `0xbadf1100`. Kepler GR firmware is therefore the host-pushed FECS/GPCCS load of B4.
+- **New probe method:** read-only userspace BAR0 (`gists/kepler_bar0_read.py`, mmap of `resource0`) needs
+  no unbind, no module load and leaves the desktop alone; its values match the driver-read inventory.
+- **Incident 2026-12-08:** probe #6 (the bind/unbind variant) unbound nouveau while `gnome-shell` was still
+  exiting; the kernel oopsed and `panic_on_oops=1` rebooted `mbp113` by itself. No data lost, machine
+  recovered clean. Root cause and the now-hard-failing session gate:
+  `reports/incident-2026-12-08-mbp113-probe6-reboot.md`.
+- **Next:** B4 FECS/GPCCS (bases `0x409100`/`0x41a100` confirmed implemented).
+
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
 Sections 0-P and 0-615 below are the branch history (`nv615`, `nv615-renew`, `ada-profiles`); this is how that work

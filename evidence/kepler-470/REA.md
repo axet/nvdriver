@@ -1149,6 +1149,72 @@ The only B2 register reads worth logging are the state we now know we inherit
 buffer, `0x100800` config field); fold them into the B3 SEC2 probe so one
 hardware round covers both.
 
+## Phase B3 — SEC2 presence on GK107 (2026-12-08) `[D]`/`[O]`
+
+### B3.1 The SEC2 object chain and why presence decides it
+`_nv003164rm` (SEC2 HAL ctor, bases `0x87000`/`0x87600`, installs
+`_nv037334rm`/`_nv037335rm`) is registered unconditionally from the
+`.rodata` object-type registry (`{size 0x1348, desc 0x28c40800}`), reached
+through `_nv002918rm` ← `_nv003649rm` (SEC2 object ctor) ← thunk
+`_nv003377rm`. Registration is not instantiation: the ctor runs only when an
+engine object for class `0x28c40800` is constructed from the device
+enumeration, and every SEC2/ACR call site is additionally gated by the
+presence predicate.
+
+`_nv013774rm` (installed at OBJGPU+0x568 for `w12 & 0x1f` in {0,1}) returns
+`(bitmap >> 38) & 1` for class `0x28c40800`, where `bitmap` is the u64 at
+`_nv000597rm[OBJGPU+0xcf4] + 0x3f8 + 0xbf0`. The block is allocated and filled
+by `_nv040615rm` (`_nv035313rm(0x22240)` at 0x7421b8, the module's only store
+into `_nv000597rm`: `mov %r13, 0x0(,%rax,8)` at 0x7421df) and `_nv027657rm`
+(zero + descriptor init). `_nv013774rm`'s other source (`w12`=1) is the PTOP
+cache `*(OBJGPU+0x1fc0)+0x438`; both sources describe the same enumerated
+hardware.
+
+### B3.2 GK107's engine table has no SEC2 row
+`_nv003107rm` installs the engine-list getter at OBJGPU+0x838 from chipinfo
+w10 (u16 at chipinfo+0x10). GK107 is `w10 = 0x11`, so `w10>>5 == 0` and
+`(1 << (w10 & 0x1f)) & 0xfb8000 != 0` (bit 17) select **`_nv020449rm`**
+(0x3d2ec0) — *not* `_nv020452rm`, whose 17-row table (SEC2 at row 15) belongs
+to the `w10>>5 == 1, (1<<w10)&0x3e000` family. This corrects the earlier
+working note. `_nv020449rm` returns 8 rows of 24 bytes
+`{flags, descriptor, rm_type, globals_index, name_ptr}` at .data `0xa91300`:
+
+  row flags desc      rm_type globals  engine
+  0   00    d334df00  28      4a       GRAPHICS
+  1   03    793ceb02  18      12       CE2
+  2   08    718b3d00  03      0a       0x718b3d00
+  3   09    40446900  04      0d       0x40446900
+  4   0a    8f99e100  05      38       NVDEC
+  5   0b    e97b6c00  0b      1d       NVENC
+  6   01    793ceb00  16      10       CE0
+  7   02    793ceb01  17      11       CE1
+
+No `0x28c40800` and no globals index 38 appear anywhere in it.
+
+### B3.3 Silicon agrees exactly
+A read-only userspace BAR0 read (`gists/kepler_bar0_read.py`, nouveau still
+bound, no unbind, desktop running; control reads reproduce probe #5) returns
+eight device chains at `NV_PTOP_DEVICE_INFO` 0x22700 with
+`(CLASS>>2)&0x1fffffff` = {0,1,2,3,8,9,10,11} — exactly the flags column
+above, 0 → GRAPHICS, 1 → CE0, 2 → CE1, 3 → CE2, 8 → 0x718b3d00,
+9 → 0x40446900, 10 → NVDEC, 11 → NVENC, then 0. No SEC2 device is
+enumerated. FALCON_CPUCTL at the SEC2 window 0x87100 reads `0xbadf1100`
+(sixth independent read: probes #1–#5 plus this one), while FECS/GPCCS/PMU
+read `0x20`. A scan of every window 0x84100..0x8a100 stride 0x1000 finds
+falcons at 0x84000/0x85000/0x86000 (the other families' layout, not this
+card's SEC2) and holes at 0x87000/0x89000.
+
+### B3.4 B3 conclusion — verify-only
+SEC2 is not instantiated on GK107M, so there is no SEC2 boot sequence to
+port. 470's SEC2/ACR code is unreachable on this chip (no engine object, and
+the presence bit is clear), matching the existing "ACR not supported" stance
+for the Kepler-era legacy path. Kepler GR firmware is the host-pushed
+FECS/GPCCS load of B4; `firmware_pack.rs::request_legacy` stays a refusal for
+Kepler. No 470 write parity is owed here. B2's inherited-state reads are
+recorded in the same round (`0x100c80` = 0x00208000, `0x100cac` = 0x018554e2,
+`0x100cb0` = 0x20000006).
+Evidence: `device-info-gk107.txt`, `bar0-b3.txt`.
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
@@ -1165,4 +1231,7 @@ Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
   partitions, `[16:0]` MiB — 2 × 0x400 MiB = the card's physical 2 GiB. The
   stride, the enable source (PTOP count; the `0x21c00` fuse block is absent on
   GK107) and the `0x11120c` FBPA1 dump are all confirmed on silicon.
-- Correct GK107 `SEC2` Falcon base (`0x87100` is unimplemented; B3).
+- ~~Correct GK107 `SEC2` Falcon base~~ — **resolved (B3):** SEC2 is not
+  instantiated on GK107. 470's GK107 engine table (`_nv020449rm`, 8 rows) has
+  no SEC2 row, silicon enumerates no SEC2 device, and 0x87000 (the SEC2 base
+  in the `{base,class}` table) is a hole. Verify-only; no SEC2 boot is ported.

@@ -1,0 +1,101 @@
+Kepler B3 — SEC2 presence on GK107M (10de:0fe9), 2026-12-08
+==========================================================
+
+Method (read-only, no driver unbind)
+------------------------------------
+`gists/kepler_bar0_read.py` opens /sys/bus/pci/devices/0000:01:00.0/resource0
+read-only and preads BAR0. nouveau stayed bound and the graphical session kept
+running; nothing was unbound, no module was loaded, no register was written.
+Control reads reproduce the probe #5 values exactly (`0x0` = 0x0e7290a2,
+`0x2243c` = 2, `0x87100` = 0xbadf1100), so this path reads the same BAR0 the
+kernel driver reads.
+
+1. NV_PTOP_DEVICE_INFO(0..63) at 0x22700
+-----------------------------------------
+Word pairs are {ENUM (bit31 set), CLASS (bit31 clear)}; 0 = terminator.
+
+  i  ENUM        CLASS      type=(CLASS>>2)&0x1fffffff  runlist fifo reset intr
+  0  8006183e    00000003    0                         0       0    12    12
+  1  90828c3e    00000007    1                         4       4     6     5
+  2  94a30e3e    0000000b    2                         5       5     7     6
+  3  9c03aa3e    0000000f    3                         0       7    21     7
+  4  8428a23e    00000023    8                         1       1    17    17
+  5  8840023e    00000027    9                         2       2     1     0
+  6  8c679e3e    0000002b   10                         3       3    15    15
+  7  98c8243e    0000002f   11                         6       6    18    16
+  8+ 00000000    -           -                         (terminator)
+
+Eight devices. No other engine is enumerated.
+
+2. 470's GK107 engine table is `_nv020449rm`, not `_nv020452rm`
+--------------------------------------------------------------
+`_nv003107rm` installs the engine-list getter at OBJGPU+0x838 from chipinfo
+w10 (`u16` at chipinfo+0x10). For w10 = 0x11 (GK107, B1-verified) the test is
+`w10>>5 == 0` and `(1 << (w10 & 0x1f)) & 0xfb8000 != 0` (bit 17), so the
+installed getter is `_nv020449rm` (0x3d2ec0). `_nv020452rm` (the 17-row table
+with a SEC2 row) belongs to the `w10>>5 == 1 && (1<<w10)&0x3e000` family and is
+*not* what GK107 uses. (Correction of an earlier working note.)
+
+`_nv020449rm` returns 8 rows of 24 bytes at .data vaddr 0xa91300:
+{flags, descriptor, rm_type, globals_index, name_ptr}:
+
+  row flags desc        rm_type globals  engine
+  0   00    d334df00    28      4a       GRAPHICS
+  1   03    793ceb02    18      12       CE2
+  2   08    718b3d00    03      0a       0x718b3d00
+  3   09    40446900    04      0d       0x40446900
+  4   0a    8f99e100    05      38       NVDEC
+  5   0b    e97b6c00    0b      1d       NVENC
+  6   01    793ceb00    16      10       CE0
+  7   02    793ceb01    17      11       CE1
+
+The flags column is exactly the set of PTOP device types measured above
+{0,1,2,3,8,9,10,11}: 0->GRAPHICS, 1->CE0, 2->CE1, 3->CE2, 8->0x718b3d00,
+9->0x40446900, 10->NVDEC, 11->NVENC. Every enumerated device has a row and
+every row is enumerated. **There is no SEC2 row in GK107's table**, i.e. no
+0x28c40800 and no globals index 38.
+
+For contrast, the 17-row `_nv020452rm` table has SEC2 at row 15
+(flags 0x0d, desc 0x28c40800, index 26h=38); that family's flags are the
+device-type space in which SEC2 is 0x0d.
+
+3. Presence predicate and the block it reads
+--------------------------------------------
+`_nv013774rm` (OBJGPU+0x568, installed for w12 & 0x1f in {0,1}) returns
+`(bitmap >> 38) & 1` for 0x28c40800, where bitmap is the u64 at
+`per-chip-block + 0x3f8 + 0xbf0`. The block is `_nv000597rm[chipidx]`
+(chipidx = OBJGPU+0xcf4): `_nv040615rm` allocates it
+(`_nv035313rm(0x22240)` at 0x7421b8) and stores the pointer with the only
+store instruction that references `_nv000597rm` in the whole module
+(`mov %r13, 0x0(,%rax,8)` at 0x7421df); `_nv027657rm` zeroes it and fills the
+descriptor fields. So the predicate's bitmap is the chip's engine-presence
+word, and on GK107 the engine table that feeds it contains no SEC2 entry.
+
+4. Falcon windows on silicon
+----------------------------
+FALCON_CPUCTL at every 0x1000 window in 0x84000..0x8a000:
+
+  0x84100 00000010   0x85100 00000010   0x86100 00000010
+  0x87100 badf1100   0x88100 12810002   0x89100 badf1100
+  0x8a100 00000000
+  (controls: 0x409100 FECS 00000020, 0x41a100 GPCCS 00000020,
+   0x10a100 PMU 00000020)
+
+0x87000 is the SEC2 base in 470's `{base,class}` engine-address table for this
+chip family (.rodata 0x13e8de0 row 15 and the per-chip copy at 0x1eafea8 are
+{0x87000, 0x28c40800}; other families place SEC2 at 0x84000). On this card the
+0x87000 window is a hole, while the windows at 0x84000/0x85000/0x86000 answer
+(a second family's layout, not this card's SEC2).
+
+5. Conclusion
+-------------
+SEC2 is not instantiated on GK107M. 470 registers the SEC2 HAL constructor
+(`_nv003164rm` via the object-type registry) but no SEC2 engine object is ever
+constructed for this chip, because (a) GK107's engine table has no SEC2 row
+and (b) silicon enumerates no SEC2 device and answers nothing at the SEC2
+window. All 470 SEC2/ACR paths are gated on the presence predicate, so they
+stay unreachable here. B3 is verify-only: no SEC2 boot sequence is ported, and
+Kepler GR firmware loading is the host-pushed FECS/GPCCS path (B4).
+
+B2 verify words read in the same round (devinit state we inherit):
+  0x100c80 = 0x00208000, 0x100cac = 0x018554e2, 0x100cb0 = 0x20000006.
