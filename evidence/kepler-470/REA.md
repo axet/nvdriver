@@ -345,6 +345,31 @@ verify-only and moves the INTR_ENABLE *writer* question to B7, where the
 per-channel HAL will be ported. Cleanup clean (final driver nouveau, taint
 12801, no D-state tasks).
 
+## Live probe #5 — post-rebase regression of the B1 baseline (2026-12-08) `[O]`
+
+The branch was rebased onto `origin/master` (182 upstream commits, base
+`cf955f97` → `793ed464`, then the 14 Kepler commits). Because that rebase
+touched `adapter_start.rs`, `legacy_hal.rs`, `vram.rs`, `hardware.rs` and the
+kernel shims, the identical read-only probe was repeated with the rebased
+module (sha256 `f9fc229d…`; script:
+[`gists/kepler_live_probe5.sh`](../../gists/kepler_live_probe5.sh); full log:
+[`live-probe-5.log`](live-probe-5.log)).
+
+Result is bit-identical to probe #4 on the same card:
+
+```
+inventory 000000 0e7290a2
+inventory 000140 00000000   ← INTR_EN_0 still zero
+inventory 000144 00000000   ← INTR_EN_1 still zero
+inventory 000200 fc37b1ff   ← PMC_ENABLE unchanged
+bringup note 4c470009 80000000 / 4c47000a 00000000   ← 2 GiB
+open errno=95 (ENOTSUP)
+```
+
+Cleanup clean (nouveau rebound, taint 12801 baseline, no D-state tasks), so
+the rebase did not change the Kepler admission, refusal, inventory or sizing
+behaviour on silicon.
+
 ## Phase B1 — PMC/intr-init REA (in progress, 2026-12-08) `[A]`/`[D]`
 
 Static analysis of the 470.256.02 boot path per `PORT-PLAN.md` B1. Evidence
