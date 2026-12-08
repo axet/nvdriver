@@ -297,10 +297,13 @@ pub mod chip {
         None
     }
 
-    /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8`) into a
-    /// Maxwell/Pascal profile. On Maxwell/Pascal, `boot_0[28:24]` is arch (`0x11`/`0x12`/`0x13`)
-    /// and `boot_0[23:20]` is impl; when `boot_42` is populated, `boot_42[28:24]` / `[23:20]`
-    /// carry the same fields.
+    /// Decode `NV_PMC_BOOT_0` (`0x000000`) and the chip-dependent `PMC_BOOT_42`
+    /// word (Kepler/470: `0x000a00`; the Maxwell/Pascal-era offset used by the
+    /// existing callers: `0x0000a8`) into a chip profile. On Maxwell/Pascal,
+    /// `boot_0[28:24]` is arch (`0x11`/`0x12`/`0x13`) and `boot_0[23:20]` is impl;
+    /// when `boot_42` is populated, `boot_42[28:24]` / `[23:20]` carry the same
+    /// fields. GK107's `0xa8` reads `0xbad0011f`, so Kepler identity comes from
+    /// `boot_0` (arch `0x0e`) or the `0xa00` word, never from `0xa8`.
     pub fn profile_for_pmc_boot(boot0: u32, boot42: u32) -> Option<&'static ChipProfile> {
         let word = if (boot42 >> 24) & 0x1f != 0 {
             boot42

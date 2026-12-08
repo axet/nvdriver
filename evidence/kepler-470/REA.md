@@ -316,6 +316,35 @@ the Kepler FB sizing path is measured on silicon (probe #2), implemented and
 unit-tested against the measured values (Phase A2/A3), and verified
 end-to-end on the real card (probe #3).
 
+## Live probe #4 — B1 PMC/INTR_ENABLE verify-only baseline (2026-12-08) `[O]`
+
+Fourth read-only probe (module sha256 `ac71087d…`, container build,
+`hardware_inventory=1`), same detached procedure and safety net as probes
+#1–#3 (script: [`gists/kepler_live_probe4.sh`](../../gists/kepler_live_probe4.sh);
+full log: [`live-probe-4.log`](live-probe-4.log)). Purpose: record the state
+`devinit`/VBIOS leaves in the PMC block before any `nvidia_rs` write path
+exists, now that B1.10/B1.11 classify B1 as verify-only, and add the
+interrupt-enable pair to the inventory.
+
+Result — first open still refused with errno 95 (by design), and:
+
+```
+inventory 000140 00000000   ← PMC_INTR_EN_0: zero
+inventory 000144 00000000   ← PMC_INTR_EN_1: zero
+inventory 000200 fc37b1ff   ← PMC_ENABLE: unchanged from probe #3
+inventory 000000 0e7290a2   ← PMC_BOOT_0 unchanged
+bringup note 4c470009 80000000 / 4c47000a 00000000   ← 2 GiB again
+```
+
+Two facts follow. (1) `PMC_ENABLE` is identical to probe #3 before and after
+our BAR0 touches, confirming the read-only inventory changes nothing it does
+not own. (2) The interrupt-enable pair is **zero on a freshly-bound card**:
+`devinit` does not arm PMC interrupts, so the stock driver must program them
+later (channel/IRQ bring-up), not during adapter init. That keeps B1
+verify-only and moves the INTR_ENABLE *writer* question to B7, where the
+per-channel HAL will be ported. Cleanup clean (final driver nouveau, taint
+12801, no D-state tasks).
+
 ## Phase B1 — PMC/intr-init REA (in progress, 2026-12-08) `[A]`/`[D]`
 
 Static analysis of the 470.256.02 boot path per `PORT-PLAN.md` B1. Evidence
@@ -830,18 +859,24 @@ installer (writes device-object fnptr slots such as `+0xdb8`, `+0xdc0`,
 - Still open: which live handler performs the *write* of `PMC_ENABLE` /
   `INTR_ENABLE` on GK107, if any (B1.7-4/B1.7-6).
 
-### B1.11 PMC write hunt — closed negative for GK107 `[D]`
+### B1.11 PMC write hunt — no PMC write in the adapter-init path `[D]`/`[O]`
 
 Question: does 470 write `PMC_ENABLE` (0x200) or `INTR_ENABLE` (0x140/0x144)
-after devinit on GK107? Evidence says **no**.
+during GK107 adapter init? Evidence says **no**; probe #4 then showed the
+interrupt pair is still zero on silicon, so arming belongs to a later phase.
 
 - **Write-primitive census.** Exactly 18 `_nv033221rm` (wr32) call sites
   exist in the whole kernel object. Their offsets are engine/register
   windows (`0x88000+`, `0x88704`, `0x8a000+`, `0x1000c+`,
   `0x1610+…`, and register values loaded from tables), never `0x200`,
-  `0x140`, `0x144`, and no site sits in `_nv011947rm`. Since every HAL
-  MMIO write must go through this bounds-checked family, a fixed PMC write
-  would have shown up here.
+  `0x140`, `0x144`, and no site sits in `_nv011947rm`. A fixed PMC write in
+  the adapter-init path would have shown up here.
+  *Scope limit:* the four fnptr-table write bundles that call the
+  `_nv033148rm` primitive directly (`_nv016974rm`, `_nv009823rm`,
+  `_nv011262rm`, `_nv009946rm`; zero relocation references each) compute
+  their offset as `struct-field base + argument`, i.e. they are generic
+  RM-control accessors, not boot constants. They remain the place to look
+  when B7 needs the INTR_ENABLE writer.
 - **All `_nv036038rm` callers are query/config paths**, not hardware
   writers: `_nv011947rm` (discovery loop), `_nv021760rm` (translates
   canonical 0x202/0x203), `_nv014451rm` (implemented-bitmap get/set; may
@@ -866,9 +901,10 @@ after devinit on GK107? Evidence says **no**.
 
 **Port decision:** B1 for Kepler is a **verify-only** step. Read
 `PMC_ENABLE` and the INTR_ENABLE pair, log them, and preserve them. Do
-not emit a write sequence that 470 does not have. Probe #3 already
+not emit a write sequence that 470 does not have. Probes #3/#4 both
 recorded `PMC_ENABLE = 0xfc37b1ff` before our first BAR0 touch, consistent
-with VBIOS/devinit having programmed it.
+with VBIOS/devinit having programmed it, and probe #4 recorded both
+`INTR_EN_0/1 = 0`, so nothing in this phase may arm interrupts either.
 
 ## Open items (require deeper REA before silicon claims)
 

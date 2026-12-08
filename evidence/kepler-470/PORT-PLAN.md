@@ -223,12 +223,15 @@ not convenience:
   cluster is **read-only**; strap decoding (`_nv030314/15rm`) is installed
   only when runtime `w12 != 0`. Remaining B1: whether any GK107 path writes
   `0x200`/`0x140`/`0x144` at all. See `REA.md` B1.1–B1.10.
-  *B1 conclusion 2026-12-08:* **no such write exists.** All 18 wr32 primitive
-  call sites use engine windows, never PMC offsets; all `_nv036038rm` callers
-  are query/config paths; GK107's PMC-ish HAL slots are stubs; the only `0x200`
-  reference is a `_nv039410rm` availability query. B1 is therefore a
-  **verify-only** step (read + log `PMC_ENABLE`, preserve it), not a write
-  sequence. See `REA.md` B1.11.
+  *B1 conclusion 2026-12-08:* **no such write exists in the adapter-init path.**
+  All 18 wr32 primitive call sites use engine windows, never PMC offsets; all
+  `_nv036038rm` callers are query/config paths; GK107's PMC-ish HAL slots are
+  stubs; the only `0x200` reference is a `_nv039410rm` availability query. The
+  four fnptr-table write bundles remain unclassified and are the B7 target for
+  the INTR_ENABLE writer. B1 is therefore a **verify-only** step (read + log
+  `PMC_ENABLE`, preserve it, leave the zeroed interrupt pair alone), not a
+  write sequence; probe #4 confirmed `0x140`/`0x144` are zero on silicon before
+  our first BAR0 touch. See `REA.md` B1.11 and "Live probe #4".
 - **B2. PFB/FB init**: FBPA enable (Phase A result), per-FBPA init
   sequence, memory size publish, MC/BB config. This is the largest and
   riskiest phase — every write sequence REA'd from the exact 470 handler,
