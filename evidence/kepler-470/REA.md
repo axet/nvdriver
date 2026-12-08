@@ -95,16 +95,30 @@ liveness per the corrected name-keyed model, `gists/kepler_liveness.py`,
    `_nv043986rm`/`_nv043987rm` path in `src/nvidia/src/mmu/vram.rs` does not
    carry over.
 
-3. **The CSTATUS-summing family is dead code.** `_nv029763rm` (reads `0x100800`
-   enable/flags `&0xf`/`&0x10`, iterates enabled FBPA bits, reads CSTATUS via an
-   offset callback `(p+0x1f18)->0x1b8` at `0x20c`, masks `0x1ffff` MiB, sums,
-   writes `param_2+0x588` bytes / `+0x590` MiB, per-FB layout `+0x5b8..0x630`)
-   and its whole caller/callee tree — `_nv003072/74/75/76/79rm`, `_nv003116rm`,
-   `_nv003143rm`, `_nv029470/425rm`, `_nv030952rm`, `_nv022908/9rm`,
-   `_nv025365rm`, `_nv023896rm`, `_nv024939rm`, `_nv025363/64rm` — have **0
-   in-edges**. The four leading `_nv003074-077rm` "calls" at the top of
-   `_nv003073rm`'s decompile are Ghidra mislabels (rel32=0). Do not port any of
-   these as the sizing path.
+3. **The CSTATUS-summing family is not the GK107 sizing path.** `_nv029763rm`
+   (reads `0x100800` enable/flags `&0xf`/`&0x10`, iterates enabled FBPA bits,
+   reads CSTATUS via an offset callback `(p+0x1f18)->0x1b8` at `0x20c`, masks
+   `0x1ffff` MiB, sums, writes `param_2+0x588` bytes / `+0x590` MiB, per-FB
+   layout `+0x5b8..0x630`) and its caller/callee tree — `_nv003072/74/75/76/79rm`,
+   `_nv003116rm`, `_nv003143rm`, `_nv029470/425rm`, `_nv030952rm`,
+   `_nv022908/9rm`, `_nv025365rm`, `_nv023896rm`, `_nv024939rm`,
+   `_nv025363/64rm` — are not the sizing path, but **not** because they are
+   dead. An earlier revision called them "dead code" with "0 in-edges" and
+   called the `_nv003074-077rm` "calls" at the top of `_nv003073rm` Ghidra
+   mislabels; both claims were artifacts of the pre-correction reference model
+   (which missed 32S immediate-field stores and section-relative calls). The
+   corrected [`gists/nv470_refgraph.py`](../../gists/nv470_refgraph.py) shows
+   the family is *referenced* and internally interconnected — `_nv003073rm`
+   calls `_nv003074-077rm` through real PC32 relocs (0x88439a/0x8843a9…),
+   `_nv003072rm`→`_nv029763rm` and `_nv003116rm`→`_nv022908rm` are real 32S
+   stores, `_nv003115rm`→`_nv003116rm` a real PC32 call — i.e. *referenced*
+   is not the same as *executed on GK107* (the chip guards inside the ctor
+   chain decide that, and were not re-derived here). The sizing conclusion
+   stands on independent evidence: the raw-immediate scan finds **zero**
+   references to `0x11020c`/`0x11120c` in 470's `.text` (PORT-PLAN, "No
+   CSTATUS reads exist at all"), Phase A1 found no live sizing path for GK107,
+   and probe #2 measured the hardware path our driver actually uses (per-FBPA
+   CSTATUS sum). Do not port this family as the sizing path.
 
 4. **The live `0x100ce0`/`0x100800` readers configure; they do not size.**
    `_nv031115rm` @ `0x359480` reads `0x100ce0`, compares its partition
@@ -376,16 +390,23 @@ Static analysis of the 470.256.02 boot path per `PORT-PLAN.md` B1. Evidence
 tags per repo convention: `[A]` static analysis, `[D]` decompiled code,
 `[O]` observed on original hardware (none in this section yet).
 
-### B1.1 Liveness — the dedicated PMC/INTR HAL cluster is dead in 470
+### B1.1 Liveness — the dedicated PMC/INTR HAL cluster is referenced; GK107 never executes its writes
 
-`[A]` The `_nv003108rm`/`_nv003109rm` PMC/INTR HAL-constructor cluster and
-everything it installs has **zero incoming edges and is not data-seeded** —
-DEAD in 470, excluded from all B1 analysis. Of the 50 functions that touch
-PMC-adjacent offsets (`0x140`/`0x144`/`0x200`/`0xa00`…), only the 19
-REACHABLE ones are B1 candidates: `.rea/tmp/b1_liveness.txt`
+`[A]` An earlier revision called the `_nv003108rm`/`_nv003109rm` PMC/INTR
+HAL-constructor cluster "DEAD in 470 — zero incoming edges, not data-seeded".
+That verdict was an artifact of the pre-correction reference model: the
+corrected [`gists/nv470_refgraph.py`](../../gists/nv470_refgraph.py) finds
+one real PC32 in-edge each, from `_nv002877rm` (0x8a6ff5/0x8a7001), itself
+reached from `_nv003585rm` ← `_nv021375rm`/`_nv003313rm` — so the cluster is
+*referenced*, not dead. Whether it *executes* on GK107 is a chip-guard
+question that was not re-derived here; the settled result is the silicon one
+(B1.2+): 470/GK107 never writes `PMC_ENABLE` (0x200) or `INTR_ENABLE`
+(0x140/0x144). The 19 B1 candidate functions in `.rea/tmp/b1_liveness.txt`
 (model: [`gists/kepler_liveness.py`](../../gists/kepler_liveness.py),
 name-keyed; FUNC relocs matched by symbol name, addend only when the symbol
-is empty).
+is empty) stand as the candidate set; its "unreachable" verdicts for
+individually-referenced functions mean "not executed on the emulated GK107
+path", not "no references".
 
 ### B1.2 Write sites — no direct BAR0 PMC writes exist in live 470 code
 
@@ -1215,11 +1236,169 @@ recorded in the same round (`0x100c80` = 0x00208000, `0x100cac` = 0x018554e2,
 `0x100cb0` = 0x20000006).
 Evidence: `device-info-gk107.txt`, `bar0-b3.txt`.
 
+## Phase B4 — FECS/GPCCS firmware load REA (2026-12-08) `[D]`
+
+Method note: all liveness/reference claims here use the corrected
+[`gists/nv470_refgraph.py`](../../gists/nv470_refgraph.py) — the reference /
+call graph over all three `.rela` sections, named + section-relative (PC32
+target = `S+A+4`; 32S/64 data stores = `S+A`). Slot-installation claims are
+double-checked with [`gists/kepler_hal_slots.py`](../../gists/kepler_hal_slots.py)
+(Unicorn HAL-slot emulator) at GK107 chip words `w10=0x11 w12=0 w14=14`.
+Ghidra decompiles are not authoritative for function boundaries in this
+region — see B4.6.
+
+### B4.1 The GK107 falcon loader is `_nv020000rm`, installed at slot 0x238
+
+`_nv020000rm` (0x47b790) is the host-push FECS/GPCCS loader. It has exactly
+**one** reference in the whole object: the 32S store at `.rela.text` 0x8e1704,
+inside `_nv003104rm` (0x8e1510, 7346 B — the real falcon/GR HAL method-table
+installer), a `movq $imm32, 0x238(%rdi)` behind a chip-class mask; bit 17
+(GK107 `w10 = 0x11`) is inside the mask, so the store fires. Emulator run
+`kepler_hal_slots.py _nv003104rm 0x11 0 14` (74 stores, rc=0x20000) confirms
+slot `0x238` ← `_nv020000rm` on GK107. `_nv020000rm` is never called
+directly; it runs only via vtable dispatch through slot 0x238.
+
+Register protocol (`_nv020000rm`, window base from `_nv000299rm` + `0x1c80`):
+
+1. read the IMEM bound from `0x409620`;
+2. `0x4091c0 = 0x1000000`, then push the DMEM segment array (`param_1+0x450`,
+   count `+0x458`) dword-by-dword to `0x4091c4`, accumulating the total into
+   `+0x464`;
+3. `0x409180 = 0x1000000`, `0x409188 = 0`, then push the IMEM segment array
+   (`param_1+0x440`, count `+0x448`) dword-by-dword to `0x409184`,
+   accumulating into `+0x460`, and every 64 entries writing a block counter
+   (`& 0xffff`) to `0x409188`;
+4. zero-pad IMEM (push `0` to `0x409184`, bumping the block counter at block
+   boundaries) up to the bound from step 1;
+5. `_nv032174rm` status check on both totals, `_nv020148rm` on the sub-object
+   at `+0x200`, then `0x409100 = 2` to run the falcon; return 0.
+
+Kepler firmware is host-pushed and **unsigned** — there is no signed-bundle
+machinery in this path (contrast the Maxwell+ GSP flow). The segment arrays
+at `param_1+0x440..0x458` must be filled **before** the call; the producer is
+not yet identified (open item B4.7).
+
+### B4.2 GK107 falcon slot map (emulator-confirmed)
+
+`kepler_hal_slots.py _nv003104rm 0x11 0 14`:
+
+| slot | value | note |
+|------|-------|------|
+| 0x238 | `_nv020000rm` | host-push loader — the only load path on GK107 |
+| 0x240 | `_nv020133rm` | no-op on disk |
+| 0x2f0 | `_nv020130rm` | stub returning `0x56` (NOT_SUPPORTED) |
+| 0x1f0 / 0x1f8 | **not installed** | ctrl handlers dispatching here would fault |
+
+The `_nv020001rm`×2 / `_nv020132rm` / `_nv020131rm` family in `_nv003104rm`
+are mutually-exclusive per-chip paths that do not fire on GK107.
+
+### B4.3 The load is triggered by runtime RM control calls, not adapter init
+
+The only callers of slot `fn[0x238]` are two control-call handlers:
+`_nv040160rm` (call site 0x38dd9) and `_nv040156rm` (0x392f7), both
+`mov 0x1b0(%rax),%rdi` + `mov 0x238(%rdi),%rax` + retpoline call. The
+`_nv04015x`/`_nv040160` family shares a uniform handler shape:
+
+1. `_nv009937rm(pDev, keyA, keyB, &A, &B)` — two-key control-object lookup;
+2. require `*A+0x3b8 != 0`, else return `0x56` (NOT_SUPPORTED);
+3. read the target object at `A->0x1b0`;
+4. branch on flags at `B+0xe39` / `B+0x2d84` / `B+0xe3a`;
+5. indirect dispatch to `fn[0x1f0]` / `fn[0x1f8]` / `fn[0x238]` / `fn[0x2f8]`.
+
+`_nv040159rm` additionally requires `param_2[2]` to be a power of two, else
+`0x1f`. `_nv040156rm` also calls `fn[0x2f8]` (edx=1) and `fn[0x1f8]` (edx=0);
+`_nv040160rm` also calls `fn[0x1f0]` — slots 0x1f0/0x1f8 are not installed on
+GK107 (B4.2), so those branches would fault if reached; they sit behind the
+B-flag gates. The dispatch table at `.rodata` 0x1428310–0x1428458 holds five
+real keys (`5`, `0x1090f10101`, `0x20090f10102`, `0x2090f10103`,
+`0x2090f10104` → `_nv040158-160-159` / `_nv040156rm` / `_nv03736rm`);
+`0x11890f10106` is reloc-overwritten garbage. The table readers are not yet
+identified (open item B4.7).
+
+Consequence: 470 loads FECS/GPCCS firmware via runtime RM control calls, not
+unconditionally at adapter init. The firmware segment arrays must be uploaded
+to the target object (`A->0x1b0`, fields `+0x440..0x464`) before the load
+call. The control object comes from the `_nv003722rm` factory chain (allocates
+0x408 B, vtable `_nv040153..161rm` family at +0x320..0x358; sole caller
+`_nv003450rm` @ 0x7655c0).
+
+### B4.4 ACR — resolved by B3, no new REA owed
+
+GK107 has no ACR and no SEC2: the SEC2 presence predicate (`_nv013774rm`,
+`(bitmap>>38)&1` for class `0x28c40800`) is clear on this chip, silicon
+enumerates no SEC2 device, and 470's SEC2/ACR code is unreachable (B3.1/B3.4,
+cited — not re-derived here). No symbol named "acr" exists in 470's symtab.
+`legacy_hal.rs::acr_firmware_bundles() -> None` for Kepler is therefore
+correct; the rationale comment was upgraded from "not yet REA-ported" to
+"silicon-verified absent (B3)".
+
+### B4.5 Resolved references and corrections
+
+- **`_nv022936rm` (0x4541c0) is a size/pointer getter, not a blob:**
+  `movl $0x29,(%rsi)` (writes size 0x29 = 41 to the caller's output) +
+  `mov $.rodata+0x13e1be0,%rax` (32S reloc @0x4541c9) + ret. Exactly one
+  reference: 32S @0x8b5a88 in `_nv003117rm` → slot `0x6f0` store, guarded by
+  `esi = 1 << w10` + `test $0xfb8000` (0x8b5a6a–0x8b5a7b). Bit 17 **is** set
+  in `0xfb8000` (the `0xB0000` nibble covers bits 16/17/19), so the store
+  **fires** on GK107 — emulator-confirmed (`_nv003117rm` at `0x11 0 14`,
+  with chipinfo wired through `obj+0x90`: `0x6e8` ← `_nv022931rm`, `0x6f0` ←
+  `_nv022936rm`, `0x6f8` ← `_nv022961rm`). An earlier note claimed the 0x6f0
+  store "appears not to fire"; that was a bit-arithmetic error, corrected
+  here. The blob at `.rodata+0x13e1be0` (file 0x1E98D80) is 41 bytes of
+  zeros; its semantics (placeholder vs. real descriptor) are unresolved, and
+  no reader of slot `0x6f0` has been identified (open item B4.7).
+- **Catalog slot 0x6f8 nuance:** the `_nv022971rm` store at 0x8b6fc4
+  (guard `test $0x20,%al`, w12-derived; GK107 `w12 = 0`) does not fire — the
+  earlier "catalog slot NOT installed" decision holds for `_nv022971rm`.
+  The slot itself is not empty on GK107: it receives `_nv022961rm` via the
+  0x8b5ae2 store (GK107 takes the `w10>>5 == 0` branch at 0x8b5a99, guard
+  `(1<<w10) & 0x38000` ≠ 0 — bit 17 set).
+- **`_nv036857rm`/`_nv036858rm` cluster is NOT the FECS path:** `_nv036858rm`
+  (0x20, 26 B) merely stores `_nv036857rm` into `+0x20` of an object; its 18
+  refs are the `_nv0398xx` ctor family + four `.rodata` 64-bit stores.
+  `_nv036857rm` (0xd20, 7757 B) is a per-chip engine-method-table patcher over
+  `*(param_1+8)` (chip word `+0x530`, slots 0x38..0x520, `_nv036xxx` handlers
+  + `_nv027286rm` stub-validation returning 0x56). Its slot-0x238 store
+  (`_nv036467rm`, GM200-only word range `[0x1c040000,0x1c050000)`) is an
+  offset collision with the falcon-loader table, not FECS.
+- **`_nv002200rm` (0x761bd0) is generic infra:** a 21-byte retpoline
+  tail-call thunk (`jmp __x86_indirect_thunk_rax`, PC32 reloc @0x761be1
+  addend -4), referenced only from `.rodata` method tables
+  (0x1421638..0x1427708). Not B4-specific.
+
+### B4.6 Methodology: Ghidra decompile boundary artifacts
+
+Two confirmed artifacts in this object: `_nv002200rm.c` (bad-data halt) and
+`_nv002876rm.c` (36.6 KB — the opening matches the real ~72 B helper at
+0x8e33c0, but the body, including the `0x238 ← _nv020000rm` store, belongs
+to the `_nv003104rm` region per reloc truth). The real `_nv002876rm` sets
+`obj+0x200=obj`, `+0x1f8=obj+0x198`, `+0x1f0=obj+8` and tail-calls; it does
+NOT install a method table and does NOT touch `+0x440..0x464`.
+Reloc/refgraph + objdump headers are authoritative; never cite a Ghidra
+decompile for liveness/attribution without a reloc cross-check.
+
+### B4.7 B4 open items
+
+- Who fills `_nv020000rm`'s segment arrays (`param_1+0x440..0x464`)?
+  `_nv002876rm` ruled out; `_nv002090rm` / `_nv023894rm` / `_nv003450rm`
+  not yet read as producers.
+- Boot-time vs runtime trigger: who issues the control calls that read the
+  5-key dispatch table? (Readers not identified.)
+- Semantics of the 41-zero-byte blob at `.rodata+0x13e1be0`, and who reads
+  slot `0x6f0`.
+- Whether Kepler needs a firmware pack at all: `firmware_pack.rs::request_legacy`
+  stays a refusal until 470 says otherwise (B4 shows host-push unsigned
+  segments; no signed-bundle machinery found in the GK107 path).
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
 
-- ACR support on GK107 (`AcrFalconTarget`), FECS/GPCCS signed firmware bundles (B4).
+- ~~ACR support on GK107 (`AcrFalconTarget`)~~ — **resolved (B3/B4.4):**
+  GK107 has no ACR/SEC2; `acr_firmware_bundles() -> None` is correct
+  (silicon-verified absent, B3.1/B3.4). FECS/GPCCS load (B4): host-push
+  unsigned protocol decoded (B4.1–B4.3); still open: the segment-array
+  producer, the control-call trigger, and the 41-byte blob semantics (B4.7).
 - Kepler devinit / PMU boot sequences (B5).
 - Exact NVDEC/NVENC class IDs and copy-engine count for GK107 (B7/E).
 - Time/`NV_PTIMER` BAR0 offsets for Kepler usermode doorbells (live `0x9400`

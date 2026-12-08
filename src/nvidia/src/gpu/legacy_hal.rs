@@ -190,7 +190,9 @@ pub mod chip {
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
-                // Kepler ACR bundle selection is not yet REA-ported from 470.256.02.
+                // Kepler GK10x: ACR absent — silicon-verified on GK107M (REA
+                // B3: no SEC2 engine, presence bit clear); 470's SEC2/ACR
+                // code is unreachable on these chips.
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
                 Self::Gm200 | Self::Gm204 | Self::Gm206 => Some((0x0114_32b8, 0x0114_3200)),
@@ -229,7 +231,8 @@ pub mod chip {
     pub enum AcrFalconTarget {
         /// GM107 / GM108 and Kepler GK10x: ACR not supported in the
         /// Maxwell/Pascal HAL (`_nv016915rm` returns `0x56`); the Kepler
-        /// selection is not yet ported from 470.256.02.
+        /// absence is silicon-verified (no SEC2 engine, presence bit clear —
+        /// 470 REA B3), not merely unported.
         None,
         /// GM200..GM206 (`_nv016827rm`) & GP100 (`_nv016828rm`): ACR runs on PMU (`0x10a000`).
         Pmu,

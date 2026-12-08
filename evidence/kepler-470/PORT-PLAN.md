@@ -53,15 +53,19 @@ object at `objdump_vaddr + 0x16110e0` (verified: `_nv022908rm` objdump
   `_nv030508rm` (`0x1183a4`) — installed only on the class-1 path — runs for
   GK107, consistent with silicon: both registers read the unimplemented
   sentinel (`0xbadf1000`/`0xbadf1100`).
-- **Dead-code finding (triple-confirmed)**: the CSTATUS-summing family
-  `_nv003072/74/75/76/79rm`, `_nv003116rm` @ `0x8b1f30`, `_nv003143rm` and
-  their callee trees (`_nv029763rm`, `_nv029470/425rm`, `_nv030952rm`,
-  `_nv022908/9rm`, `_nv025365rm`, `_nv023896rm`, `_nv024939rm`,
-  `_nv025363/64rm`) all have **0 in-edges** under the corrected name-keyed
-  reachability model (`gists/kepler_liveness.py`; 16095/38815 FUNC reachable,
-  supersedes `.rea/liveness.py`). The four leading `_nv003074-077rm` "calls"
-  at the top of `_nv003073rm`'s decompile are Ghidra mislabels (rel32=0).
-  None of these may be ported as the Kepler sizing path.
+- **CSTATUS-summing family is not the sizing path (re-scoped 2026-12-08)**:
+  the CSTATUS-summing family `_nv003072/74/75/76/79rm`, `_nv003116rm` @ `0x8b1f30`,
+  `_nv003143rm` and their callee trees (`_nv029763rm`, `_nv029470/425rm`,
+  `_nv030952rm`, `_nv022908/9rm`, `_nv025365rm`, `_nv023896rm`, `_nv024939rm`,
+  `_nv025363/64rm`) were earlier reported "dead code, 0 in-edges,
+  triple-confirmed" — that was an artifact of the pre-correction reference
+  model. The corrected `gists/nv470_refgraph.py` shows the family is
+  *referenced* and internally interconnected (`_nv003073rm` calls
+  `_nv003074-077rm` through real PC32 relocs; the "Ghidra mislabels" claim
+  is retracted too). Referenced ≠ executed on GK107 (chip guards decide
+  that). The sizing conclusion is unchanged and rests on the immediate scan
+  below (470 never reads `0x11020c`/`0x11120c`) plus probe #2. None of
+  these may be ported as the Kepler sizing path.
 - **No CSTATUS reads exist at all** (decisive): the immediates `0x10020c`,
   `0x10f20c`, `0x11020c`, `0x11120c` have **zero** references in `.text`,
   live or dead (`gists/kepler_live_size_readers.py` streams the full objdump and
@@ -202,8 +206,10 @@ not convenience:
   init entry (find via `_nv003073rm`-sibling constructors and the device
   construct path); live-check `0x200` PMC_ENABLE semantics.
   *Progress 2026-12-08:* the dedicated PMC/INTR HAL cluster (`_nv003108/3109rm`)
-  is DEAD in 470; all live PMC access is thunk-idiom (vtable dispatch), no direct
-  BAR0 writes. The slot-0x13d8 tree (`_nv003093rm`) installs per-chip
+  is *referenced* (one PC32 in-edge each via `_nv002877rm` ← `_nv003585rm`;
+  the earlier "DEAD in 470" verdict was a reference-model artifact —
+  `REA.md` B1.1) and not executed on the GK107 path; all live PMC access is
+  thunk-idiom (vtable dispatch), no direct BAR0 writes. The slot-0x13d8 tree (`_nv003093rm`) installs per-chip
   interrupt-setup handlers, **but GK107 (w10=0x11, w14=14) installs none of them**
   (rigorous guard enumeration — `REA.md` B1.3). Chipinfo words now fully mapped
   (`_nv002949rm`/`_nv003185rm`/`_nv003188rm`). Boot chain mapped
@@ -273,11 +279,19 @@ not convenience:
   of B4, and the Kepler firmware pack stays a refusal. Read-only BAR0 access
   (`gists/kepler_bar0_read.py`, no unbind) is the preferred probe method from
   now on. Evidence: `REA.md` §B3, `device-info-gk107.txt`, `bar0-b3.txt`.
-- **B4. FECS/GPCCS**: bases confirmed implemented (`0x409100`/`0x41a100`);
-  REA the 470 signed-FW bundle handling and determine whether GK107 has ACR
-  at all (`legacy_hal.rs:193` notes ACR bundle selection unported; the repo
-  currently treats Kepler like GM10x/GM20x "ACR not supported" — verify
-  against 470 rather than assuming).
+- **B4. FECS/GPCCS**: REA closed for the GK107 path (`REA.md` B4.1–B4.7).
+  GK107 loads FECS/GPCCS via the host-push **unsigned** protocol:
+  `_nv020000rm` at slot 0x238 (installed by `_nv003104rm` behind a chip
+  guard; slots 0x1f0/0x1f8 not installed), triggered by runtime RM control
+  calls (`_nv04015x`/`_nv040160` family, 5-key dispatch table), with the
+  segment arrays pre-filled into the target object (`+0x440..0x464`). ACR:
+  resolved by B3 — GK107 has no ACR/SEC2, so the Kepler `None` in
+  `legacy_hal.rs` is correct (rationale comment upgraded from "not yet
+  REA-ported"). No signed-FW bundle machinery exists in the GK107 path.
+  Open (B4.7): the segment-array producer, who issues the control calls,
+  and the 41-byte blob at `.rodata+0x13e1be0` (slot-0x6f0 getter
+  `_nv022936rm`, which **does** fire on GK107 — earlier "does not fire"
+  note was a bit-arithmetic error).
 - **B5. PMU/devinit**: `0x10a100` implemented; REA the Kepler PMU boot and
   devinit sequence (470 names TBD), including any PMU firmware load.
 - **B6. GR**: context init, SW notify, runlist for `0xa097`/`0xa06f`/
@@ -286,9 +300,10 @@ not convenience:
   engine count and class assignment (open item in `REA.md`).
 - **Firmware packs**: `LoadedPack::request_legacy` currently refuses
   Kepler (`firmware_pack.rs:79`); the Kepler pack name is a reserved
-  identifier. Decide from B3/B4 REA whether Kepler needs a pack at all
-  (pre-GSP chips may boot from devinit/FW images differently) and port
-  extraction only if 470 does.
+  identifier. B4 shows GK107 GR firmware is host-pushed unsigned segments
+  (`_nv020000rm`), with no signed-bundle machinery in the path — the refusal
+  stays until the B4.7 open items (segment producer, control-call trigger,
+  41-byte blob) are resolved and 470 says a pack is needed.
 
 Live verification per subsystem: extend `KEPLER_INVENTORY` with the
 subsystem's post-state registers, run probe rounds with `bringup=` levels,
@@ -333,9 +348,13 @@ failing handler and its caller before patching (root cause, never symptom).
 - **Sentinel semantics**: `0xbadf1000`/`0xbad0011f`/`0xbadf1100` are
   "register not implemented", never data. Any ported algorithm must reject
   them (the `valid`/`0xbad` filters in `vram.rs` are the pattern).
-- **Dead code in 470**: the `_nv003116rm`/`_nv022908/9` finding shows the
-  blob contains unreferenced paths. Never port a function just because it
-  looks relevant — confirm a live reference chain first.
+- **Referenced ≠ executed**: the earlier "dead code" findings
+  (`_nv003116rm`/`_nv022908/9`, `_nv003108/3109rm`) were reference-model
+  artifacts — the corrected `gists/nv470_refgraph.py` shows those families
+  are referenced via 32S immediate-field stores and section-relative calls.
+  Never port a function just because it looks relevant, and never declare
+  one dead because a naive scan says so: confirm a live reference chain
+  first, then the chip guards that decide GK107 execution.
 - **580 bias**: anything sourced from the 580 binary (e.g. the Maxwell
   CSTATUS-sum constants) must be re-verified against 470 for Kepler; the
   repo's `MAXWELL_FBPA_CSTATUS = 0x11020c` convention is *not* evidence
@@ -343,8 +362,15 @@ failing handler and its caller before patching (root cause, never symptom).
 - **Object-file artifacts**: relocation offsets in `readelf -rW` are
   section vaddrs; calls/stores of local functions appear as
   `R_X86_64_32S` on immediate fields inside `.text` (e.g.
-  `movq $imm32, 0x4d0(%rdi)`), and "no references" conclusions need the
-  raw-byte scan as a second check.
+  `movq $imm32, 0x4d0(%rdi)`) — those stores ARE the slot installs. The
+  reference model must handle: (a) PC32 call targets = `S+A+4` (named-symbol
+  addend `-4`), (b) 32S/64 data stores = `S+A`, (c) section-relative targets
+  (`.text + target-4`), which `readelf` prints with an empty symbol name.
+  The pre-correction model missed (b)+(c) and produced spurious "dead code"
+  verdicts. objdump's printed call/jmp targets are fall-through and must not
+  be trusted for call edges; the reloc dump (`.rea/tmp/rel470_full.txt`) is
+  authoritative. Ghidra decompile function boundaries are unreliable in this
+  object too (`REA.md` B4.6).
 - **Hardware safety**: no sysfs reset/remove, no `setpci` bridge resets, no
   mmiotrace of the stock driver, no rebind back to stock `nvidia.ko` after
   `nvidia_rs`/`vfio-pci` touched a GPU, reboots are the user's call.
@@ -423,7 +449,8 @@ failing handler and its caller before patching (root cause, never symptom).
   `/dev/console` into the initramfs staging tree by bind mount because the
   container lacks `CAP_MKNOD`. `tools/validate_all.sh --offline` now reports
   no failures (3 optional steps SKIP: stock-580 parity binaries, GSP-620
-  headers, GP106 oracles); guest EDU tests pass in QEMU/KVM.- 2026-12-08 (rebase): **branch rebased onto `origin/master`** (182 upstream
+  headers, GP106 oracles); guest EDU tests pass in QEMU/KVM.
+- 2026-12-08 (rebase): **branch rebased onto `origin/master`** (182 upstream
   commits, base `cf955f97` → `793ed464`), before starting B2, because upstream
   changed exactly the files B2 will touch (`adapter_start.rs`,
   `legacy_hal.rs`, `vram.rs`, `hardware.rs`, kernel shims, `Makefile`). The 14
@@ -495,3 +522,27 @@ failing handler and its caller before patching (root cause, never symptom).
   while `gnome-shell` was still exiting, the kernel oopsed and the machine
   rebooted; `reports/incident-2026-12-08-mbp113-probe6-reboot.md` has the
   timeline and the hard gate now in the script.
+- 2026-12-08 (B4 REA): **B4 REA closed for the GK107 path** — the falcon
+  loader is `_nv020000rm` (slot `0x238`, host-push unsigned IMEM/DMEM segments
+  via the `0x1c80` window), the load trigger is runtime RM control calls (not
+  adapter init) against pre-filled `A->0x1b0 +0x440..0x464` segments, ACR is
+  resolved by B3 (no SEC2 on GK107), and the pre-correction "dead code" /
+  "not firing" claims (CSTATUS family, PMC cluster, `0x6f0` store) are
+  retracted in `REA.md` B4.5 — the reference model now uses the full reloc
+  dump (PC32 = S+A+4, 32S/64 = S+A, section-relative targets). Tooling:
+  `gists/nv470_refgraph.py` (reference/call graph) and the corrected
+  emulator scripts. Open (B4.7): segment producer, control-call dispatch
+  readers, the 41-zero-byte blob at `.rodata+0x13e1be0`. No code change: the
+  Kepler firmware pack refusal stays until B4.7 resolves.
+- 2026-12-08 (validation environment, regression): the guest step failed with
+  "invalid module format" because `/usr/lib/modules/7.3.4+deb13-amd64/vmlinuz`
+  had been replaced (mtime preserved at the 11:00 restore time, contents an
+  unrelated Ubuntu `5.15.0-202-generic` image) after the B3 commit ran green
+  with the real image. `pahole` was also missing (BTF step failed; module
+  itself linked). Recovery: `apt-get install pahole`; add
+  `deb http://deb.debian.org/debian trixie-backports main`, then
+  `apt-get download linux-binary-7.3.4+deb13-amd64` and
+  `dpkg-deb -x` → `/usr/lib/modules/7.3.4+deb13-amd64/vmlinuz` (sha256
+  `954e792b6f37…`, byte-identical to the image recorded in the passing
+  `reports/vm-adapter-*.json`). `validate_all.sh --offline` is green again
+  (2085 passed, 0 failed, both EDU guests pass).
