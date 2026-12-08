@@ -355,3 +355,31 @@ failing handler and its caller before patching (root cause, never symptom).
   `live-probe-3.log`, `gists/kepler_live_probe3.sh`. Next: Phase B (boot HAL
   port — SEC2 base, PMU/FECS/GPCCS, devinit), removing `-EOPNOTSUPP`
   incrementally per subsystem.
+- 2026-12-08 (B1): **B1 boot path fully mapped and closed as a verify-only
+  step.** `rm_init_adapter`→`_nv000712rm`→`_nv000711rm`→`_nv011947rm` is a
+  read-only PMC *discovery* path (class-0xc translator `_nv036038rm`, static
+  capability table `_nv009752rm`, per-class availability `_nv039410rm`); the
+  bounds-checked MMIO primitive family `_nv033143..148rm` is the real register
+  path; the dedicated PMC/INTR HAL cluster and the HAL record-table accessor
+  lead are dead. All 18 wr32 call sites use engine windows, never
+  `0x200`/`0x140`/`0x144`; GK107's PMC-ish HAL slots are stubs. Probe #4
+  recorded `PMC_ENABLE = 0xfc37b1ff` (same as probe #3) and
+  `PMC_INTR_EN_0/1 = 0`, so devinit leaves interrupts disarmed and B1 must not
+  write either register. The four fnptr-table write bundles
+  (`_nv016974rm`/`_nv009823rm`/`_nv011262rm`/`_nv009946rm`) are the B7 target
+  for the eventual INTR_ENABLE writer. Evidence: `REA.md` B1.1–B1.11,
+  "Live probe #4", `live-probe-4.log`, `gists/kepler_live_probe4.sh`.
+  Next: **B2 — PFB/FB init.**
+- 2026-12-08 (validation environment): the workspace was migrated to a
+  `7.3.4+deb13-amd64` host whose `/boot` is not mounted, so the old
+  `validate_all.sh` guest path broke. Restored the intended layout instead of
+  weakening checks: installed `kmod`/`busybox`/`cpio`/`sudo`/`qemu-system-x86`,
+  placed the matching `linux-binary-7.3.4+deb13-amd64` (trixie-backports)
+  `vmlinuz` at `/usr/lib/modules/7.3.4+deb13-amd64/vmlinuz`, exposed the
+  header tree at `/lib/modules/$(uname -r)/build`, removed the container's
+  default ACL on `/tmp` (it made every fresh directory `0777`, which the
+  firmware-install root-controlled-path checks correctly reject), and mapped
+  `/dev/console` into the initramfs staging tree by bind mount because the
+  container lacks `CAP_MKNOD`. `tools/validate_all.sh --offline` now reports
+  no failures (3 optional steps SKIP: stock-580 parity binaries, GSP-620
+  headers, GP106 oracles); guest EDU tests pass in QEMU/KVM.
