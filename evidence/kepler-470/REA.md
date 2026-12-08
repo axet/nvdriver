@@ -830,6 +830,46 @@ installer (writes device-object fnptr slots such as `+0xdb8`, `+0xdc0`,
 - Still open: which live handler performs the *write* of `PMC_ENABLE` /
   `INTR_ENABLE` on GK107, if any (B1.7-4/B1.7-6).
 
+### B1.11 PMC write hunt — closed negative for GK107 `[D]`
+
+Question: does 470 write `PMC_ENABLE` (0x200) or `INTR_ENABLE` (0x140/0x144)
+after devinit on GK107? Evidence says **no**.
+
+- **Write-primitive census.** Exactly 18 `_nv033221rm` (wr32) call sites
+  exist in the whole kernel object. Their offsets are engine/register
+  windows (`0x88000+`, `0x88704`, `0x8a000+`, `0x1000c+`,
+  `0x1610+…`, and register values loaded from tables), never `0x200`,
+  `0x140`, `0x144`, and no site sits in `_nv011947rm`. Since every HAL
+  MMIO write must go through this bounds-checked family, a fixed PMC write
+  would have shown up here.
+- **All `_nv036038rm` callers are query/config paths**, not hardware
+  writers: `_nv011947rm` (discovery loop), `_nv021760rm` (translates
+  canonical 0x202/0x203), `_nv014451rm` (implemented-bitmap get/set; may
+  copy `+0x26a4` and set state 1, returns `0x10005`), and `_nv018824rm`
+  @0x22f09e (queries the translation and then reads the cache words
+  `+0x2814`/`+0x2838` directly at 0x22f0b0 — direct confirmation the cache
+  is persistent state consumed outside `_nv011947rm`).
+- **The only `0x200` reference in this cluster is a query**: at 0x50940
+  `_nv011947rm` calls `_nv039410rm(adapter, 0xc, 0x200)`; success sets
+  `+0x2810 = 2`, failure sets `1`. No value is written to BAR0.
+- **GK107's PMC-ish HAL slots are stubs**: `_nv003073rm` installs
+  `_nv030112rm` @0x883480 (`repz ret`, 2 B) into `+0xdb8`,
+  `_nv030486rm` @0x8751d0 (`xor eax,eax; ret`, 3 B) into `+0xdc0`, and
+  `_nv030527rm` @0x882ef0 (`repz ret`, 2 B) into `+0xdc8`. Compare
+  `_nv030110rm` (168 B) and `_nv030111rm` (72 B), which are the real
+  handlers for other chips.
+- **Wrapper-stub map corrected/confirmed:** `_nv033219rm` @0x4c390 →
+  `_nv033146rm` wr8, `_nv033220rm` @0x4c3d0 → `_nv033147rm` wr16,
+  `_nv033221rm` @0x4c410 → `_nv033148rm` wr32, `_nv033216rm` @0x4c450 →
+  `_nv033143rm` rd8, `_nv033217rm` @0x4c490 → `_nv033144rm` rd16,
+  `_nv033218rm` @0x4c4d0 → `_nv033145rm` rd32.
+
+**Port decision:** B1 for Kepler is a **verify-only** step. Read
+`PMC_ENABLE` and the INTR_ENABLE pair, log them, and preserve them. Do
+not emit a write sequence that 470 does not have. Probe #3 already
+recorded `PMC_ENABLE = 0xfc37b1ff` before our first BAR0 touch, consistent
+with VBIOS/devinit having programmed it.
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
