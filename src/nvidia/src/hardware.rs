@@ -559,7 +559,11 @@ mod tests {
                     return Some(p);
                 }
             }
-            generic.or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+            // Kepler rows are a deliberate post-580 extension (470.256.02
+            // baseline); they sit after CMP_UNLOCK exactly as `product` does.
+            generic
+                .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| KEPLER_PRODUCTS.iter().find(|p| p.device == d))
         }
         fn check(d: u16, v: u16, s: u16) {
             match (product(d, v, s), old_product(d, v, s)) {
@@ -581,6 +585,7 @@ mod tests {
             }
             let old = d > 0x1f
                 && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
+                    || is_kepler_device(d)
                     || !LEGACY.iter().any(|r| {
                         r.device == d
                             && r.branch != 0
