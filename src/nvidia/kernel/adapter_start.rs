@@ -226,9 +226,16 @@ static INVENTORY: [(u32, u32); 23] = [
 /// `0x21c00..0x21c1c` likewise return `0x0bad0011f`/`0xbadf1000`, so those
 /// Maxwell-derived offsets do not exist on Kepler. `0xa8` is not
 /// `PMC_BOOT_42`; that register is `0xa00` and did read real identity.
-static KEPLER_INVENTORY: [(u32, u32); 18] = [
+///
+/// B1.10/B1.11 (2026-12-08) closed the PMC question: 470 for GK107 performs
+/// *discovery reads only* (no `PMC_ENABLE`/`INTR_ENABLE` write exists in the
+/// live path; the 18 wr32 call sites use engine windows). B1 is therefore a
+/// verify-only step, and `0x140`/`0x144` are read here to confirm devinit
+/// pre-programmed the interrupt masks just like `PMC_ENABLE`.
+static KEPLER_INVENTORY: [(u32, u32); 19] = [
     (0x0000_0000, 2),   // PMC_BOOT_0/1
     (0x0000_00a8, 4),   // 0xa8 block (not PMC_BOOT_42): unimplemented on GK107
+    (0x0000_0140, 2),   // PMC_INTR_EN_0/1 (Kepler): read-only, devinit-programmed
     (0x0000_0200, 1),   // PMC_ENABLE
     (0x0002_2430, 12),  // PTOP scalar topology block (0x22438 FBP count, 0x2243c ...)
     (0x0002_2540, 8),   // PTOP 0x22548 / 0x22554 (FBPA override bitmap)
