@@ -1836,6 +1836,12 @@ const NOTE_LEGACY_FW: u32 = 0x4c47_0005;
 const NOTE_LEGACY_ACR_MB0: u32 = 0x4c47_0006;
 const NOTE_LEGACY_HBM_RESTORE_FAIL: u32 = 0x4c47_0007;
 const NOTE_LEGACY_HBM_LOCK_FAIL: u32 = 0x4c47_0008;
+/// Kepler (GK10x) diagnostic VRAM size, measured by the probe-#2 CSTATUS-sum arm
+/// ([`nv_rs_core::mmu::vram::read_kepler_fb_bytes`]) and logged on the first-open refusal.
+/// Low/high 32-bit halves of the byte count; `0`/`0` means the arm refused (unreadable
+/// topology). Read-only; the refusal itself is unchanged.
+const NOTE_KEPLER_VRAM_LO: u32 = 0x4c47_0009;
+const NOTE_KEPLER_VRAM_HI: u32 = 0x4c47_000a;
 
 const LEGACY_ACR_MAX_IMAGE: usize = 24_576;
 
@@ -2399,9 +2405,28 @@ fn boot_maxwell_pascal_pre_gsp_inner(
     if profile.id.is_kepler() {
         // Read-only diagnostic: the 470.256.02 HAL has no 580-era inventory, so
         // this settles the topology/memory-size/Falcon register questions the
-        // REA still has to answer before any Kepler write path is enabled.
+        // REA still has to answer before any Kepler write path is enabled. Gated
+        // on the hardware_inventory module parameter so a production Kepler open
+        // stays a pure refusal with no BAR0 access.
         if unsafe { nv_rs_hardware_inventory() } {
             log_kepler_inventory(lease)?;
+            // Phase A4: run the probe-#2 measured sizing arm end-to-end and log the
+            // computed size (low/high 32-bit halves of the byte count; 0/0 = the arm
+            // refused). Best-effort: a register-lock failure here must NOT change the
+            // -EOPNOTSUPP refusal below, so it logs 0/0 and falls through.
+            let bytes = match unsafe { lease.lock_register_io() } {
+                Ok(mut guard) => nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+                    nv_rs_core::gpu::chip_arch::ArchFamily::Kepler,
+                    |reg| guard.read(reg).ok(),
+                )
+                .unwrap_or(0),
+                Err(_) => 0,
+            };
+            let pci = lease.pci_token();
+            unsafe {
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_LO, bytes as u32);
+                nv_rs_bringup_note(pci, NOTE_KEPLER_VRAM_HI, (bytes >> 32) as u32);
+            }
         }
         return Err(-95);
     }
