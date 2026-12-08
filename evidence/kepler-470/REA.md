@@ -213,6 +213,72 @@ Offset `0xa8..0xb4`, `0x21c00..0x21c1c` also read `0xbad0011f`/`0xbadf1000`.
 block at `0x21c00` does not exist on GK107. The `0xbad…` family is the GPU's
 unimplemented-register sentinel, not a data value.
 
+## Live probe #2 — GK107M sizing-path discovery (2026-12-08) `[O]`
+
+Second read-only probe (module sha256 `e4d3b8bd1d713a35…`, container build,
+`hardware_inventory=1`), same detached procedure and safety net as probe #1
+(script: [`gists/kepler_live_probe2.sh`](../../gists/kepler_live_probe2.sh);
+full log: [`live-probe-2.log`](live-probe-2.log)). Purpose: dump *every*
+candidate size source so silicon picks the path reproducing the card's known
+physical 2 GiB (MacBook Pro 15" Late 2013, A1398, GT 750M = GK107M, 2 GB) —
+no mechanism chosen a priori.
+
+New reads: `0x100800`, the FBPA1 unit window `0x111200..0x11122c`, and a
+strided sweep of `+0x20c` across every 0x1000-aligned unit page of the PFB
+aperture (`0x10020c..0x11f20c`, 32 reads) — this *measures* the per-FBPA
+stride instead of assuming Maxwell's layout.
+
+### Strided sweep — decisive
+
+| offset | value | interpretation |
+|---|---|---|
+| `0x10020c` | `0xbadf1100` | FBP-level `CSTATUS` unimplemented → the "FBP × count" variant dies |
+| `0x10f20c` | `0x00000400` | broadcast CSTATUS — stable across probes #1/#2 |
+| `0x11020c` | `0x00000400` | FBPA0 CSTATUS = 1024 MiB |
+| `0x11120c` | `0x00000400` | **FBPA1 CSTATUS = 1024 MiB** — Maxwell stride `((0x110+i)<<12)+0x20c` confirmed on GK107 |
+| `0x11220c` | `0xbadf2012` | FBPA2 unimplemented → the aperture truly ends at two partitions |
+| `0x11d20c`/`0x11e20c`/`0x11f20c` | `0x00000400` | identity unknown (below); outside the PTOP count range, excluded from the sum |
+
+The FBPA1 window `0x111200..0x11122c` is a fully live block with
+*per-partition distinct* values (`0x111210` = `0x80002626` vs FBPA0's
+`0x80006666`), so `0x11120c` is a real partition CSTATUS, not an aliasing
+artifact. Other words: `0x111200`=`0x028f9800`, `0x111204`=`0x02669000`,
+`0x111208`=`0xbadf1000` (hole), `0x111218`=`0x01001101` (shared with FBPA0),
+`0x11121c`=`0x00000001`.
+
+Other candidates: `0x100800` = `0x00000002` (the config word `_nv030055rm`
+RMWs at bit 24 — not a size); `0x100ce0`/`0x1183a4`/`0x21c14` re-confirmed
+dead (`0xbadf1000`/`0xbadf1100`/`0xbadf1000`); `0x100c10` changed between
+probes (`0x00fecef0` → `0x00ff5ff0`) — a dynamic status word, not geometry.
+
+### Winning path (measured)
+
+```
+size = Σ_{i=0..PTOP NUM_FBPAS-1}  CSTATUS(((0x110+i)<<12)+0x20c) & 0x1ffff  [MiB] << 20
+     = (0x400 + 0x400) MiB = 2048 MiB = 0x80000000 = 2 GiB
+```
+
+`PTOP 0x2243c` (NUM_FBPAS) = 2 is the enable source: GK107 has no fuse block
+(`0x21c00..` all `0xbadf1000`), and the hardware's own topology count matches
+the implemented aperture exactly (FBPA2 is `0xbadf2012`). The sum reproduces
+the card's physical 2 GiB; every other register candidate is either
+unimplemented or not a size. This is the hardware-verified Kepler arm: it
+matches 470's *effective* size, not a 470 register sequence (470 contains
+zero references to any of these CSTATUS offsets — Phase A1).
+
+Bits `[31:17]` of the observed CSTATUS values are zero, so the `[16:0]` MiB
+mask (Maxwell `_nv045583rm` format) is not exercised above bit 16 on this
+card; the 64 MiB..4 TiB plausibility gate is the backstop against a
+mis-decode.
+
+### Open curiosity (non-blocking)
+
+`0x11d20c`/`0x11e20c`/`0x11f20c` also read `0x400`. 470 has zero register
+references to these offsets (the single `11d20c` objdump hit is the
+instruction's own address inside `_nv038733rm`). They lie outside
+`[0, NUM_FBPAS)` and cannot affect the sum; identity unresolved. Only worth a
+window dump if a future chip shows different topology behaviour.
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
@@ -222,11 +288,11 @@ Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):
 - Exact NVDEC/NVENC class IDs and copy-engine count for GK107 (B7/E).
 - Time/`NV_PTIMER` BAR0 offsets for Kepler usermode doorbells (live `0x9400`
   reads a running timer, so `NV_PTIMER` is at the Maxwell offset).
-- ~~The GK107 generic FB physical-memory-size query~~ — **resolved as a negative
-  result (see "VRAM sizing registers — Phase A1 resolution")**: 470 has no
-  live register/table sizing path for GK107. Remaining decision: exact
-  devinit/VBIOS parity vs a hardware-verified `CSTATUS` arm (PORT-PLAN A1). If
-  the hardware-verified arm is chosen, still needed: the per-FBPA `CSTATUS`
-  stride on Kepler, the FBPA-enable source (the Maxwell fuse block at `0x21c00`
-  is absent on GK107), and a live dump of `0x11120c` (FBPA1) in probe #2.
+- ~~The GK107 generic FB physical-memory-size query~~ — **resolved**: Phase A1
+  proved 470 has no live register/table sizing path for GK107 (negative
+  result), and probe #2 measured the hardware path (see "Live probe #2"):
+  per-FBPA `CSTATUS` sum at `((0x110+i)<<12)+0x20c` over `PTOP 0x2243c`
+  partitions, `[16:0]` MiB — 2 × 0x400 MiB = the card's physical 2 GiB. The
+  stride, the enable source (PTOP count; the `0x21c00` fuse block is absent on
+  GK107) and the `0x11120c` FBPA1 dump are all confirmed on silicon.
 - Correct GK107 `SEC2` Falcon base (`0x87100` is unimplemented; B3).

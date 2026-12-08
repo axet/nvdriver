@@ -5342,8 +5342,9 @@ fn wave8_wpr_info_three_tier_vram_pascal_uvm_and_ptop_discovery() {
         Some((0x0003_f000_0000, 0x0003_f0f1_ffff))
     );
 
-    // 2. 3-tier VRAM sizing: Maxwell (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000, NOT the
-    //    broadcast 0x10f20c), Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
+    // 2. Tiered VRAM sizing: Kepler (sum of per-FBPA CSTATUS 0x11020c + i * 0x1000 over the
+    //    PTOP NUM_FBPAS partitions), Maxwell (same sum, NOT the broadcast 0x10f20c),
+    //    Pascal/Volta/Turing (0x100ce0), Ampere+ (0x1183a4).
     assert_eq!(
         read_vram_bytes_for_family(ArchFamily::Maxwell2, |r| {
             Some(match r {

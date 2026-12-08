@@ -226,7 +226,7 @@ static INVENTORY: [(u32, u32); 23] = [
 /// `0x21c00..0x21c1c` likewise return `0x0bad0011f`/`0xbadf1000`, so those
 /// Maxwell-derived offsets do not exist on Kepler. `0xa8` is not
 /// `PMC_BOOT_42`; that register is `0xa00` and did read real identity.
-static KEPLER_INVENTORY: [(u32, u32); 16] = [
+static KEPLER_INVENTORY: [(u32, u32); 18] = [
     (0x0000_0000, 2),   // PMC_BOOT_0/1
     (0x0000_00a8, 4),   // 0xa8 block (not PMC_BOOT_42): unimplemented on GK107
     (0x0000_0200, 1),   // PMC_ENABLE
@@ -238,12 +238,22 @@ static KEPLER_INVENTORY: [(u32, u32); 16] = [
     (0x0010_f20c, 1),   // Maxwell broadcast FBPA CSTATUS
     (0x0011_020c, 4),   // FBPA0 CSTATUS + following words (not per-FBPA stride)
     (0x0011_83a4, 1),   // 470 `_nv030508rm` word (unimplemented on GK107)
+    // Probe #2: the two size-source candidates probe #1 never read.
+    (0x0010_0800, 1),   // `_nv030055rm` config RMW word (bit 24): FBPA enable candidate
+    (0x0011_1200, 12),  // FBPA1 unit window: CSTATUS at 0x11120c + surrounding context
     (0x0000_9400, 4),   // PTIMER
     (0x0010_a100, 1),   // PMU FALCON_CPUCTL
     (0x0008_7100, 1),   // SEC2 FALCON_CPUCTL (unimplemented at this GK107 offset)
     (0x0040_9100, 1),   // FECS FALCON_CPUCTL
     (0x0041_a100, 1),   // GPCCS FALCON_CPUCTL
 ];
+
+/// Probe #2 strided sweep: `(first, stride, count)` words. Reads the `+0x20c`
+/// `CSTATUS` word of every 0x1000-aligned unit page across the PFB aperture
+/// (`0x10020c..0x11f20c`), so the per-FBPA stride and the FBPA1 partition
+/// location are measured on silicon instead of assumed from Maxwell's
+/// `((0x110 + i) << 12) + 0x20c` layout. Read-only, like the table above.
+static KEPLER_INVENTORY_STRIDED: [(u32, u32, u32); 1] = [(0x0010_020c, 0x1000, 32)];
 
 /// Diagnostic only. It performs no writes and is not part of initialization.
 fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
@@ -259,12 +269,21 @@ fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
 }
 
 /// Diagnostic only: Kepler has no 580-era inventory table, so read the words
-/// the 470.256.02 REA still needs to resolve. No write is made.
+/// the 470.256.02 REA still needs to resolve, plus probe #2's size-path
+/// discovery sweep (every candidate sizing source, so the working path is
+/// measured on silicon rather than chosen a priori). No write is made.
 fn log_kepler_inventory(lease: &GpuLease) -> Result<(), i32> {
     let mut guard = unsafe { lease.lock_register_io() }?;
     for &(first, count) in KEPLER_INVENTORY.iter() {
         for index in 0..count {
             let offset = first + index * 4;
+            let value = guard.read(offset)?;
+            unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
+        }
+    }
+    for &(first, stride, count) in KEPLER_INVENTORY_STRIDED.iter() {
+        for index in 0..count {
+            let offset = first + index * stride;
             let value = guard.read(offset)?;
             unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
         }
@@ -2415,7 +2434,7 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 
     let mut guard = unsafe { lease.lock_register_io() }?;
 
-    // 0. 3-tier VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
+    // 0. Tiered VRAM sizing (Maxwell: per-FBPA CSTATUS sum of `_nv043986rm`/`_nv043987rm`,
     //    Pascal `0x100ce0` bitfield; stock uses `_nv041679rm` from GP102, GP100 takes `_nv043987rm`),
     //    NV_PMC_ENABLE (0x200) & NV_PTOP_DEVICE_INFO (0x22700, _nv028142rm) runlist discovery.
     let family = if profile.id.is_pascal() {

@@ -26,7 +26,7 @@ All uncommitted on the working tree; container builds pass
 | `KEPLER_PROFILES` (3 entries) | `src/nvidia/src/gpu/legacy_hal_data.rs:225` | identity/class data from the 470 chip table |
 | `KEPLER_PRODUCTS` (22 `GK107M` IDs) + `is_kepler_device()` | `src/nvidia/src/hardware.rs` | admission ahead of the 580 legacy blacklist |
 | Dual probe gate: PCI ID **and** `(boot42 arch 0x0e, impl)` → `ArchFamily::Kepler` | `src/nvidia/kernel/gpu.rs:874` (`KernelGpu::prepare`) | done, admission test passes |
-| `KEPLER_INVENTORY` read-only diagnostic | `src/nvidia/kernel/adapter_start.rs:231` | captured in live probe #1 |
+| `KEPLER_INVENTORY` read-only diagnostic | `src/nvidia/kernel/adapter_start.rs:231` | captured in live probes #1/#2 |
 | First-open refusal `-EOPNOTSUPP` before any BAR0 write | `adapter_start.rs:2320` (`boot_maxwell_pascal_pre_gsp_inner`), `rmapi_engine.rs:3676/5238` (`activate_legacy`), `firmware_pack.rs:79` (`request_legacy`) | intentional; removed incrementally per phase below |
 
 **Live probe #1** (`live-probe-1.log`, 2026-12-07) proved: insmod rc=0,
@@ -152,30 +152,34 @@ probe-#1 values. No register writes yet.
   in-edges); the absolute CSTATUS offsets have zero references; the live
   `0x100ce0`/`0x100800` readers only configure; the "live `0x20c`" pair is
   display/EDID; the chip table has no size field. 470's size must come from
-  devinit/VBIOS (non-register) or from the hardware-exposed `CSTATUS`
-  (probe #1: `0x400`/partition × 2). **Decision required** before A2:
-  - **(a) exact devinit/VBIOS parity** — REA the 470 devinit/VBIOS
-    memory-size publish path. Highest fidelity, but devinit is an opaque
-    per-chip blob and the source is not a register read; high effort,
-    uncertain extractability, and our clean-room driver has no VBIOS to parse
-    the same way.
-  - **(b) hardware-verified `CSTATUS` arm** — size GK107 from the per-FBPA
-    `CSTATUS` sum the silicon already reports (`0x400` MiB/partition). Matches
-    470's *effective* size, not a 470 register sequence; must not reuse the
-    Maxwell fuse-based enable mask (the `0x21c00` fuse block is absent on
-    GK107), so the FBPA-enable source + per-FBPA stride need REA/live
-    confirmation (probe #2 dumps `0x11120c`).
-  Record the chosen rationale in `REA.md` before implementing.
+  devinit/VBIOS (non-register) or from the hardware-exposed `CSTATUS`.
+  **Resolution (2026-12-08, user-directed)**: rather than choosing a
+  mechanism a priori, *every* candidate register path was dumped on silicon
+  and the hardware picked. Probe #2 (strided `+0x20c` sweep across the whole
+  PFB aperture + FBPA1 window + `0x100800`) measured the winning path:
+  `Σ CSTATUS(((0x110+i)<<12)+0x20c) & 0x1ffff` MiB over `PTOP 0x2243c`
+  (NUM_FBPAS=2) partitions = 2 × 0x400 MiB = **2 GiB = the card's physical
+  size**. Every other candidate is unimplemented or not a size (`0x10020c`,
+  `0x100ce0`, `0x1183a4`, `0x21c14` all `0xbad…`; `0x100800` is a config
+  word). The enable source is the PTOP topology count itself (GK107 has no
+  fuse block); the Maxwell FBPA stride formula is confirmed on GK107
+  silicon. Evidence: [`REA.md`](REA.md) "Live probe #2",
+  [`live-probe-2.log`](live-probe-2.log). This is the hardware-verified
+  `CSTATUS` arm: it matches 470's *effective* size, not a 470 register
+  sequence — recorded as the divergence, honestly.
 - **A2. Implement** `ArchFamily::Kepler` arm in
   `src/nvidia/src/mmu/vram.rs` mirroring the verified algorithm (same
   `valid`/`VRAM_BYTES_PLAUSIBLE` gating as other families; `0xbad…`
-  sentinels rejected).
-- **A3. Offline tests**: unit test fed with the probe-#1 inventory values
+  sentinels rejected). — done 2026-12-08 (`read_kepler_fb_bytes`).
+- **A3. Offline tests**: unit test fed with the probe-#1/#2 inventory values
   (expect 2 GiB); negative tests (`0xbadf…`, zero, all-ones, implausible
   sum) must return `None`. Add the live values to the oracle fixture set.
-- **A4. Live probe #2** (read-only): enable sizing in the prepare path but
+  — done 2026-12-08.
+- **A4. Live probe #3** (read-only): enable sizing in the prepare path but
   keep the first-open refusal; verify the computed size is logged and
-  equals 2 GiB on silicon. Exit: probe-#2 log in `evidence/kepler-470/`.
+  equals 2 GiB on silicon. Exit: probe-#3 log in `evidence/kepler-470/`.
+  (Probe #2 already dumped every input the arm reads; probe #3 verifies the
+  *computed* result end-to-end.)
 
 ## Phase B — Boot HAL port (pre-GSP, in 470 order)
 
@@ -289,3 +293,14 @@ failing handler and its caller before patching (root cause, never symptom).
   table has no size field. 470 has no register/table GK107 sizing path —
   size is devinit/VBIOS-published or hardware-`CSTATUS`. Decision point
   (a)/(b) recorded in Phase A1; awaiting direction before A2.
+- 2026-12-08: **A1 resolved empirically — probe #2 measured the sizing path.**
+  Per user direction ("try all paths… not choice one"), the inventory grew a
+  strided `+0x20c` sweep over the whole PFB aperture (`0x10020c..0x11f20c`),
+  the FBPA1 window and `0x100800`; probe #2 ran clean on mbp113 (6 s, no
+  hang, taint unchanged, nouveau rebound). Result: FBPA0/FBPA1 CSTATUS both
+  `0x400` MiB, FBPA2 unimplemented, FBP-level `0x10020c` unimplemented,
+  `0x100800` a config word — the PTOP-counted per-FBPA CSTATUS sum is the
+  only path reproducing the physical 2 GiB. A2 (`read_kepler_fb_bytes`) +
+  A3 (offline tests fed with the live values) implemented; next is A4
+  (live-verify the computed size). Evidence: `REA.md` "Live probe #2",
+  `live-probe-2.log`, `gists/kepler_live_probe2.sh`.
