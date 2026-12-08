@@ -212,9 +212,17 @@ not convenience:
   discovery orchestrator (pure vtable dispatch). `func_0x0206d600` resolved as a
   Ghidra artifact (indirect `__x86_indirect_thunk_rax` dispatch). The 0x143xxxx
   "HAL table" is a record table via accessor stubs (`_nv003439rm` is a record
-  walker); ctor lineage corrected (`_nv003273rm`→`_nv003545rm`). Remaining B1:
-  identify GK107's HAL row + the class-0xc PMC handlers it installs, and pin the
-  concrete BAR0 write primitive. See `REA.md` B1.1–B1.9.
+  walker); ctor lineage corrected (`_nv003273rm`→`_nv003545rm`). *Progress
+  2026-12-08 part 2:* the class-0xc discovery machinery is fully decoded —
+  `_nv036038rm` (translate+verify, 11-class candidate order), `_nv009752rm`
+  (static `offset × class → sub-offset` table, 9×48 B, dumped),
+  `_nv039410rm` (per-class availability bitmap) — and `_nv011947rm`'s probe
+  loop is confirmed to fill `+0x2814`/`+0x2838` in place (no separate cache
+  filler). The real MMIO path is the bounds-checked primitive family
+  `_nv033143..148rm` with `{base,size}` window descriptors. For GK107 this
+  cluster is **read-only**; strap decoding (`_nv030314/15rm`) is installed
+  only when runtime `w12 != 0`. Remaining B1: whether any GK107 path writes
+  `0x200`/`0x140`/`0x144` at all. See `REA.md` B1.1–B1.10.
 - **B2. PFB/FB init**: FBPA enable (Phase A result), per-FBPA init
   sequence, memory size publish, MC/BB config. This is the largest and
   riskiest phase — every write sequence REA'd from the exact 470 handler,

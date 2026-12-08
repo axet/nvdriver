@@ -490,8 +490,12 @@ resolution for the slot-0x13d8 consequence.
    `_nv018440rm`/`_nv024632/33rm`/`_nv031042/054rm`/`_nv015170/16162rm`; also
    establish when `_nv003093rm` first runs (its only callers are the thin
    `_nv002870rm` wrapper @0x80bb71 and the RM-control `_nv023174rm` @0x43f82f).
-3. The concrete BAR0 write primitive behind the `[obj+0x36d0]`→vtable
-   slot 0x10 dispatch.
+3. ~~The concrete BAR0 write primitive behind the `[obj+0x36d0]`→vtable
+   slot 0x10 dispatch~~ **Resolved 2026-12-08 (B1.10):** the write
+   primitive is `_nv033148rm` (wr32 @0x998060) in the bounds-checked
+   window-descriptor family `_nv033143..148rm`; `obj->0xa0` → fnptr
+   `+0x298` → `_nv033221rm` stub. The remaining unknown is only the
+   `[obj+0x36d0]`-specific strap fast path (see B1.10 open items).
 4. ~~Where 470 does its boot-time PMC init if not in the dead cluster~~
    **Partially resolved 2026-12-08 (B1.9):** `_nv000712rm` is memory-region
    setup, NOT PMC init; `_nv000734rm` is a trivial stub. The boot chain is
@@ -512,6 +516,10 @@ resolution for the slot-0x13d8 consequence.
    (`_nv003273rm`→`_nv003545rm`, not `_nv003073rm`). Identify the row serving
    GK107 and the PMC (class-0xc) handlers it installs — this is the concrete
    BAR0 write path B1 still needs. See B1.9.
+   **Updated 2026-12-08 (B1.10):** this is largely answered at the
+   *discovery* layer — the class-0xc machinery is `_nv036038rm` +
+   `_nv009752rm` + `_nv039410rm`, and `_nv011947rm` drives it read-only.
+   What remains is whether any GK107 path *writes* `0x200`/`0x140`/`0x144`.
 
 ### B1.8 Toolchain notes (post-MCP-removal)
 
@@ -618,6 +626,209 @@ not a BAR0 read.
 **Assert tags.** `0x3921000`/`0x3e31000` are `_nv032177rm` assert-location tags
 (with hash 0xe4a47bb), not register values; other tags seen: 0xeadace5/0x6090000,
 0xe3b5d95/0x7c10000, 0xe3b5d95/0x7c50000.
+
+### B1.10 PMC implementation-discovery machinery + MMIO primitives (2026-12-08 session, part 2) `[D]`
+
+**`.rodata` file-offset convention — settled empirically.** `.rodata` has
+`sh_addr = 0x20`, `sh_offset = 0xac71a0`, and its section symbol has
+`st_value = 0`, so a `R_X86_64_32S` addend `A` resolves to file offset
+`0xac71a0 + A` / vaddr `0x20 + A` (Ghidra address = `0x100000 + vaddr`).
+Verified two ways: (a) the chip-identity table rows (class `0x0e`, impl
+`4/6/7`) land at file `0xadd9d4`; (b) scanning `.rodata` for the unique
+signature `dword[p]=0x200, [p+0x30]=0x201, [p+0x60]=0x202` finds exactly
+one hit, section offset `0x1337860` → file `0x1dfea00`. Earlier apparent
+"random bytes" came from adding only part of the base (`0x1bfe…` instead
+of `0x1dfe…`). The 32-bit values in these tables are *data*, not reloc
+addends; the only relocations in the region are three `R_X86_64_64`
+sites at section offsets `0x1337800/08/10` (→ `.text` `0x502c0`/`0x501b0`).
+
+**`_nv036038rm` @0x4fee0 (359 B) = translate-and-verify reader.** Full
+derived pseudocode (every path disassembled):
+
+```
+status translate(adapter, int *class, uint32 *offset):
+    if (!class)  assert(0x1b20000)             # _nv032177rm/0x7617b0 pair
+    if (!offset) assert(0x1b30000)
+    c = *class;  o = *offset
+    if (c <= 0xa):
+        if (o <= 0x1ff) return 0               # no-op, values untouched
+        return _nv009752rm(c, o, offset) ? 0 : 0x56   # static canonical map
+    if (o <= 0x1ff): assert(0x1ca0000); return 0x1f
+    idx = o - 0x200
+    if (adapter->impl_mask[+0x285c] >> idx) & 1:       # cached translation
+        *class  = adapter->A[+0x2814+4*idx]
+        *offset = adapter->B[+0x2838+4*idx]
+        return 0
+    for cand in [4,3,2,1,0,5,6,10,7,8,9]:               # rodata+0x1337824
+        uint32 v
+        if (_nv009752rm(cand, o, &v) != 0)      continue
+        if (_nv039410rm(adapter, cand, v) != 0) continue
+        *class = cand;  *offset = v;  return 0
+    return 0x56
+```
+
+Two details that matter: the success path stores through the *caller's*
+pointers (`mov %r12d,0x0(%r13)` / `mov %edx,(%r15)` @0x50028), and the
+loop bound is a relocated `cmp $list_end,%rbx` (addend
+`.rodata+0x133784c` @0x4ff91) — the first candidate `4` is implicit
+(`mov $0x4,%r12d`), then the ten-entry list supplies `3,2,1,0,5,6,10,7,8,9`,
+i.e. all eleven classes exactly once. Candidates are tried in that fixed
+order; first `(class, sub-offset)` pair that both maps and validates wins.
+Read registers: `%r14`=adapter, `%r13`=&class, `%r15`=&offset, `%rbx`=list
+cursor, `%r12d`=candidate.
+
+**`_nv009752rm` @0x4fd90 (171 B) = static canonical-offset table.** Guards
+in order: `out != NULL` (else assert `0x1560000`), `class <= 0xa` (assert
+`0x1590000`), `offset > 0x1ff` (assert `0x15c0000`); any failure → `0x1f`.
+Scans **9 entries × 48 B** at `.rodata+0x1337860`, entry =
+`{canonical_offset, class0…class10}` (12 dwords). On a canonical-offset
+match it returns `entry[1+class]`: `0` → `0x56`, else `*out = value`,
+return `0`; no match → `0x57`. Table contents, read from file `0x1dfea00`:
+
+```
+offset   c0  c1  c2  c3  c4  c5  c6  c7  c8  c9 c10
+0x200     3   5   5   5   5   0   0   5   0   0   0
+0x201     4   6   6   6   6   0   0   6   0   0   0
+0x202     6  10   0  10  10   0  10   0   0   0  10
+0x203     7  11   0  11  11   0  11   0   0   0  11
+0x204     0  12  12  12   0   0   0   0   0   0   0
+0x205     5  13  19  13   0   0  13   0   0   0  13
+0x206     0  14   0  14   0   0   0   0   0   0   0
+0x207     0  16  16  16   0   0   0   0   0   0   0
+0x208     0   0   0  21   0   0   0   0   0   0   0
+```
+
+**`_nv039410rm` @0x50050 (286 B) = per-class availability validator.**
+Entry requires `class <= 0xa || class == 0xc` (else assert `0xb00000` →
+`0x1f`). Calls `_nv036038rm(adapter,&class,&offset)`; non-zero → `0x56`.
+The *resolved* class must be `<= 0xa` (else assert `0xb70000` → `0x1f`).
+Per-class state block is `adapter + 0x26a0 + class*28`; `state = block[0]`:
+
+- `state == 2 || state == 4`: `maxbyte = block[0xc]`; if `(offset>>3) >
+  maxbyte` → `0x56`; else test bit `offset&7` of byte
+  `block[4 + (offset>>3)]` (i.e. the 8-byte bitmap at `0x26a4`). Bit set
+  → `0`; clear → `0x56`.
+- `state == 1` → `0x59` (present but unavailable).
+- anything else → assert `0xdb1000`, return `0x57`.
+
+Status codes: `0x56` = not supported / no implementing class, `0x57` =
+invalid argument / table miss / unknown state, `0x59` = state-1
+unavailable, `0x1f` = assert/fatal (assert idiom is the
+`_nv032177rm(hash 0xe4a47bb, tag)` + `_nv031507rm()` pair).
+
+**Who fills `+0x2814` / `+0x2838` — resolved: `_nv011947rm` itself, through
+`_nv036038rm`'s caller pointers.** The probe loop at `0x50590..0x505fc`
+is:
+
+```
+adapter->impl_mask[+0x285c] = 0
+r12 = &adapter->A[0]                       # 0x2814
+for (off = 0x200; off <= 0x208; off++):     # 9 iterations, stride 4
+    r12[0]        = 0xc                     # pre-fill class = PMC (0xc)
+    *(r12 + 0x24) = off                     # pre-fill offset (0x2838 + 4*i)
+    rc = _nv036038rm(adapter, &r12[0], &r12[9])
+    if (rc == 0 && r12[0] != 0xc)
+        adapter->impl_mask |= 1 << (off - 0x200)
+    r12 += 1                                # dwords
+```
+
+`0x2838 - 0x2814 = 0x24`, so the two arrays are 9 dwords each
+(`A[0..8]` at `0x2814`, `B[0..8]` at `0x2838`), followed by the 32-bit mask
+at `0x285c` — exactly one slot per canonical offset `0x200..0x208`. The
+pre-fill is the failure detector: if no class implements the offset the
+translator leaves `class = 0xc` and no mask bit is set. On success it
+overwrites the same two words in place (0x50028), because the caller passed
+the array elements themselves as in/out pointers. There is **no separate
+cache-fill function**; the earlier "direct displacement store" search
+failed because the stores are `mov %r12d,0x0(%r13)` / `mov %edx,(%r15)`,
+not absolute `+0x2814` displacements. Cache hits (0x4ff4b) read the same
+two arrays.
+
+**MMIO primitive family — the real BAR0 access path.** Six bounds-checked
+primitives: `_nv033143rm` rd8 @0x9980d0, `_nv033144rm` rd16 @0x998110,
+`_nv033145rm` rd32 @0x998150, `_nv033146rm` wr8 @0x997fe0,
+`_nv033147rm` wr16 @0x998020, `_nv033148rm` wr32 @0x998060. Signature
+`(adapter, window, offset[, value])`; the window descriptor is
+`{base@0, size@0x10}`, and an out-of-bounds access asserts via
+`_nv032177rm` (tag `0xed2ad0a`). The rd32/wr32 variants first call
+validate hooks `_nv040618rm`/`_nv040619rm`; a non-zero byte result
+short-circuits and skips the access. Wrapper stubs `_nv033216rm` …
+`_nv033221rm` (@`0x4c390..0x4c527`) load `obj->0xa0`, dispatch fnptr
+`+0x298` through `__x86_indirect_thunk_*`, and tail-call the primitive;
+the rd32 stub `_nv033218rm` has 41 call sites, the wr32 stub
+`_nv033221rm` 18. Write bundles `_nv009823rm`/`_nv011262rm`/
+`_nv016974rm`/`_nv009946rm` have zero reloc refs (fnptr-table reachable
+only). **Port consequence:** the Rust MMIO helper should preserve the
+window-descriptor bounds model instead of raw pointer arithmetic, and the
+rd32/wr32 validate-hook short-circuit ordering.
+
+**Strap-decoder family and slots `0x1000`/`0x1008` — GK107 is conditional,
+not fixed.** `_nv030314rm` and `_nv030315rm` are byte-identical (101 B,
+one-shot guarded by `obj+0x1458`): read a strap word from
+`[obj->0x1b8]->0x1000` (same object, `_nv002850rm` sets `obj->0x1b8=obj`),
+then `+0x145c = (w>>16)&0xff`, `+0x1460 = 0x200 << ((w>>24)&0xf)`,
+`+0x146c = w & 0xffff`, `+0x1464 = w>>28`. `_nv030316rm` (143 B) adds
+`+0x1468 = w & 0xffff` and, when that is zero, an assert plus
+`+0x146c = 0x200<<n / (w&0xffff)`. `_nv030317rm` (199 B) is the richer
+consumer variant. Providers: `_nv030809rm` (35 B) calls
+`_nv035988rm(obj+0x2910, 0, 0, <desc>, 0)` → `_nv011261rm(dev,
+&obj->0x20, …, 0x20, …)`, which resolves the BAR offset then selects
+rd8/rd16/rd32 by width; `_nv030810rm`/`_nv030811rm`/`_nv030812rm` are
+variants selected by w10 mask; `_nv030808rm` is `return 0`;
+`_nv030318rm` is a nop.
+
+Installer dispatch in `_nv003073rm`:
+
+- `w12` is **runtime**, not a chip constant: `_nv003188rm(iVar6)` maps
+  `1→0, 2→1, 3→2` and leaves the field untouched otherwise, and
+  `_nv023531rm` computes `iVar6 ∈ {1,2,3}` from boot flags
+  (`code_r0x0163ac70` and the `iVar6 = 1/2/3` assignments).
+- `w12 == 0` → slot `0x1000 = _nv030808rm` (returns 0), slot
+  `0x1008 = _nv030318rm` (nop).
+- `w12 ∈ {1,2}` and w10 class 0/1 → `_nv030316rm`/`_nv030317rm` for
+  w10 ∈ `0x43f`/`0x23ebe000`, and `_nv030809rm.._nv030812rm` for
+  w10 ∈ `0xfb8000`/`0x1f000000`. The `_nv030314rm`/`_nv030315rm`
+  installs at `code_r0x01e9b283` (`0x3fb8000`/`0x1c000000`) live only on
+  this branch.
+- GK107 (`w10 = 0x11`, `w10>>5 = 0`) therefore reaches the strap decoders
+  only if `w12 != 0` at run time. **Do not treat `+0x145c…` strap fields as
+  a fixed part of Kepler bring-up**; confirm `w12`/`+0x1458` on silicon
+  before porting them.
+
+**Identity and installer corrections (same session).** `_nv023531rm`
+@0x29ab0 is the GPU attach/identity handler (called from `_nv000712rm`
+@0x9a2485): it reads `PMC_BOOT_0` (0x0) and `PMC_BOOT_42` (0xa00) through
+`_nv033145rm`, decodes chip/revision, then calls `_nv003591rm` →
+`_nv002882rm` → `_nv002949rm` to fill `subobj+0x10` (w10, via
+`_nv003185rm`), `+0x12` (w12) and `+0x14` (w14, family map `0→14`). It is
+not a PMC writer. `_nv003073rm` @0x884390 is a per-chip handler-table
+installer (writes device-object fnptr slots such as `+0xdb8`, `+0xdc0`,
+`+0x1000`, `+0x1008`, `+0x1010`), also not a register writer.
+
+**Consequences for the Kepler port.**
+
+1. For GK107 the 470 "PMC init" is *discovery and read*: this cluster
+   issues no BAR0 writes. `PMC_ENABLE` (0x200) and the INTR_ENABLE pair
+   (0x140/0x144) must be treated as read/verify/preserve unless a live
+   trace later proves a write. Probe #3 already saw `PMC_ENABLE =
+   0xfc37b1ff` before our code touched BAR0, consistent with VBIOS/devinit
+   having programmed it.
+2. Reproducing the *observable* discovery results (implemented mask, per-
+   class cache, availability state `+0x2810`) is safe and useful for
+   diagnostics; inventing a different class mapping is not. The static
+   table above is the canonical `(offset × class) → sub-offset` map.
+3. The MMIO primitive family is the template for our BAR0 accessor
+   (bounds-checked window descriptor, validate-hook short-circuit).
+
+### B1.10 open items (supersede/extend B1.7)
+
+- Confirm GK107's runtime `w12` (and whether `+0x1458` is ever set) on
+  silicon before deciding on strap support.
+- The `[obj+0x36d0]` → vtable-slot `0x10` fast path inside `_nv035988rm`
+  (strap read) still needs its final target identified; the generic write
+  primitive is `_nv033148rm` (via `_nv033221rm`).
+- Still open: which live handler performs the *write* of `PMC_ENABLE` /
+  `INTR_ENABLE` on GK107, if any (B1.7-4/B1.7-6).
 
 ## Open items (require deeper REA before silicon claims)
 
