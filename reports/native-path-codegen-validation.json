@@ -87,11 +87,11 @@
       216
     ],
     [
-      "nv_rs_codegen_audit::native_program::populate",
+      "<nv_rs_codegen_audit::irq::ColdPciPolicy>::resolve",
       216
     ]
   ],
-  "object_sha256": "e44d36b1a38423df1f3918b41bf2dc4dc8a7ec248eb5a348ee8bd9ca18e38559",
+  "object_sha256": "07e6913f10a62fb295cdde60eb61757cc7bd4f5a45bea47711f377b71ca27fdf",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
