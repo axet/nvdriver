@@ -86,35 +86,40 @@ these are real on this part and what nouveau left programmed.
 The user's rule: enumerate the paths, do not preselect one.
 
 **Path A — warm handoff, panel already lit.**
-Unbind nouveau while the eDP panel is on; the SOR is trained, VPLL runs, and
-the panel is powered. Load `nvidia_rs`, point the existing head/window at our
-buffer, leave SOR/PLL/panel untouched.
-- Cheapest and highest probability of first visible pixels.
-- Risk: nouveau's remove path (`nv50_disp_fini`) disables display interrupts
-  and channels, and runtime PM may power the engine down. If the head keeps
-  scanning after unbind, A is viable; if it does not, A is dead.
-- Decided by experiment B9.0b (read-only register capture after unbind).
-
-**Path B — cold init from an unbound GPU.**
-Full sequence: VPLL, SOR power, eDP link training via AUX/DPCD, panel power
-sequence, head/window/immediate programming, backlight. This is the durable
-path and the real deliverable; A only shortens time-to-first-pixels.
-
-**Path C — external output first.**
-If the DCB says an HDMI/DP port is wired to this GPU, TMDS/DP on an external
-monitor may be easier to verify visually than the internal panel (no panel
-power sequencing, no backlight). Enumerate DCB entries and prefer an external
-port for the first *visible* proof if a monitor is attached.
+Unbind nouveau while the eDP panel is on and keep its head/SOR running.
+**Dead, measured (B9.0b):** nouveau's remove path clears the head raster,
+`HEAD_SET_CONTROL`, pixel clock and SOR2 `SET_CONTROL`, so nothing scans to
+retarget.
 
 **Path D — reuse nouveau's programmed head but not its buffer.**
-If A shows the head still scans after unbind, first proof can be even
-smaller: change only the window/base surface address to our buffer (one
-pushbuffer method), no timing change. Then grow to full modeset.
+Change only the window/base surface address. **Dead with A** (no head/routing
+survives the unbind).
 
-Decision gates:
-- B9.0b: head enabled + panel lit after nouveau unbind? → Path A/D first.
-- DCB shows an external port? → Path C in parallel.
-- Otherwise Path B, with A/D attempted first because it is cheaper.
+**Path B1 — restore-from-snapshot (cheap, first).**
+B9.0b shows what *does* survive unbind: SOR2 asy power (`0x617010`), the
+trained 4-lane drive (`0x61d110..0x61d120`), the SOR/PLL clock block
+(`0x612300`/`0x612380`), and the panel power state. Re-program only what was
+cleared — head timing/control, `SOR_SET_CONTROL`, core/base channel init,
+base-channel image surface — and point the base window at our buffer. No
+panel power sequence, no AUX link training if the sink kept the link.
+Every value is captured in `display-state/B9.0-FINDINGS.md` and
+`display-state/B9.0b-FINDINGS.md`. This is the lowest-cost real-scanout path
+and the first one to try.
+
+**Path B2 — full cold init (durable).**
+VPLL, SOR power, eDP link training via AUX/DPCD, panel power sequence,
+head/window/immediate programming, backlight. This is the real deliverable:
+B1 only works from the warm post-nouveau state and is not valid after a power
+cycle, reset, or fresh boot. B2 must be ported regardless.
+
+**Path C — external output.**
+DCB (B9.0) has TMDS on SOR0/SOR1/SOR3 and DP on SOR0/SOR3, so an attached
+HDMI/DP monitor can prove scanout without panel power/backlight/AUX. Requires
+the same EVO head/channel work but less sink sequencing; run it in parallel
+with B1 if a monitor is available.
+
+Order: **B1 first** (cheapest, all values already observed), **B2 next**
+(durable), **C in parallel** when a monitor is attached. A/D are closed.
 
 ## 5. Phase ladder
 
@@ -123,22 +128,25 @@ Decision gates:
 blocks (no writes, nouveau stays bound). Output:
 `evidence/kepler-470/display-state/`.
 
-**B9.0b — post-unbind state capture (one unbind, no module).** With the
-desktop stopped and the same gates as the DRM bring-up: unbind nouveau,
-immediately dump the same BAR0 ranges, then rebind nouveau and restore
-`graphical.target`. Answers Path A/D feasibility without loading our driver.
-No writes to display registers.
+**B9.0b — post-unbind state capture (one unbind, no module).** Done
+2026-12-09: `display-state/B9.0b-FINDINGS.md`. Head, SOR route, pixel clock
+and channel state are torn down by nouveau's remove; SOR power, trained lane
+drive and the SOR/PLL clock block survive and the panel restores on rebind.
+Path A/D closed; Path B1 (restore-from-snapshot) is now the cheap first step,
+B2 (full cold init) still required.
 
-**B9.1 — 470 REA.** Decompile and map, in this order:
-1. EVO channel method tables and pushbuffer submission (`dispAllocChannel`,
-   core/base channel `put`, method encodings for head control/timing,
-   window image/format/offset, update/notify).
-2. SOR: power, protocol, DP link training + DPCD/AUX transactions, eDP panel
-   power sequencing, backlight PWM.
-3. VPLL programming for 2880x1800 (and 1920x1080/1440x900 fallbacks).
+**B9.1 — 470 REA.** Decompile and map, in this order (B1 first):
+1. EVO channel (re)init and method submission: `0x610200/204/208/20c`
+   sequence, `0x640000 + ctrl*0x1000` put, core-channel head methods
+   (`HEAD_SET_*`), base-channel image methods, `UPDATE`/notifier. Cross-check
+   every method/data pair against the B9.0/B9.0b live values.
+2. SOR: `SOR_SET_CONTROL`, power, protocol, DP link training + DPCD/AUX,
+   eDP panel power sequencing, backlight PWM (needed for B2).
+3. VPLL/pixel-clock programming for 2880x1800 (and 1920x1080/1440x900).
 4. DCB → connector → SOR/head mapping, I2C/AUX port selection, EDID read.
 Deliverable: REA.md §B9 with exact registers/methods/sequences, each value
-cross-checked against the B9.0 snapshot and against 470 code, never guessed.
+cross-checked against the B9.0/B9.0b snapshots and against 470 code, never
+guessed.
 
 **B9.2 — offline implementation and oracles.** `display_evo.rs` (head/window
 programming and pushbuffer writer), modeset pre-NVDisplay commit path, DCB
@@ -199,7 +207,9 @@ full restore path and parity notes.
 
 ## 9. Immediate next actions
 
-1. B9.0 snapshot (EDID, mode list, EVO register dump) — safe, now.
-2. B9.0b post-unbind capture — one unbind, read-only, decides Path A/D.
-3. B9.1 decompilation batch starting from the offsets confirmed by 1–2,
-   then the SOR/PLL/panel functions.
+1. ~~B9.0 snapshot (EDID, mode list, EVO register dump)~~ — done,
+   `display-state/B9.0-FINDINGS.md`.
+2. ~~B9.0b post-unbind capture~~ — done,
+   `display-state/B9.0b-FINDINGS.md`; A/D closed, B1 is the cheap path.
+3. B9.1 decompilation batch starting from the offsets confirmed by 1–2: EVO
+   channel init + head/base methods first (B1), then SOR/PLL/panel/AUX (B2).

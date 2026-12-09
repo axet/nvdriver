@@ -1,0 +1,69 @@
+================ 2026-12-09T05:25:41+03:00 B9.0b start ================
+--- preflight ---
+taint=12801
+driver: nouveau
+graphical.target: active
+--- stop desktop and session ---
+graphical.target now inactive after 0s
+graphical processes gone after 0s
+note: tolerating non-GPU D tasks after session stop: 
+--- safety net ---
+set hung_task_timeout_secs=120
+set hung_task_panic=1
+set panic=30
+set panic_on_oops=1
+--- unbind nouveau (no module loaded yet) 2026-12-09T05:25:44+03:00 ---
+unbind rc=0
+driver now: none
+/proc/fb after unbind: 
+pci enable=1 ok
+--- post-unbind dumps 2026-12-09T05:25:44+03:00 ---
+dump[now] rc=0 lines=908 sha256=5aa4d098ba5872c1d7c32c40c73819031e473227a180e97daa9257620fe10ed6
+dump[2s] rc=0 lines=908 sha256=621d1157241be38724dc0d09318ede4f4b5390c64955364adef8f0741d340399
+dump[5s] rc=0 lines=908 sha256=1b6cb8b3a93d88f9911cc8584168c78dfc0a11d6bdbb6987aa4429c82088c783
+--- key registers after unbind ---
+  disp top 0x610000          00610000 917d0210
+  core ch ctl 0x610200       00610200 00000000
+  core ch push 0x610204      00610204 00000000
+  core intr en 0x610028      00610028 00000000
+  head0 control 0x640408     00640408 21ec4000
+  head0 raster 0x640414      00640414 00050008
+  head0 pclk 0x640450        00640450 00000000
+  sor2 ctrl 0x640240         00640240 00000000
+  sor2 asy pwr 0x617010      00617010 00200000
+  sor2 link ctl 0x61d00c     0061d00c 01000301
+  sor2 lane drive 0x61d118   0061d118 25252525
+--- rebind nouveau 2026-12-09T05:25:49+03:00 ---
+bind rc=0
+driver: nouveau  card0 after 0s: yes
+--- post-rebind dump ---
+dump[rebind] rc=0 lines=908 sha256=602c75587c821b2f564829a75daa9a1e44bca882e1be899156899a985ae922c0
+--- dmesg since marker ---
+[ 3781.763033] KEPLER-B90B-1796783144
+[ 3781.837435] Console: switching to colour dummy device 80x25
+[ 3781.853158] snd_hda_codec_nvhdmi hdaudioC1D0: HDMI: pin NID 0x6 not registered
+[ 3782.109459] vga_switcheroo: disabled
+[ 3787.273430] nouveau 0000:01:00.0: NVIDIA GK107 (0e7290a2)
+[ 3787.303352] nouveau 0000:01:00.0: bios: version 80.07.c7.04.01
+[ 3787.304384] nouveau 0000:01:00.0: vgaarb: deactivate vga console
+[ 3787.304824] nouveau 0000:01:00.0: fb: 2048 MiB GDDR5
+[ 3787.450626] vga_switcheroo: enabled
+[ 3787.450769] nouveau 0000:01:00.0: drm: VRAM: 2048 MiB
+[ 3787.450773] nouveau 0000:01:00.0: drm: GART: 1048576 MiB
+[ 3787.450777] nouveau 0000:01:00.0: drm: TMDS table version 2.0
+[ 3787.453023] nouveau 0000:01:00.0: drm: MM: using COPY for buffer copies
+[ 3787.454465] snd_hda_intel 0000:01:00.1: bound 0000:01:00.0 (ops nv50_audio_component_bind_ops [nouveau])
+[ 3787.455675] nouveau 0000:01:00.0: [drm] Registered 4 planes with drm panic
+[ 3787.455679] [drm] Initialized nouveau 1.4.3 for 0000:01:00.0 on minor 0
+[ 3787.762997] fbcon: nouveaudrmfb (fb0) is primary device
+[ 3787.989888] Console: switching to colour frame buffer device 180x56
+[ 3787.990702] nouveau 0000:01:00.0: [drm] fb0: nouveaudrmfb frame buffer device
+--- cleanup 2026-12-09T05:25:50+03:00 ---
+nouveau-rebind-failed
+final driver: nouveau
+graphical.target after restore: active
+/sys/class/drm/card0-eDP-1/status: connected
+/sys/class/drm/card0-eDP-1/enabled: enabled
+-- post: taint=12801
+D    kworker/0:0+events
+================ 2026-12-09T05:25:57+03:00 end ================

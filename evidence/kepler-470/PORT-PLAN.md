@@ -644,5 +644,16 @@ an unbound GPU. Every path must end with a clean nouveau restore.
   scanning the exact panel mode (htotal 3040 / vtotal 1852, 337.62 MHz,
   24 bpp) and that `card0-eDP-1` is SOR2 in DP mode with a trained 4-lane
   link (`0x640240 = 0x00000801`, `0x61d118 = 0x25252525`). The DCB enumerates
-  DP on SOR2/SOR0/SOR3 and TMDS on SOR0/SOR1/SOR3. Next: B9.0b, one
-  read-only post-unbind capture to decide warm handoff vs cold init.
+  DP on SOR2/SOR0/SOR3 and TMDS on SOR0/SOR1/SOR3.
+- 2026-12-09 (B9.0b decision capture): one read-only post-unbind snapshot
+  (`display-state/B9.0b-FINDINGS.md`). Nouveau's remove path clears the head
+  raster, `HEAD_SET_CONTROL`, pixel clock and `SOR2 SET_CONTROL`, so warm
+  handoff (Path A) and "retarget the live head" (Path D) are **dead** —
+  measured, not guessed. What survives: SOR2 power (`0x617010`), the trained
+  4-lane drive (`0x61d110..0x61d120`), the SOR/PLL clock block
+  (`0x612300`/`0x612380`) and the panel power state; rebind restores the
+  panel exactly. So the cheap first real-scanout path becomes **B1
+  restore-from-snapshot** (re-program only what unbind cleared, no panel/AUX
+  retraining), while **B2 full cold init** remains the durable deliverable.
+  Path C (external DP/TMDS) can run in parallel when a monitor is attached.
+  Next: B9.1 470 REA of the EVO channel + head/base methods for B1.

@@ -1658,9 +1658,45 @@ that constrain B9:
   vblank the virtual connector never emits). It must go away once Kepler
   vblank IRQs are wired (B9.4); it is not the i915 taint.
 
-The decisive next experiment is B9.0b: does head 0 / SOR2 keep scanning after
-nouveau unbinds? That selects the warm-handoff (Path A/D) vs cold-init (Path
-B) branch without guessing.
+## B9.0b — post-unbind decision capture (2026-12-09)
+
+One unbind of nouveau (desktop and user session stopped, no module loaded),
+read-only BAR0 snapshots at `now`, `+2 s`, `+5 s`, then nouveau rebound and
+the panel restored. Raw files and the full table are in
+[`display-state/B9.0b-FINDINGS.md`](display-state/B9.0b-FINDINGS.md).
+
+**Result: nouveau's remove path tears the scanout down.**
+
+- Cleared on unbind: head0 output resource (`0x640404: 150 → 0`), control
+  (`0x640408: 31ec6000 → 21ec4000`), raster (`0x640414: 073c0be0 → 00050008`,
+  never `00000000`), sync/blank ends, pixel clock (`0x640450: 1421a7f0 → 0`),
+  SOR2 `SET_CONTROL` (`0x640240: 0801 → 0`), the core-channel method shadow,
+  base-channel control words and parts of the SOR2 link block.
+- Survives unbind: display core class (`0x610000 = 917d0210`), SOR2 asy power
+  (`0x617010 = 00200000`), the trained lane drive
+  (`0x61d110..0x61d120 = 50505050 / 25252525 / 80 / 0f0f0f0f`), the SOR/PLL
+  clock block (`0x612300 = 00987080`, `0x612304 = 3`), and the panel stays
+  powered/lit. Three snapshots are stable, so this is a settled state.
+- Rebind restores every cleared field to the B9.0 value and `card0-eDP-1`
+  returns `enabled`/`On`.
+
+**Consequences.** Warm handoff (Path A) and "retarget the live head"
+(Path D) are dead — there is no scanning head to retarget. The cheap first
+real-scanout path is **B1 restore-from-snapshot**: re-program only what the
+unbind cleared (head timing/control/pclk, `SOR_SET_CONTROL`, core/base
+channel init, base image surface) using the B9.0 values, leaving the surviving
+SOR power/lane drive/PLL/panel state alone. **B2 full cold init** remains the
+durable deliverable (power cycle, reset, fresh boot). Path C (external
+DP/TMDS) is independent of panel power/AUX.
+
+Two residual observations for REA, not to be encoded as guesses:
+
+- Unbound `0x640408 = 21ec4000` also appears at `0x617408` in the bound
+  state; the rebind writes `31ec6000` (`head907d_or`). 470 must say what the
+  pre-write value means.
+- `0x6101d4` reads `00011100` immediately after a fast rebind and `0` once
+  the modeset settles — a post-bind dump before fbcon/modeset is not the
+  restored state.
 
 ## Open items (require deeper REA before silicon claims)
 
