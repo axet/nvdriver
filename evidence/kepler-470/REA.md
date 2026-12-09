@@ -52,8 +52,32 @@ Maps a display channel class to a channel kind:
 
 `0x917d` is the generic/base EVO core-channel class (paired with Maxwell1 `0x947d`),
 so Kepler (EVO display, pre-NVDisplay) uses the base EVO channel classes.
-The 470 binary also contains `dispAllocChannel_v02_01` / `dispAllocChannel_v03_00`,
-i.e. Kepler is on the EVO (`v02_01`) display path, not NVDisplay (`v03_00`).
+`_nv003066rm` (`0x7a1050`) installs the EVO numbering `_nv028822rm` at vtable
+slot `+0x1a8` when `family_word & 0xfe != 0` (GK107 `w10 = 0x11` qualifies), and
+the NVDisplay numbering `_nv028823rm` only for the `dh & 3`/`dh & 0x1c`
+(NVDisplay) branches. Kepler therefore uses the EVO path, not `v03_00`.
+
+### EVO channel numbering — `_nv028822rm` (`0x1f31f0`)
+
+The 6-entry jump table at `.rodata + 0x134cdc8` (file `0x1e13f48`) indexes on the
+`_nv028833rm` channel kind and returns `channel = instance + delta`:
+
+| kind | class(es) | delta |
+|---|---|---|
+| 0 CursorImm | `0x917a`, `0xc37a`, `0xc57a`, `0xc67a` | `+0x11` |
+| 1 OverlayImm | `0x917b` | `+0x0d` |
+| 2 Base/Window | `0x917c`, `0x927c` | `+1` |
+| 3 Core | `0x917d`, `*7d` | `0` |
+| 4 Overlay | `0x917e` | `+5` |
+| 5 WindowImm | `0x9878`, `0xc378`, `0xc678` | `+9` |
+
+This is **not** the 580 `_nv040092rm` Maxwell1 numbering (which puts OverlayImm
+at `+9` / CursorImm at `+0xd`); it matches the Rust `evo_v0205_channel_num`
+(`OverlayImm +0x0d`, `CursorImm +0x11`). Every arm rejects `instance > 3` with
+`NV_ERR_INVALID_ARGUMENT = 0x1f`. The EVO user-area getters confirm the same
+layout: `_nv028825rm` = `0x640000/0x1000` (core), `_nv028831rm` = `0x690000/0x1000`
+(SFUSER), and `_nv028827rm`/`_nv028828rm` = `(channel + 0x640) << 12` bounded at
+`0x10` (16) / `0x14` (20) respectively.
 
 ## Media / video classes
 
@@ -139,7 +163,7 @@ liveness per the corrected name-keyed model, `gists/kepler_liveness.py`,
 
 6. **The chip table carries no size.** The 470 chip table (file off `0xadd920`,
    in `.rodata`, 113 × 12-byte rows) is `{class, chip_impl, 0}`; rows 15–17 are
-   class `0x0e` with impl `0x04/0x06/0x07` (GK104/GK110/GK107). No size field.
+   class `0x0e` with impl `0x04/0x06/0x07` (GK104/GK106/GK107). No size field.
 
 7. **The only live memory-geometry readers are PTOP config.** `_nv013924rm`,
    `_nv013855rm`, `_nv003093rm` read PTOP `0x22430/0x22434/0x22438/0x22448`
@@ -520,8 +544,28 @@ at slot 0x1870 by `_nv003093rm`.
 ### B1.6 Chip table and chipinfo construction
 
 `[D]` Chip table at **file offset 0xadd920**, 113 × 12 B, entries
-`{arch u32, impl u32, pad}`: [15]={0x0e,0x04}, [16]={0x0e,0x06},
-**[17]={0x0e,0x07} = GK107**; [19]+ = Maxwell (arch 0x0f).
+`{arch u32, impl u32, pad}`. Rows 13–52 re-dumped exactly on 2026-12-09:
+
+| rows | arch/impl | family |
+|---|---|---|
+| 15–17 | `0x0e`/`4,6,7` | Kepler GK104/GK106/**GK107** |
+| 18 | empty | — |
+| 19–21 | `0x0f`/`0,1,2` | GK110-class |
+| 22–23 | `0x10`/`8,6` | GK110-class |
+| 24–25 | `0x11`/`7,8` | Maxwell1 |
+| 26–28 | `0x12`/`0,4,6` | Maxwell2 |
+| 32–37 | `0x13`/`0,2,4,6,7,8` | Pascal |
+| 42 | `0x14`/`0` | Volta |
+| 45–49 | `0x16`/`2,4,6,8,7` | Turing |
+
+`_nv003185rm` maps `(arch,impl)` to a **family word that equals the chip-table
+row index** (verified at every sampled pair): `(0x0e,4/6/7)→0x0f/0x10/0x11`,
+`(0x0f,0/1/2)→0x13/0x14/0x15`, `(0x10,8/6)→0x16/0x17`, `(0x11,7/8)→0x18/0x19`,
+`(0x12,0/4/6)→0x1a/0x1b/0x1c`, `(0x13,0/2/4/6/7/8)→0x20–0x25`,
+`(0x14,0)→0x2a`, `(0x16,2/4/6/8)→0x2d–0x30`. GK107 `(0x0e,7)` → row 17 →
+`w10 = 0x11`. The 580 `CHIPS` table (`generated.rs:2524`) zeroes rows 0–23 and
+starts at row 24 `(0x11,7)`, i.e. it is compacted relative to 470 from row 29,
+not a row-for-row copy.
 
 Identity→chipid packing in `_nv023531rm`:
 
@@ -1389,6 +1433,202 @@ decompile for liveness/attribution without a reloc cross-check.
 - Whether Kepler needs a firmware pack at all: `firmware_pack.rs::request_legacy`
   stays a refusal until 470 says otherwise (B4 shows host-push unsigned
   segments; no signed-bundle machinery found in the GK107 path).
+
+## B8 Display bring-up REA (2026-12-09)
+
+Target: `nvidia_rs_modeset.ko` must expose a DRM card and fbdev console on the
+GK107M (`10de:0fe9`) in `0000:01:00.0`. This section records the 470 display
+class/table facts needed by `DisplayProfile::for_chip`, `is_display_rm_class`,
+and `DispChannelClass`.
+
+### B8.1 `_nv028841rm` (`0x275340`) — display class → ordinal
+
+Full decode:
+
+1. `param_3 == NULL` → `0x1f` (`NV_ERR_INVALID_ARGUMENT`).
+2. Map `disp_class` to ordinal: `0x9170→0`, `0x9270→1`, `0x9470→2`,
+   `0x9570→3`, `0x9770→4`, `0x9870→5`; anything else → error
+   (`0x4f61000` log key, status `0xefb0da6`).
+3. Load the engine tag from the table via `.rodata + 0x13589c4`
+   (file `0x1e1fb64`).
+4. Scan the engine array: count at `+0x60`, stride `0x58`, tag at `+0x54`.
+   `count == 0` → `0x4d00000`; no match → `0x4f61000`.
+5. On match call `(r13->0x1d0)->vtable[0x6c8]`, return `0`.
+
+The table is `6 × 8 B {u32 class, u32 engine_tag}` at file `0x1e1fb60` =
+vaddr `0x13589e0`:
+
+| class | tag |
+|---|---|
+| `0x9170` | `0x210` |
+| `0x9270` | `0x220` |
+| `0x9470` | `0x240` |
+| `0x9570` | `0x250` |
+| `0x9770` | `0x270` |
+| `0x9870` | `0x280` |
+
+The reloc addend is `0x13589c4`, not the table base: vaddr `0x13589e4` is the
+**tag column** (table `+4`). There is no separate tag array. GK107's display
+class is therefore `0x9170` (ordinal 0) and its SFUSER sibling is `0x9171`.
+
+### B8.2 `_nv000756rm` (`0x9be500`) — display-class selector
+
+Candidate table at vaddr `0x14671a0` (file `0x1f2e320`), `{class, cap_mask}`:
+
+| class | mask |
+|---|---|
+| `0x987d` | `0x800` |
+| `0x977d` | `0x400` |
+| `0x957d` | `0x200` |
+| `0x947d` | `0x100` |
+| `0x927d` | `0x80` |
+| `0x917d` | `0x40` |
+
+The scan loop is at `0x9be5e6`, the dispatch at `0x9be690+`, per-class tails at
+`0x9bec1e–0x9bed65`. `_nv000741rm` re-reads `0x300` and reaches `0x917d` at
+`0x9bfb65`. So GK107's core channel class `0x917d` has cap-mask bit `0x40`,
+which is exactly the value the Rust `DisplayProfile` now exposes.
+
+### B8.3 Registration and descriptor tables (470)
+
+The control/object registration table is **stride 12** `{class u32,
+paramSize u32, flag u32}`, anchored at `0x9010` (file `0xa60d64`) — the earlier
+"stride 16 at vaddr `0xa60c50`" note was wrong. Kepler-relevant entries:
+
+| class | paramSize | flag |
+|---|---|---|
+| `0x9170` | 0 | 0 |
+| `0x9171` | 0 | 0 |
+| `0x917a` | `0x10` | 1 |
+| `0x917b` | `0x10` | 1 |
+| `0x917c` | `0x20` | 1 |
+| `0x917d` | `0x20` | 1 |
+| `0x917e` | `0x20` | 1 |
+| `0x0073` | 0 | 0 |
+| `0xc372` | 0 | 0 |
+
+The descriptor table is stride `0x38`, `{class@+0x10, flag@+0x20, kind@+0x34}`;
+the SFUSER classes `0x9171/0x9271/0x9471/0x9571/0xc371/0xc671` are all
+`flag 0, kind 3`, and the doorbells `0xc361/0xc461/0xc561` are `flag 1, kind 3`.
+(The alternating kind offsets seen while walking the table are an open item, not
+a second table.)
+
+### B8.4 GK107 display profile (implemented)
+
+`DisplayProfile::for_chip(Kepler, 7)` now returns:
+
+- `disp_class = 0x9170`, `sf_user_class = 0x9171`, `capabilities_class = 0`
+- `core_channel_class = 0x917d`, `window_channel_class = 0x927c`,
+  `window_imm_channel_class = 0x917b`, `cursor_channel_class = 0x917a`,
+  `overlay_channel_class = 0x917e`
+- `max_heads = 4`, `max_sors = 4`, `max_windows = 0`, `is_nvdisplay = false`
+
+`max_heads = 4` is observed on the exact part: on `mbp113` the bound nouveau
+driver registers four DRM CRTCs (`crtc-0..3`) for `0000:01:00.0`, and the
+internal panel is on this GPU (`card0-eDP-1`, 2880x1800, `enabled`). `max_sors`
+uses the same EVO limit as Maxwell/Pascal; `max_windows = 0` because
+pre-NVDisplay has no compose-window resource.
+
+GK104 (impl 4) and GK106 (impl 6) fall through to `for_family(Kepler)` and keep
+`disp_class == 0`, so `is_supported()` stays false and the boot path stays
+refused. GK110-class archs (`0x0f`/`0x10`) are not PCI-admitted and are not
+mapped by `arch_family_from_boot0`.
+
+### B8.5 Boot identity → family
+
+`PMC_BOOT_0` packs `{arch:8, impl:4}`; the 9-bit field is `arch << 4 | impl`.
+GK107 silicon reads `PMC_BOOT_0 = 0x0e7290a2` → `arch = 0x0e`, `impl = 7`,
+packed `0xe7`. `arch_family_from_boot0` now maps `0x0e0..=0x0ef` to
+`ArchFamily::Kepler`; the existing `from_boot42_arch(0x0e)` already did.
+
+### B8.6 Retracted lead
+
+`_nv025644rm` (`0x501d30`) is **not** `NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS`.
+It is a 0x40-byte helper installed at `_nv003119rm` vtable `+0x520` by the
+32S reloc at `0x8e9b27`; it returns `1` for `param_3 <= 0xe` and logs then
+returns `0x1f` above that. The head count is produced by the display object at
+runtime, and on this part the DRM CRTC count is the authoritative 4. The Rust
+`count_heads` helper remains a faithful implementation of the
+`NV0073_CTRL_CMD_SYSTEM_GET_NUM_HEADS` request/response shape (12-byte params,
+`flags & 1` selects active-only), which is what the KMS caller consumes.
+
+### B8.7 Live bring-up: `card0` + `fb0` on GK107M (2026-12-09) `[O]`
+
+The standalone stack now reaches the framebuffer/console milestone on the real
+GK107M (`10de:0fe9`, `0000:01:00.0`, subsystem `106b:0135`), with
+`runtime_engines=0`. Order matters and was learned the hard way: stop the
+desktop **and** the user session, unbind nouveau, then load
+`nvidia_rs`/`nvidia_rs_modeset`/`nvidia_rs_drm` (see
+`reports/incident-2026-12-09-mbp113-probe7-reboot.md`). Evidence:
+`live-probe-7-drm.log` (first success, before the vblank-list fix),
+`live-probe-8-drm.log` (clean re-run after it) and
+`live-probe-9-console.log` (console pixels, below).
+
+Observed, in the order the stack reaches it:
+
+1. **Attach/display fuse.** `nv_rs_gpu_first_open` runs the pre-GSP attach
+   probe (`gpu_needs_attach_registers` is true because the fused part is
+   pre-GSP and no fuse value is cached yet). `PMC_BOOT_0 = 0x0e7290a2` is
+   read, the Kepler arch range maps it, and the display fuse registers are
+   read; `(fuse & 1) == 0`, so `configure_live_display` is called. No
+   `-EOPNOTSUPP` from `boot_maxwell_pascal_pre_gsp_inner` is hit at
+   `runtime_engines=0`: the DRM path enters through
+   `nv_rs_modeset_open_gpu` → `nv_rs_rmapi_kernel_open_gpu`, which opens the
+   RM API state and reads the attach registers directly.
+2. **Caps.** `query_gpu_caps` yields the GK107 profile: `display_present=1`,
+   `max_heads=4`, `max_sors=4`, `max_windows=0`, `is_nvdisplay=false`,
+   `core_channel_class=0x917d`, `window_channel_class=0x927c`.
+3. **Connectors.** `configure_live_display` passes `connected = 0` for
+   Kepler, so `GET_SUPPORTED` reports no physical connectors and
+   `has_physical_connectors` stays false. `kms_query_connectors` therefore
+   takes the `virtual_display` fallback: one DP connector backed by
+   `nv_rs_virtual_edid` (preferred mode 1440x900; the panel is 2880x1800 on
+   eDP via nouveau, but no DCB/EDID read path is written for Kepler yet).
+4. **DRM.** `nvidia_rs_drm.ko modeset=1 fbdev=1` registers `card0` with 4
+   CRTCs (one active), 8 planes, 1 connector, and `nvidia-drmdrmfb`; fbcon
+   takes over (`fbcon: nvidia-drmdrmfb (fb0) is primary device`, then
+   `Console: switching to colour frame buffer device 180x56`).
+   `/proc/fb` = `0 nvidia-drmdrmfb`; `fb0` is `1440x900`, stride 5888,
+   32 bpp. A userspace `FBIOGET_FSCREENINFO`/`FBIOGET_VSCREENINFO` + `mmap`
+   write/readback succeeds (`smem_len = 5300224`).
+5. **Console output really renders.** The fbdev was blanked at probe time
+   (`/sys/class/graphics/fb0/blank` = 4, POWERDOWN); unblanking it redraws
+   the console into the framebuffer. A snapshot of the whole 5,300,224-byte
+   `fb0` mapping already contained 83,928 nonzero bytes, and writing
+   `KEPLER-CONSOLE-…` to `/dev/tty0` changed 2,556 bytes in that mapping.
+   fbcon therefore draws through our fbdev/fb0, not into a detached buffer.
+   (`live-probe-9-console.log`; the probe's own `console render OK` line
+   requires both a non-blank initial console and a nonzero diff.)
+6. **Scanout is still emulated.** Because `has_physical_connectors` is false,
+   `kms_hw_commit_head` returns 0 before touching `dev->disp_bar0`: no Kepler
+   Core/Window/Cursor register is written, and the connector is the virtual
+   DP. `drm_crtc_vblank_on/off` and the atomic flushes are still driven, so
+   the DRM/vblank machinery is exercised, but the pixels never leave system
+   memory. This is the deliberate milestone floor, not real scanout.
+
+Two DRM-level findings from the run:
+
+- **Synthetic vblank delivery was late during fbcon takeover.** The modeset
+  module already has a mode-rate `delayed_work` that calls the DRM vblank
+  callback for virtual displays (`kms_vblank_work_fn`,
+  `kms_vblank_delay_jiffies` from `{htotal,vtotal,clock}`). The callback
+  walked `nv_rs_drm_devices`, but `nv_rs_drm_register_gpu()` added the device
+  to that list *after* `nv_rs_drm_setup_fbdev()`. fbcon's takeover commit
+  therefore armed a vblank event and then waited 100 ms in
+  `drm_atomic_helper_wait_for_vblanks()` with no device to deliver it,
+  producing `[CRTC:39:crtc-0] vblank wait timed out` twice at init (and once
+  more on a later fbcon switch). Fix: publish the device in
+  `nv_rs_drm_devices` between `drm_dev_register()` and
+  `nv_rs_drm_setup_fbdev()`. Probe #8 re-ran the full sequence with the fix
+  and reports `no vblank wait timeout`; the console handover completes
+  without any `WARN`/`Oops` and `taint` stays `12801` before and after.
+  Nothing else in the commit path changes.
+- **`pixel format with alpha exposed but blend mode not setup`** is printed
+  once per primary plane by `drm.ko` because the plane format list contains
+  ARGB/ABGR variants while no `blend_mode_property` exists. It is a
+  `drm_warn`, not a `WARN_ON`, and it matches the driver's actual behaviour
+  (the atomic update path ignores per-pixel alpha; XRGB is what fbcon uses).
+  It is left as-is until a Kepler window blend path exists.
 
 ## Open items (require deeper REA before silicon claims)
 

@@ -1,0 +1,101 @@
+================ 2026-12-09T04:46:08+03:00 start ================
+--- preflight ---
+taint=12801
+driver: nouveau
+graphical.target: active
+--- stop desktop and session ---
+graphical.target now inactive after 0s
+graphical processes gone after 0s
+--- safety net ---
+set hung_task_timeout_secs=120
+set hung_task_panic=1
+set panic=30
+set panic_on_oops=1
+--- unbind nouveau first (never with nvidia_rs loaded) 2026-12-09T04:46:09+03:00 ---
+unbind rc=0
+driver now: none
+/proc/fb after unbind: 
+note: nouveau module loaded, device unbound (expected)
+--- insmod nvidia_rs + modeset 2026-12-09T04:46:09+03:00 ---
+insmod nvidia_rs rc=0
+insmod nvidia_rs_modeset rc=0
+crw-rw-rw- 1 root root 10, 268 Dec  9 04:46 /dev/nvidia-modeset
+crw------- 1 root root 10, 264 Dec  9 04:46 /dev/nvidia-rs-0000:01:00.0
+crw-rw-rw- 1 root root 10, 267 Dec  9 04:46 /dev/nvidia-rs-modeset
+crw-rw-rw- 1 root root 10, 262 Dec  9 04:46 /dev/nvidia-rs-rmapi-ctl
+crw-rw-rw- 1 root root 10, 265 Dec  9 04:46 /dev/nvidia-rs-rmapi-gpu0
+crw-rw-rw- 1 root root 10, 263 Dec  9 04:46 /dev/nvidia-rs-uvm
+--- insmod nvidia_rs_drm modeset=1 fbdev=1 2026-12-09T04:46:09+03:00 ---
+insmod nvidia_rs_drm rc=0
+--- results 2026-12-09T04:46:12+03:00 ---
+driver: nvidia_rs
+/dev/dri:
+total 0
+drwxr-xr-x  2 root root        120 Dec  9 04:40 by-path
+crw-------  1 root root   226,   0 Dec  9 04:46 card0
+crw-rw----+ 1 root video  226,   1 Dec  9 04:22 card1
+crw-------  1 root root   226, 128 Dec  9 04:46 renderD128
+crw-rw----+ 1 root render 226, 129 Dec  9 04:22 renderD129
+/dev/fb*:
+crw------- 1 root root 29, 0 Dec  9 04:46 /dev/fb0
+/dev/nvidia*:
+crw-rw-rw- 1 root root  10, 268 Dec  9 04:46 /dev/nvidia-modeset
+crw------- 1 root root  10, 264 Dec  9 04:46 /dev/nvidia-rs-0000:01:00.0
+crw-rw-rw- 1 root root  10, 267 Dec  9 04:46 /dev/nvidia-rs-modeset
+crw-rw-rw- 1 root root  10, 262 Dec  9 04:46 /dev/nvidia-rs-rmapi-ctl
+crw-rw-rw- 1 root root  10, 265 Dec  9 04:46 /dev/nvidia-rs-rmapi-gpu0
+crw-rw-rw- 1 root root  10, 263 Dec  9 04:46 /dev/nvidia-rs-uvm
+crw------- 1 root root  10, 266 Dec  9 04:46 /dev/nvidia-rsctl
+crw-rw-rw- 1 root root 195, 255 Dec  9 04:23 /dev/nvidiactl
+--- sysfs drm ---
+/sys/class/drm/card0-DP-1/status: connected
+/sys/class/drm/card0-DP-1/status: connected
+/sys/class/graphics/fb0/virtual_size: 1440,900
+/sys/class/graphics/fb0/name: nvidia-drmdrmfb
+/sys/class/graphics/fb0/modes: U:1440x900p-0
+--- /proc/fb ---
+0 nvidia-drmdrmfb
+--- fb0 userspace mmap ---
+fix: line_length=5888 smem_len=5300224
+var: 1440x900 bpp=32
+write+readback: 000102030405060708090a0b0c0d0e0f
+fb0 userspace OK
+--- console rendering test 2026-12-09T04:46:13+03:00 ---
+fb0 blank before: 4
+console marker: KEPLER-CONSOLE-1796780774
+framebuffer bytes: 5300224
+nonzero pixels bytes before=83928 after=86388
+changed bytes after console write=2556
+console render OK
+--- vblank warnings since marker ---
+no vblank wait timeout
+--- dmesg since marker ---
+[ 1406.933819] KEPLER-DRM-1796780769
+[ 1407.022269] Console: switching to colour dummy device 80x25
+[ 1407.040347] snd_hda_codec_nvhdmi hdaudioC1D0: HDMI: pin NID 0x6 not registered
+[ 1407.286076] vga_switcheroo: disabled
+[ 1407.351960] nvidia_rs 0000:01:00.0: Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)
+[ 1407.352019] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=0)
+[ 1407.356311] nvidia_rs_modeset: registered /dev/nvidia-rs-modeset and /dev/nvidia-modeset (standalone KAPI, virtual_display=1)
+[ 1407.364325] nvidia_rs 0000:01:00.0: vgaarb: deactivate vga console
+[ 1407.364331] nvidia_rs 0000:01:00.0: [drm] [PLANE:35:plane-0] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364333] nvidia_rs 0000:01:00.0: [drm] [PLANE:37:plane-1] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364335] nvidia_rs 0000:01:00.0: [drm] [PLANE:40:plane-2] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364336] nvidia_rs 0000:01:00.0: [drm] [PLANE:42:plane-3] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364337] nvidia_rs 0000:01:00.0: [drm] [PLANE:45:plane-4] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364339] nvidia_rs 0000:01:00.0: [drm] [PLANE:47:plane-5] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364340] nvidia_rs 0000:01:00.0: [drm] [PLANE:50:plane-6] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364341] nvidia_rs 0000:01:00.0: [drm] [PLANE:52:plane-7] pixel format with alpha exposed but blend mode not setup. Please fix.
+[ 1407.364469] [drm] Initialized nvidia-drm 1.0.0 for 0000:01:00.0 on minor 0
+[ 1407.365452] fbcon: nvidia-drmdrmfb (fb0) is primary device
+[ 1407.381866] Console: switching to colour frame buffer device 180x56
+[ 1407.402749] nvidia_rs 0000:01:00.0: [drm] fb0: nvidia-drmdrmfb frame buffer device
+[ 1407.402755] nvidia_rs_drm: registered DRM device (name=nvidia-drm gpu_id=0x100 heads=4 conns=1 modeset=1 fbdev=1)
+--- end of probe (cleanup follows) 2026-12-09T04:46:15+03:00 ---
+--- cleanup 2026-12-09T04:46:15+03:00 ---
+final driver: nouveau
+graphical.target after restore: active
+nouveau              3366912  10
+-- post: taint=12801
+no D-state tasks
+================ 2026-12-09T04:46:35+03:00 end ================

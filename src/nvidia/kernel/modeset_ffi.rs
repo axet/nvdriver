@@ -77,6 +77,12 @@ static NVOS61_VBLANK_INFLIGHT: [AtomicU32; MAX_NVOS61_VBLANK_CBS] =
 fn arch_family_from_boot0(boot0: u32) -> nv_rs_core::gpu::chip_arch::ArchFamily {
     use nv_rs_core::gpu::chip_arch::ArchFamily;
     match (boot0 >> 20) & 0x1ff {
+        // `PMC_BOOT_0` packs `{arch:8, impl:4}`; the 9-bit field is
+        // `arch << 4 | impl`. Arch `0x0e` (Kepler) with impl 4/6/7 is
+        // GK104/GK106/GK107 (470.256.02 chip table rows 15-17). GK110-class
+        // (arch `0x0f`/`0x10`) is not PCI-admitted and intentionally falls
+        // through to the Volta default.
+        0x0e0..=0x0ef => ArchFamily::Kepler,
         0x110..=0x11f => ArchFamily::Maxwell1,
         0x120..=0x12f => ArchFamily::Maxwell2,
         0x130..=0x13f => ArchFamily::Pascal,
@@ -119,8 +125,25 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
             return;
         }
         let family = arch_family_from_boot0(boot0);
-        // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
-        disp_mut().configure_display(family, 4, 0xff, 0x0f, &[]);
+        // Kepler connector discovery (VBIOS DCB + DDC/AUX EDID) is not ported
+        // yet, so report no connected displays. `nvidia_rs_modeset.ko`'s
+        // `kms_query_connectors` then takes its `virtual_display` fallback
+        // (default on): one DP connector backed by `nv_rs_virtual_edid`, which
+        // is what gives the DRM device a mode so `fbdev=1` can create
+        // `/dev/fb0`. Replace the zero mask with the DCB/EDID read when the
+        // Kepler display-engine write path lands; until then claiming the
+        // standard 0x0f mask would expose four connectors that can never
+        // produce a mode.
+        let connected = if matches!(
+            family,
+            nv_rs_core::gpu::chip_arch::ArchFamily::Kepler
+        ) {
+            0
+        } else {
+            // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
+            0x0f
+        };
+        disp_mut().configure_display(family, 4, 0xff, connected, &[]);
     }
 }
 

@@ -3174,7 +3174,11 @@ impl GpuFacts {
     }
     /// Any pre-GSP GPU (Maxwell GM10x/GM20x, Pascal GP100..GP108, Volta GV100, Xavier GV11B).
     pub fn is_pre_gsp(&self) -> bool {
-        matches!(self.arch()[0], 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        // `arch()[0]` is `(arch << 4)`; Kepler is `0x0e0`. The device node's
+        // attach handshake only reads `0x21c04` (display fuse) and the
+        // PCE-LCE words when this is true, and that read is what configures
+        // the live display engine before `nvidia_rs_drm.ko` probes.
+        matches!(self.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {

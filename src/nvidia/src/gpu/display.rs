@@ -55,11 +55,12 @@ impl DisplayProfile {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
             // Kepler uses the EVO display path. The channel classes below are
-            // REA-confirmed from 470.256.02 `_nv028833rm`; the display/EVO
-            // user classes (`disp_class`, `sf_user_class`, `capabilities_class`)
-            // and head/SOR limits are not yet traced, so `disp_class == 0`
-            // keeps `is_supported()` false. The Kepler boot path is refused
-            // before display initialization.
+            // REA-confirmed from 470.256.02 `_nv028833rm`. `for_chip` supplies
+            // the display/SFUSER classes and head/SOR limits for the one
+            // PCI-admitted Kepler part (GK107, impl 7); every other Kepler
+            // impl (GK104/GK106, and the unpromoted GK110-class archs) keeps
+            // `disp_class == 0`, so `is_supported()` stays false and the boot
+            // path is refused before display initialization.
             ArchFamily::Kepler => Self {
                 family,
                 disp_class: 0,
@@ -219,6 +220,31 @@ impl DisplayProfile {
     /// GP100 (`0x9770`/`0x977d`) and GB20B (`0xcb70`/`0xcb71`/`0xcb73`/`0xcb7d`/`0xcb7e`/`0xcb7b`/`0xcb7a`).
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
+            // GK107 (`0x0fe9`): 470.256.02 `_nv028841rm` maps display class
+            // 0x9170 -> ordinal 0, and `_nv000756rm`'s candidate table pairs
+            // 0x917d with cap-mask bit 0x40. Channel classes come from
+            // `_nv028833rm`; EVO channel numbers from `_nv028822rm` (CursorImm
+            // +0x11, OverlayImm +0x0d, Base +1, Overlay +5, Core 0), which
+            // matches `evo_v0205_channel_num`. The live GK107M exposes four
+            // DRM CRTCs (observed under nouveau on 0000:01:00.0), and the EVO
+            // window channel numbering is instance+1 for 4 heads. Pre-NVDisplay
+            // has no compose-window resource, so `max_windows` stays 0 like
+            // Maxwell/Pascal.
+            (ArchFamily::Kepler, 7) => Self {
+                family,
+                disp_class: 0x9170,
+                sf_user_class: 0x9171,
+                capabilities_class: 0,
+                core_channel_class: 0x917d,
+                window_channel_class: 0x927c,
+                window_imm_channel_class: 0x917b,
+                cursor_channel_class: 0x917a,
+                overlay_channel_class: 0x917e,
+                max_heads: 4,
+                max_sors: 4,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             (ArchFamily::Pascal, 0) => Self {
                 family,
                 disp_class: 0x9770,
@@ -325,6 +351,13 @@ impl DisplayProfile {
             rm_class,
             0x0073
                 | 0xc372
+                // Kepler (GK107) display object and SFUSER, 470.256.02
+                // `_nv028841rm` table (0x9170 -> ordinal 0) and the
+                // registration table's `0x9171` SFUSER entry. GK104/GK106 are
+                // not PCI-admitted, and GK110-class (`0x9270`/`0x9271`) stays
+                // absent by design.
+                | 0x9170
+                | 0x9171
                 | 0x9470
                 | 0x9471
                 | 0x9570
@@ -736,6 +769,32 @@ mod tests {
         assert_eq!(m2.disp_class, 0x9570);
         assert_eq!(m2.window_channel_class, 0x927c);
         assert!(!m2.is_nvdisplay);
+
+        // Kepler: only GK107 (impl 7) gets a supported profile; GK104/GK106
+        // and every non-impl-7 value stay unsupported.
+        let gk107 = DisplayProfile::for_chip(ArchFamily::Kepler, 7);
+        assert_eq!(gk107.disp_class, 0x9170);
+        assert_eq!(gk107.sf_user_class, 0x9171);
+        assert_eq!(gk107.core_channel_class, 0x917d);
+        assert_eq!(gk107.window_channel_class, 0x927c);
+        assert_eq!(gk107.overlay_channel_class, 0x917e);
+        assert_eq!(
+            (gk107.max_heads, gk107.max_sors, gk107.max_windows),
+            (4, 4, 0)
+        );
+        assert!(!gk107.is_nvdisplay);
+        assert!(gk107.is_supported());
+        for impl_ in [0, 4, 6, 8, 0xf] {
+            let unsupported = DisplayProfile::for_chip(ArchFamily::Kepler, impl_);
+            assert_eq!(unsupported.disp_class, 0, "impl {impl_:#x}");
+            assert!(!unsupported.is_supported(), "impl {impl_:#x}");
+        }
+        assert!(DisplayProfile::is_display_rm_class(0x9170));
+        assert!(DisplayProfile::is_display_rm_class(0x9171));
+        assert!(DisplayProfile::is_display_rm_class(0x917d));
+        // GK110-class display/SFUSER stay out of the admitted set.
+        assert!(!DisplayProfile::is_display_rm_class(0x9270));
+        assert!(!DisplayProfile::is_display_rm_class(0x9271));
 
         assert_eq!(
             DisplayProfile::for_chip(ArchFamily::Pascal, 0).disp_class,

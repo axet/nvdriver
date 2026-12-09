@@ -534,6 +534,23 @@ failing handler and its caller before patching (root cause, never symptom).
   emulator scripts. Open (B4.7): segment producer, control-call dispatch
   readers, the 41-zero-byte blob at `.rodata+0x13e1be0`. No code change: the
   Kepler firmware pack refusal stays until B4.7 resolves.
+- 2026-12-09 (display bring-up, first slice): **GK107 display profile and
+  class admission landed.** REA closed the display selector (`_nv000756rm`,
+  `0x917d` cap bit `0x40`), the class→ordinal table (`_nv028841rm`, tag column
+  is table `+4`, addend `0x13589c4`), the stride-12 registration table
+  (`0x9170/0x9171/0x917a..0x917e` entries), the stride-`0x38` descriptor
+  table (`{class@+0x10, flag@+0x20, kind@+0x34}`), and the EVO numbering
+  (`_nv028822rm`: CursorImm `+0x11`, OverlayImm `+0x0d`, Base `+1`, Overlay
+  `+5`, Core `0`; it matches `evo_v0205`, correcting the earlier "v02_01"
+  label). Code: `arch_family_from_boot0` maps `0x0e0..=0x0ef` to Kepler;
+  `for_chip(Kepler, 7)` supplies `0x9170/0x9171/0x917d/0x927c`, 4 heads,
+  4 SORs, 0 compose windows; `is_display_rm_class` admits `0x9170/0x9171`;
+  `DispChannelClass::from_rm_class` admits `0x917c` (Base) and `0x917d` (Core)
+  so the KMS core/window allocations resolve. GB104/GK106 and GK110-class stay
+  refused. The internal panel is confirmed on the dGPU (`card0-eDP-1`,
+  2880x1800, enabled) and nouveau exposes four CRTCs, so the target is real
+  scanout, not a phantom. Blocker for live probes was the missing SSH key;
+  re-provisioned at `/workspace/ssh/key` (copy to a `0600` temp before use).
 - 2026-12-08 (validation environment, regression): the guest step failed with
   "invalid module format" because `/usr/lib/modules/7.3.4+deb13-amd64/vmlinuz`
   had been replaced (mtime preserved at the 11:00 restore time, contents an
@@ -546,3 +563,45 @@ failing handler and its caller before patching (root cause, never symptom).
   `954e792b6f37…`, byte-identical to the image recorded in the passing
   `reports/vm-adapter-*.json`). `validate_all.sh --offline` is green again
   (2085 passed, 0 failed, both EDU guests pass).
+- 2026-12-09 (display bring-up, milestone): **GK107M reaches `card0` +
+  `fb0` + fbcon, with the DRM/vblank path clean.** The stack is unbound from
+  nouveau, `nvidia_rs.ko` (sha256 `8f0d5a19…`, `runtime_engines=0`) +
+  `nvidia_rs_modeset.ko` (`fc611d3c…`) + `nvidia_rs_drm.ko` (`33db4d38…`,
+  `modeset=1 fbdev=1`) load, and the attach probe reads the display fuse with
+  `(fuse & 1) == 0`; `query_gpu_caps` returns the B8.4 GK107 profile
+  (`display_present=1`, `max_heads=4`). Because `configure_live_display`
+  reports no physical connectors for Kepler, `kms_query_connectors` uses the
+  virtual DP connector (`nv_rs_virtual_edid`, 1440x900) and
+  `kms_hw_commit_head` returns before touching `disp_bar0` — no Kepler
+  Core/Window/Cursor register is written. That is the milestone floor, not
+  real scanout: `card0` (226,0), `renderD128`, `fb0` (29,0),
+  `/proc/fb = 0 nvidia-drmdrmfb`, `fbcon: nvidia-drmdrmfb (fb0) is primary
+  device`, `Console: switching to colour frame buffer device 180x56`,
+  `fb0` 1440x900 / stride 5888 / 32 bpp, userspace `mmap` write+readback OK
+  (`smem_len=5300224`). Evidence: `live-probe-7-drm.log`,
+  `live-probe-8-drm.log`.
+  Console support was then verified at the pixel level (probe #9,
+  `live-probe-9-console.log`): `fb0` was blanked (`blank=4`); after
+  unblanking, the 5,300,224-byte mapping held 83,928 nonzero bytes, and
+  writing a marker to `/dev/tty0` changed 2,556 bytes in that mapping. fbcon
+  therefore renders live console output through this fbdev, not into a
+  detached buffer.
+  One real bug was found and fixed at the root: the synthetic-vblank work in
+  `nvidia_rs_modeset` calls `nv_rs_drm_cb_vblank`, which searches
+  `nv_rs_drm_devices`, but `nv_rs_drm_register_gpu()` published the device
+  only after `nv_rs_drm_setup_fbdev()`. fbcon's takeover commit therefore
+  armed a vblank event with no device to deliver it and waited out the 100 ms
+  `drm_atomic_helper_wait_for_vblanks()` timeout (three `vblank wait timed
+  out` warnings in probe #7). Moving the `list_add_tail()` between
+  `drm_dev_register()` and `nv_rs_drm_setup_fbdev()` removes all of them;
+  probe #8 reports `no vblank wait timeout`, no `WARN`/`Oops`, and unchanged
+  taint. The remaining dmesg line is the harmless `drm.ko` `pixel format with
+  alpha exposed but blend mode not setup` (a `drm_warn`, one per primary
+  plane; the window path does not blend, matching the format list's XRGB
+  use). Full offline gate green before and after: 2086 passed, 0 failed.
+  Also: probe #7 (the detached variant that loaded the modules *before*
+  unbinding nouveau) rebooted mbp113 at the unbind; the timeline and the new
+  session/D-state gates are in
+  `reports/incident-2026-12-09-mbp113-probe7-reboot.md`. Next step beyond the
+  milestone: B9, the real scanout write path (DCB/EDID read, EVO Core/Window,
+  SOR), still gated on the 470 reference reads.

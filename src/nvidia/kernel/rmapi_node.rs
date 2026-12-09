@@ -3262,7 +3262,10 @@ fn prefer_pre_gsp_auto_version(boot0: u32) {
         return;
     }
     let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
-    if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+    // Kepler (`0x0e0`) only ever has R470 userspace, exactly like Maxwell,
+    // Pascal and Volta, so `driver_version=auto` must follow the pre-GSP
+    // default there too.
+    if matches!(architecture, 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) {
         let _ver_guard = VersionLockGuard::acquire();
         nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
     }

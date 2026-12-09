@@ -1,0 +1,64 @@
+=== 2026-12-09T04:27:10+03:00 Kepler DRM run2 evidence ===
+--- driver ---
+nvidia_rs
+--- modules ---
+nvidia_rs_drm          61440  0
+nvidia_rs_modeset     143360  1 nvidia_rs_drm
+nvidia_rs            7905280  2 nvidia_rs_modeset,nvidia_rs_drm
+nouveau              3366912  0
+--- /dev/dri ---
+total 0
+drwxr-xr-x  2 root root        120 Dec  9 04:26 by-path
+crw-rw----  1 root video  226,   0 Dec  9 04:26 card0
+crw-rw----+ 1 root video  226,   1 Dec  9 04:22 card1
+crw-rw----  1 root render 226, 128 Dec  9 04:26 renderD128
+crw-rw----+ 1 root render 226, 129 Dec  9 04:22 renderD129
+--- /dev/fb ---
+crw-rw---- 1 root video 29, 0 Dec  9 04:26 /dev/fb0
+--- /proc/fb ---
+0 nvidia-drmdrmfb
+--- fb0 attrs ---
+fb0/name: nvidia-drmdrmfb
+fb0/virtual_size: 1440,900
+fb0/stride: 5888
+fb0/bits_per_pixel: 32
+fb0/modes: U:1440x900p-0
+--- drm connectors ---
+card0-DP-1 status=connected enabled=enabled modes=1920x1080;1680x1050;1280x1024;1440x900;1280x720;1024x768;800x600;640x480;
+--- card0 attrs ---
+boot_display: 1 
+dev: 226:0 
+uevent: MAJOR=226 MINOR=0 DEVNAME=dri/card0 DEVTYPE=drm_minor 
+--- dmesg nvidia_rs since load ---
+[    0.274764] fb0: EFI VGA frame buffer device
+[   16.268842] fbcon: nouveaudrmfb (fb0) is primary device
+[   16.705018] nouveau 0000:01:00.0: [drm] fb0: nouveaudrmfb frame buffer device
+[  232.607102] nvidia_rs 0000:01:00.0: Rust PCI/DMA preparation complete; runtime_engines=0 (engine initialization and CUDA disabled)
+[  232.607161] nvidia_rs: /dev/nvidia-rsctl protocol 2 (runtime_engines=0)
+[  238.372337] nvidia_rs_modeset: registered /dev/nvidia-rs-modeset and /dev/nvidia-modeset (standalone KAPI, virtual_display=1)
+[  243.233505] nvidia_rs 0000:01:00.0: vgaarb: deactivate vga console
+[  243.233512] nvidia_rs 0000:01:00.0: [drm] [PLANE:35:plane-0] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233514] nvidia_rs 0000:01:00.0: [drm] [PLANE:37:plane-1] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233516] nvidia_rs 0000:01:00.0: [drm] [PLANE:40:plane-2] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233517] nvidia_rs 0000:01:00.0: [drm] [PLANE:42:plane-3] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233518] nvidia_rs 0000:01:00.0: [drm] [PLANE:45:plane-4] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233519] nvidia_rs 0000:01:00.0: [drm] [PLANE:47:plane-5] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233521] nvidia_rs 0000:01:00.0: [drm] [PLANE:50:plane-6] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.233522] nvidia_rs 0000:01:00.0: [drm] [PLANE:52:plane-7] pixel format with alpha exposed but blend mode not setup. Please fix.
+[  243.234646] fbcon: nvidia-drmdrmfb (fb0) is primary device
+[  244.240204] Modules linked in: nvidia_rs_drm(OE+) nvidia_rs_modeset(OE) nvidia_rs(OE) snd_seq_dummy snd_hrtimer snd_seq snd_seq_device uinput qrtr rfcomm algif_hash algif_skcipher af_alg bnep intel_rapl_msr intel_rapl_common x86_pkg_temp_thermal intel_powerclamp kvm_intel btusb btmtk btrtl snd_hda_codec_intelhdmi btbcm btintel kvm bluetooth irqbypass rapl ecdh_generic binfmt_misc wl(POE) mei_pxp mei_hdcp crc16 joydev intel_cstate snd_hda_codec_nvhdmi applesmc(OE) i915 nouveau snd_hda_codec_hdmi snd_hda_codec_cs420x cfg80211 intel_uncore snd_hda_codec_generic pcspkr mxm_wmi mei_me rfkill mei snd_hda_intel gpu_sched snd_hda_codec drm_gpuvm drm_ttm_helper drm_buddy snd_hda_core ttm drm_exec drm_display_helper snd_intel_dspcfg bcm5974 snd_intel_sdw_acpi acpi_als snd_hwdep cec snd_pcm industrialio_triggered_buffer rc_core kfifo_buf bfq evdev snd_timer apple_gmux drm_client_lib industrialio snd drm_kms_helper soundcore i2c_algo_bit ac button sg apple_mfi_fastcharge uhid cuse ntsync coretemp msr i2c_dev drivetemp parport_pc
+[  244.240746]  nv_rs_drm_register_gpu+0x5fd/0xae0 [nvidia_rs_drm]
+[  244.240753]  ? __pfx_init_module+0x10/0x10 [nvidia_rs_drm]
+[  244.240761]  ? kms_enumerate_gpus+0x31/0xa0 [nvidia_rs_modeset]
+[  244.240766]  nv_rs_drm_init+0xef/0xff0 [nvidia_rs_drm]
+[  244.240771]  ? __pfx_init_module+0x10/0x10 [nvidia_rs_drm]
+[  245.264355] Modules linked in: nvidia_rs_drm(OE+) nvidia_rs_modeset(OE) nvidia_rs(OE) snd_seq_dummy snd_hrtimer snd_seq snd_seq_device uinput qrtr rfcomm algif_hash algif_skcipher af_alg bnep intel_rapl_msr intel_rapl_common x86_pkg_temp_thermal intel_powerclamp kvm_intel btusb btmtk btrtl snd_hda_codec_intelhdmi btbcm btintel kvm bluetooth irqbypass rapl ecdh_generic binfmt_misc wl(POE) mei_pxp mei_hdcp crc16 joydev intel_cstate snd_hda_codec_nvhdmi applesmc(OE) i915 nouveau snd_hda_codec_hdmi snd_hda_codec_cs420x cfg80211 intel_uncore snd_hda_codec_generic pcspkr mxm_wmi mei_me rfkill mei snd_hda_intel gpu_sched snd_hda_codec drm_gpuvm drm_ttm_helper drm_buddy snd_hda_core ttm drm_exec drm_display_helper snd_intel_dspcfg bcm5974 snd_intel_sdw_acpi acpi_als snd_hwdep cec snd_pcm industrialio_triggered_buffer rc_core kfifo_buf bfq evdev snd_timer apple_gmux drm_client_lib industrialio snd drm_kms_helper soundcore i2c_algo_bit ac button sg apple_mfi_fastcharge uhid cuse ntsync coretemp msr i2c_dev drivetemp parport_pc
+[  245.265480]  nv_rs_drm_register_gpu+0x5fd/0xae0 [nvidia_rs_drm]
+[  245.265495]  ? __pfx_init_module+0x10/0x10 [nvidia_rs_drm]
+[  245.265511]  ? kms_enumerate_gpus+0x31/0xa0 [nvidia_rs_modeset]
+[  245.265521]  nv_rs_drm_init+0xef/0xff0 [nvidia_rs_drm]
+[  245.265532]  ? __pfx_init_module+0x10/0x10 [nvidia_rs_drm]
+[  245.267491] nvidia_rs 0000:01:00.0: [drm] fb0: nvidia-drmdrmfb frame buffer device
+[  245.267498] nvidia_rs_drm: registered DRM device (name=nvidia-drm gpu_id=0x100 heads=4 conns=1 modeset=1 fbdev=1)
+--- taint ---
+12801

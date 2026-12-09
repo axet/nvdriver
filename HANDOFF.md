@@ -92,7 +92,24 @@ REA-first rules as the rest of the repo. Plan of record: `evidence/kepler-470/PO
   exiting; the kernel oopsed and `panic_on_oops=1` rebooted `mbp113` by itself. No data lost, machine
   recovered clean. Root cause and the now-hard-failing session gate:
   `reports/incident-2026-12-08-mbp113-probe6-reboot.md`.
-- **Next:** B4 FECS/GPCCS (bases `0x409100`/`0x41a100` confirmed implemented).
+- **Display milestone (2026-12-09): GK107M reaches `card0` + `fb0` + fbcon** with the standalone
+  `nvidia_rs`/`nvidia_rs_modeset`/`nvidia_rs_drm` stack (`runtime_engines=0`): attach registers and the
+  display fuse are read (`(fuse & 1) == 0`), the B8.4 GK107 profile reports `display_present=1` /
+  `max_heads=4`, `nvidia-drmdrmfb` registers, fbcon takes over, and a userspace `fb0` `mmap`
+  write/readback succeeds. Console output is verified at the pixel level: writing to `/dev/tty0`
+  changes 2,556 bytes in the `fb0` mapping, which already holds 83,928 nonzero bytes after unblank.
+  Because Kepler reports no physical connectors, the connector is the virtual
+  DP fallback and `kms_hw_commit_head` is a no-op — **scanout is emulated, no Kepler display register is
+  written** (real scanout is the next phase, B9). One real bug fixed: the device was published to
+  `nv_rs_drm_devices` after `nv_rs_drm_setup_fbdev()`, so the synthetic vblank had no device during fbcon
+  takeover and every commit waited out the 100 ms timeout; probe #8 is clean. Details: `REA.md` §B8.7,
+  `PORT-PLAN.md`, `live-probe-7/8-drm.log`, `live-probe-9-console.log`.
+- **Incident 2026-12-09:** probe #7 (detached) loaded the modules *before* the nouveau unbind and did not
+  stop the user session; the machine panicked/rebooted at the unbind. The immediately following manual run
+  with the correct order (session stopped and verified, unbind nouveau, then insmod) was clean, as was
+  probe #8 with the gates: `reports/incident-2026-12-09-mbp113-probe7-reboot.md`.
+- **Next:** B9 real scanout (DCB/EDID read, EVO Core/Window, SOR) for Kepler; B4 FECS/GPCCS (bases
+  `0x409100`/`0x41a100` confirmed implemented) stays open for `runtime_engines=1`.
 
 ## 0-U. GMCAPI path upstreamed into master in eight PRs (2026-12-06 UTC)
 
