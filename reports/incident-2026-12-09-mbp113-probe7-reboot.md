@@ -90,3 +90,23 @@ mode of the 2026-12-08 incident. Both factors are now gated in the script.
   insmod.
 
 Never reorder the unbind and the insmod back to the probe #7 order.
+
+## Host note: transient `udev-worker` D states are not ours
+
+After the probe runs, `ps` periodically shows a `(udev-worker)` in `D` state
+parked in `synchronize_rcu_normal`, for a few seconds up to about a minute,
+then it disappears. This happens with `nvidia_rs` unloaded and `nouveau`
+bound, so it is not a leftover of the probe. The same boot also logs an
+unrelated i915 PC8 runtime-suspend `WARNING`
+(`hsw_enable_pc8`/`intel_display_power.c:1400`, taint `[W]` already set
+before the probe), and the host is an Apple MacBookPro11,3 where the i915
+runtime-PM path is known to be rough. The probe gates therefore no longer
+stop on *any* `D` task:
+
+- a GPU/graphical client in `D` (by name, or holding a `/dev/dri` or
+  `/dev/nvidia*` fd) still stops the probe immediately — that is the
+  2026-12-08 failure mode;
+- any other `D` task must clear within 15 s, otherwise the probe stops.
+
+This is a gate refinement, not a relaxation of the unbind ordering or the
+session checks.
