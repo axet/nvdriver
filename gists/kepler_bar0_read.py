@@ -7,7 +7,10 @@ question (does this GK107 enumerate SEC2, and does a Falcon answer at any of
 the 0x84000..0x8a000 windows) without disturbing nouveau, the graphical
 session, or the GPU's driver state.
 
-Usage: kepler_bar0_read.py [bdf] [offset ...]
+Usage: kepler_bar0_read.py [bdf] [offset ... | start:end ...]
+
+Offsets are hex. `start:end` dumps every 4-byte word in `[start, end)`,
+eight per line; single offsets print one word per line.
 """
 import mmap
 import os
@@ -31,18 +34,37 @@ DEFAULT = [
 
 def main() -> int:
     bdf = sys.argv[1] if len(sys.argv) > 1 else "0000:01:00.0"
-    offsets = [int(a, 16) for a in sys.argv[2:]] or DEFAULT
+    args = sys.argv[2:]
+    ranges = [a for a in args if ":" in a]
+    singles = [int(a, 16) for a in args if ":" not in a]
+    if not args:
+        singles = DEFAULT
     path = f"/sys/bus/pci/devices/{bdf}/resource0"
     fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     try:
         size = os.fstat(fd).st_size
-        if size < max(offsets) + 4:
-            print(f"BAR0 too small: {size:#x}", file=sys.stderr)
-            return 2
         win = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ)
         try:
-            for off in offsets:
+            for off in singles:
+                if off + 4 > size:
+                    print(f"{off:08x} <out of range>")
+                    continue
                 print(f"{off:08x} {struct.unpack_from('<I', win, off)[0]:08x}")
+            for spec in ranges:
+                lo_s, hi_s = spec.split(":", 1)
+                lo = int(lo_s, 16) & ~3
+                hi = int(hi_s, 16)
+                if hi > size:
+                    hi = size
+                print(f"# range {lo:08x}:{hi:08x}")
+                for line in range(lo, hi, 4 * 8):
+                    vals = []
+                    for i in range(8):
+                        off = line + 4 * i
+                        if off + 4 > hi:
+                            break
+                        vals.append(f"{struct.unpack_from('<I', win, off)[0]:08x}")
+                    print(f"{line:08x} " + " ".join(vals))
         finally:
             win.close()
     finally:

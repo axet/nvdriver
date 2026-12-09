@@ -1630,6 +1630,38 @@ Two DRM-level findings from the run:
   (the atomic update path ignores per-pixel alpha; XRGB is what fbcon uses).
   It is left as-is until a Kepler window blend path exists.
 
+## B9.0 — live display baseline (2026-12-09)
+
+Read-only BAR0 snapshot + EDID + VBIOS/DCB captured with nouveau bound; raw
+files and full decode in
+[`display-state/B9.0-FINDINGS.md`](display-state/B9.0-FINDINGS.md). The facts
+that constrain B9:
+
+- **Head 0 is already scanning the panel mode.** `0x640414 = 0x073c0be0` →
+  htotal 3040 / vtotal 1852, exactly the EDID DTD of the 2880x1800
+  `Color LCD` panel (pclk 337.75 MHz, 59.99 Hz); `0x640418/1c/20` carry the
+  matching sync/blank ends; `0x640450 = 0x1421a7f0` = 337.62 MHz;
+  `0x640404 = 0x150` → 24 bpp; `0x640408 = 0x31ec6000` is the fixed
+  `HEAD_SET_CONTROL` magic (`head907d_or`). Heads 1..3 are idle.
+- **eDP is SOR2.** `SOR_SET_CONTROL` `0x640240 = 0x00000801` → DP protocol,
+  head field 1 (= head 0), and the SOR2 link block `0x61d000..0x61d138`
+  carries a trained 4-lane link (`0x25252525` lane drive), `0x617010 =
+  0x00200000` power. SOR0 is off; SOR3 is half-initialised but not trained.
+- **Core class** is `0x917d` at `0x610000` (`0x917d0210`), and the display
+  instance pointer is live at `0x610010 = 0x007fa109`.
+- **DCB (VBIOS 93184 B, sha256 `923ed77f…`)** has six real outputs: DP on
+  SOR2 (internal eDP, i2c 11), DP on SOR0 (i2c 13), TMDS on SOR0 (i2c 1),
+  DP on SOR3 (i2c 12), TMDS on SOR3 (i2c 0), TMDS on SOR1 (i2c 6). `or` is a
+  bitmask (bit *n* = SOR*n*), confirmed against `Dcb4xDeviceEntry`.
+- **New observable to chase:** probe #9's dmesg contains a driver-caused
+  `drm_atomic_helper_wait_for_vblanks` WARN (the fbcon commit waits for a
+  vblank the virtual connector never emits). It must go away once Kepler
+  vblank IRQs are wired (B9.4); it is not the i915 taint.
+
+The decisive next experiment is B9.0b: does head 0 / SOR2 keep scanning after
+nouveau unbinds? That selects the warm-handoff (Path A/D) vs cold-init (Path
+B) branch without guessing.
+
 ## Open items (require deeper REA before silicon claims)
 
 Tracked as Phase A/B steps of [`PORT-PLAN.md`](PORT-PLAN.md):

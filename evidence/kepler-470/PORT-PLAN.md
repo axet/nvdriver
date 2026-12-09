@@ -310,6 +310,39 @@ subsystem's post-state registers, run probe rounds with `bringup=` levels,
 compare against the 470-derived expectations; any divergence → REA the
 failing handler and its caller before patching (root cause, never symptom).
 
+## Phase B9 — real scanout on Kepler EVO (2026-12-09 plan)
+
+B8 stops at `card0` + `fb0` + fbcon with the virtual DP connector: fbcon
+renders into our fbdev buffer, but `kms_hw_commit_head` returns before
+touching any display register and no Kepler SOR/head is programmed. B9 makes
+the GPU scan out that buffer on a physical output.
+
+Plan of record: `evidence/kepler-470/B9-PLAN.md`. Summary:
+
+1. **B9.0** safe live snapshot: `card0-eDP-1` EDID + modes and a read-only
+   BAR0 dump of the Kepler EVO blocks (`0x610000`, `0x616000`, `0x61c000`,
+   `0x640000`, `0x660xxx`) with nouveau bound. No writes.
+2. **B9.0b** one unbind, no module: capture the same registers right after
+   nouveau unbinds, then rebind. Answers whether the head keeps scanning
+   (warm-handoff path) or the engine is shut down (full cold init needed).
+3. **B9.1** 470 REA for the pre-NVDisplay EVO path: channel method tables and
+   pushbuffer submission, head/window/immediate programming, SOR + DP/eDP
+   link training + DPCD/AUX, VPLL, panel power sequencing, backlight, DCB →
+   connector → SOR/head mapping, EDID read.
+4. **B9.2** offline implementation (`display_evo.rs`, pre-NVDisplay commit
+   path in `nvidia_rs_modeset`, DCB/EDID wiring), unit + Unicorn oracles,
+   full offline gate.
+5. **B9.3** silicon: test pattern, register readback, head CRC and/or
+   user-visible confirmation, automatic rollback; stop and REA any
+   divergence.
+6. **B9.4** modes/fbcon at the real mode, DPMS/blank, backlight.
+7. **B9.5** external outputs if DCB has them, then teardown/restore parity.
+
+Candidate paths are tried in order of cost and evidence, not preselected:
+warm handoff (reuse nouveau's trained SOR/link, change only the surface
+address), external output first if DCB shows one, then full cold init from
+an unbound GPU. Every path must end with a clean nouveau restore.
+
 ## Phase C — MMU and UVM
 
 - REA the 470 Kepler MMU format (page-table layout, invalidation/purge
@@ -605,3 +638,11 @@ failing handler and its caller before patching (root cause, never symptom).
   `reports/incident-2026-12-09-mbp113-probe7-reboot.md`. Next step beyond the
   milestone: B9, the real scanout write path (DCB/EDID read, EVO Core/Window,
   SOR), still gated on the 470 reference reads.
+- 2026-12-09 (B9.0 baseline): read-only capture with nouveau bound saved as
+  `display-state/B9.0-FINDINGS.md` + `eDP-1-edid.bin`, `eDP-1-state.txt`,
+  `kepler-display-regs.txt`, `gk107-vbios.rom`. It proves head 0 is already
+  scanning the exact panel mode (htotal 3040 / vtotal 1852, 337.62 MHz,
+  24 bpp) and that `card0-eDP-1` is SOR2 in DP mode with a trained 4-lane
+  link (`0x640240 = 0x00000801`, `0x61d118 = 0x25252525`). The DCB enumerates
+  DP on SOR2/SOR0/SOR3 and TMDS on SOR0/SOR1/SOR3. Next: B9.0b, one
+  read-only post-unbind capture to decide warm handoff vs cold init.
