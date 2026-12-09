@@ -2342,7 +2342,7 @@ impl DisplayEngineState {
             // allocates 0x927c base channels per head even on NvDisplay
             // (`_nv003145kms+0x6e` loops `dev+0x25c` heads), while the NvDisplay
             // numbering rule (`_nv025217rm`) rejects that class.
-            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917e | 0x927c);
+            let is_evo_class = matches!(rm_class, 0x917a | 0x917b | 0x917c | 0x917e | 0x927c);
             if is_nvdisp && !is_evo_class {
                 let hmask = if self.active_head_mask != 0 {
                     self.active_head_mask
@@ -3760,6 +3760,10 @@ mod tests {
             Ok(DispChannelClass::OverlayImm)
         );
         assert_eq!(
+            DispChannelClass::from_rm_class(0x917c),
+            Ok(DispChannelClass::Base)
+        );
+        assert_eq!(
             DispChannelClass::from_rm_class(0x927c),
             Ok(DispChannelClass::Base)
         );
@@ -3861,7 +3865,7 @@ mod tests {
             (core.user_area_offset, core.user_area_size),
             (0x640000, 0x1000)
         );
-        let base = kepler.alloc_object_for(1, 0x3002, 0x927c, 0, 0).unwrap();
+        let base = kepler.alloc_object_for(1, 0x3002, 0x917c, 0, 0).unwrap();
         assert_eq!(base.channel_num, 1);
         let win_imm = kepler.alloc_object_for(1, 0x3003, 0x917b, 0, 0).unwrap();
         assert_eq!(win_imm.channel_num, 0x0d);

@@ -236,7 +236,10 @@ impl DisplayProfile {
                 sf_user_class: 0x9171,
                 capabilities_class: 0,
                 core_channel_class: 0x917d,
-                window_channel_class: 0x927c,
+                // GK104-family display (which GK107 uses via `nvkm_gk107_chip`)
+                // exposes base/core channel classes 0x917c/0x917d; 0x927c is
+                // the GK110-class base channel and stays out of this profile.
+                window_channel_class: 0x917c,
                 window_imm_channel_class: 0x917b,
                 cursor_channel_class: 0x917a,
                 overlay_channel_class: 0x917e,
@@ -776,7 +779,7 @@ mod tests {
         assert_eq!(gk107.disp_class, 0x9170);
         assert_eq!(gk107.sf_user_class, 0x9171);
         assert_eq!(gk107.core_channel_class, 0x917d);
-        assert_eq!(gk107.window_channel_class, 0x927c);
+        assert_eq!(gk107.window_channel_class, 0x917c);
         assert_eq!(gk107.overlay_channel_class, 0x917e);
         assert_eq!(
             (gk107.max_heads, gk107.max_sors, gk107.max_windows),

@@ -1645,8 +1645,10 @@ that constrain B9:
   `HEAD_SET_CONTROL` magic (`head907d_or`). Heads 1..3 are idle.
 - **eDP is SOR2.** `SOR_SET_CONTROL` `0x640240 = 0x00000801` → DP protocol,
   head field 1 (= head 0), and the SOR2 link block `0x61d000..0x61d138`
-  carries a trained 4-lane link (`0x25252525` lane drive), `0x617010 =
-  0x00200000` power. SOR0 is off; SOR3 is half-initialised but not trained.
+  carries a trained 4-lane link (`0x25252525` lane drive); the SOR2 power
+  control `0x61d004 = 0x00000001` is normal-power-on. (`0x617010 =
+  0x00200000` is a per-head register, not SOR power — see B9.1.) SOR0 is
+  off; SOR3 is half-initialised but not trained.
 - **Core class** is `0x917d` at `0x610000` (`0x917d0210`), and the display
   instance pointer is live at `0x610010 = 0x007fa109`.
 - **DCB (VBIOS 93184 B, sha256 `923ed77f…`)** has six real outputs: DP on
@@ -1672,11 +1674,14 @@ the panel restored. Raw files and the full table are in
   never `00000000`), sync/blank ends, pixel clock (`0x640450: 1421a7f0 → 0`),
   SOR2 `SET_CONTROL` (`0x640240: 0801 → 0`), the core-channel method shadow,
   base-channel control words and parts of the SOR2 link block.
-- Survives unbind: display core class (`0x610000 = 917d0210`), SOR2 asy power
-  (`0x617010 = 00200000`), the trained lane drive
-  (`0x61d110..0x61d120 = 50505050 / 25252525 / 80 / 0f0f0f0f`), the SOR/PLL
-  clock block (`0x612300 = 00987080`, `0x612304 = 3`), and the panel stays
-  powered/lit. Three snapshots are stable, so this is a settled state.
+- Survives unbind: display core class (`0x610000 = 917d0210`), the SOR2
+  normal-power field (`0x61d004` bit 0 stays 1; bit 28 becomes 1, a status
+  bit neither nouveau nor 470 reads), the trained lane drive
+  (`0x61d110..0x61d120 = 50505050 / 25252525 / 80 / 0f0f0f0f`), and the
+  panel stays powered/lit. Three snapshots are stable, so this is a settled
+  state. The B9.0b capture did **not** include SOR2's clock register
+  (`0x613300`); a separate bound read gives `0x03a90040`, and B1 programs it
+  explicitly rather than assuming it survived.
 - Rebind restores every cleared field to the B9.0 value and `card0-eDP-1`
   returns `enabled`/`On`.
 
@@ -1697,6 +1702,197 @@ Two residual observations for REA, not to be encoded as guesses:
 - `0x6101d4` reads `00011100` immediately after a fast rebind and `0` once
   the modeset settles — a post-bind dump before fbcon/modeset is not the
   restored state.
+
+## B9.1 — EVO head/SOR/base method map and the B1 restore sequence (2026-12-09) `[A]`/`[D]`
+
+Sources: open nouveau v6.12 `disp-gf119.c`, `disp-gk104.c`, `dispnv50/{head907d,
+base907c,core507d,sor907d}.c`, `include/cl907x.h`, `nvkm/{nv50,gf119}.c`, plus
+the 470 functions `_nv038395rm`, `_nv038479rm`, `_nv038377rm`,
+`_nv038477rm`, `_nv018396rm`, `_nv018218rm`, `_nv018114rm`. Wire values are the
+B9.0/B9.0b captures. No register below was written by B9.1.
+
+### B9.1.1 Corrected address map
+
+`nv50_ior_base(ior) = ior->id * 0x800`; head/DAC/SOR blocks are dense. The
+B9.0 snapshot only covered part of the map, which produced two mislabels now
+fixed in `B9.0-FINDINGS.md` / `B9.0b-FINDINGS.md`:
+
+| block | formula | GK107 instance |
+| --- | --- | --- |
+| head clock (rgclk) | `0x612200 + head*0x800` | head0 `0x612200` |
+| SOR clock / DP links | `0x612300 + sor*0x800` | **SOR2 = `0x613300`** |
+| SOR power/link | `0x61c000 + sor*0x800` | **SOR2 = `0x61d000`** |
+| SOR DP ctrl | `0x61c10c + loff` (`loff=sor*0x800`, `+0x80` for link 2) | `0x61d10c` |
+| head caps/per-head block | `0x616000 + head*0x800` | `0x616010 = 0x00200000` on all heads |
+| SOR clock (nv50 path, unused here) | `0x614300 + sor*0x800` | — |
+
+- **`0x617010` is not SOR power.** `0x616000 + head*0x800 + 0x10` reads
+  `0x00200000` identically on heads 0..3, bound and unbound; `nv50_disp_init`
+  copies `0x616100 + head*0x800` into the per-head cap registers
+  `0x610190 + head*0x10`. It is a read-only capability word.
+- **SOR2 power is `0x61d004`** (`0x61c004 + 2*0x800`). Fields, from
+  `nv50_sor_power` and the 470 `_nv038479rm`: bit 0 = normal power,
+  bit 16 = `pu`, bit 17 = `data`, bit 31 = write-in-progress (self-clears).
+  Bound `0x00000001`. Unbound `0x10000001`: bit 0 is still 1, bit 28 is a
+  status bit that neither nouveau nor 470 reads or writes. The 470 power
+  sequence is: wait bit 31 clear in `0x61c004+soff`; mask-write
+  `0x80000001 = 0x80000001`; wait bit 31 clear; wait bit 28 clear in
+  `0x61c030+soff`.
+- **SOR2 clock is `0x613300 = 0x03a90040`** (bound). `gf119_sor_dp_links`
+  writes `clksor` at bits 22:18; `gf119_sor_clock` writes `div2` bits 11:8 and
+  `div1` bits 3:0. Decode: `clksor = 0xa` (DP 2.7 Gb/s), `div1 = div2 = 0`,
+  and bit 6 set (not written by nouveau's clock helper — an observed PLL
+  enable bit; B1 copies the whole observed word). The earlier "SOR2 PLL =
+  `0x612300`" note was SOR0's register.
+
+### B9.1.2 Core channel window (class `0x917d`)
+
+`gf119_disp_core` / `gk104_disp_core` have `ctrl = 0`, `user = 0`, so the core
+channel method window is `0x640000` and its shadow (`prev = -0x20000`) is
+`0x660000`. Method offsets are the class method numbers; the window base is
+*not* added:
+
+| method | offset | live bound |
+| --- | --- | --- |
+| `SET_NOTIFIER_CONTROL` | `0x084` | `0x80000000` |
+| `SET_CONTEXT_DMA_NOTIFIER` | `0x088` | `0xf0000000` |
+| `GET_CAPABILITIES` | `0x08c` | `0xefffff7f` |
+| `UPDATE` (`NV507D`) | `0x080` | interlock bits |
+| head `i` block | `0x400 + i*0x300` | head0 `0x6404xx` |
+| `SOR_SET_CONTROL(sor)` | `0x200 + sor*0x20` | SOR2 `0x640240` |
+
+Head method order from `nv50_head_flush_set`: view → mode → core/base →
+dither → procamp → OR. `head907d_view` writes `CONTROL_OUTPUT_SCALER`
+(`0x460`), `VIEWPORT_SIZE_IN` (`0x4b8`), `VIEWPORT_SIZE_OUT`/`_MIN`/`_MAX`
+(`0x4c0/4c4/4c8`); `head907d_mode` writes overscan `0x410`, raster
+`0x414/418/41c/420/424`, default base `0x42c`, pclk `0x450/454/458`;
+`head907d_or` writes `CONTROL_OUTPUT_RESOURCE` `0x404` then `CONTROL`
+`0x408 = 0x31ec6000 | head<<25 | structure`.
+
+Live decode of the bound head confirms the 2x scaler:
+
+- `0x640414 = 0x073c0be0` → 3040x1852 raster (the panel's native mode).
+- `0x6404b8 = 0x038405a0` → viewport in 1440x900.
+- `0x6404c0 = 0x6404c4 = 0x6404c8 = 0x07080b40` → viewport out 2880x1800.
+- `0x640404 = 0x150` → depth 5 = `BPP_24_444`, VSYNC negative.
+- `0x640450 = 0x1421a7f0` → 337 619 952 Hz; `0x640454 = 0x00200000` →
+  `CLK_CUSTOM`, not-driver = 0, hopping = 0.
+- `0x640240 = 0x00000801` → `OWNER_MASK_HEAD0 | PROTOCOL_DP_A`.
+
+So the bound scanout is a 1440x900 base surface upscaled to the 2880x1800
+panel. B1 must reproduce both the raster and the viewport pair, not just the
+raster.
+
+### B9.1.3 Base channel window (class `0x917c`)
+
+`gf119_disp_base` is `ctrl = 1`, `user = 1`, and
+`nv50_disp_chan_user()` returns `0x640000 + user*0x1000`. A base channel is
+created per head with `args.id = head` in `base507c_new_`, and
+`nvkm_disp_chan` adds `args.id` to both the control and user ids
+(`nvkm/chan.c`). Therefore:
+
+| head | ctrl | user | arm window | shadow |
+| --- | --- | --- | --- | --- |
+| 0 | 1 | 1 | `0x641000` | `0x661000` |
+| 1 | 2 | 2 | `0x642000` | `0x662000` |
+| 2 | 3 | 3 | `0x643000` | `0x663000` |
+| 3 | 4 | 4 | `0x644000` | `0x664000` |
+
+Base methods, from `base907c_image_set` (order is significant):
+
+```
+SET_PRESENT_CONTROL(0x84) = BEGIN_MODE | MIN_PRESENT_INTERVAL
+SET_CONTEXT_DMAS_ISO(0)(0xc0) = surface ctxdma handle
+SURFACE_SET_OFFSET(0,0)(0x400) = surface origin >> 8
+SURFACE_SET_OFFSET(0,1)(0x404) = 0
+SURFACE_SET_SIZE(0)(0x408)     = width | height<<16
+SURFACE_SET_STORAGE(0)(0x40c)  = block_height | pitch<<8 | memory_layout<<24
+SURFACE_SET_PARAMS(0)(0x410)   = format<<8 | X1_AA | LINEAR | FRM
+```
+
+Bound head0 shadow `0x661400..0x661410` = `0001ba00 / 00000000 / 038405a0 /
+00005a04 / 0000d100` → origin `0x1ba0000`, 1440x900, block-linear
+(`layout=0`, `block_height=4`, `blocks=90` = pitch 5760/64), format `0xd1`
+(`A2B10G10R10`, dithering to the 24-bpp link). For a linear framebuffer B1
+uses `MEMORY_LAYOUT = PITCH` (bit 24), `block_height = 0`, and
+`pitch = stride >> 8` — the exact `nv50_wndw_atomic_check_acquire` branch.
+
+### B9.1.4 Channel control registers (gf119/gk104, not the nv50 block)
+
+The `0x610200/04/08/0c` block in B9.0b is the nv50-era path and is idle on
+this part. `gf119_disp_dmac_init` uses `0x610490 + ctrl*0x10`:
+
+```
+0x610494 + ctrl*0x10 = push       # target | addr>>8; 1=VRAM, 2=NCOH, 3=HOST
+0x610498 + ctrl*0x10 = 0x00010000
+0x61049c + ctrl*0x10 = 0x00000001
+0x610490 + ctrl*0x10 |= 0x00000010
+0x640000 + ctrl*0x1000 = suspend_put
+0x610490 + ctrl*0x10 = 0x00000013
+wait !(0x610490 + ctrl*0x10 & 0x80000000)   (2 s)
+```
+
+`gf119_disp_dmac_push` maps the pushbuffer target; a VRAM ring is the simplest
+(`push = 1 | (vram_offset >> 8)`), and the ring bytes are written through
+BAR1. Live bound core control is `0x610490 = 0x2d0b009b`,
+`0x610494 = 0x00fecef3`, `0x610498 = 0x80010000`, `0x61049c = 1`; unbound it
+is dormant. `0x640000` is the PUT register while running, and the saved
+`suspend_put` while stopped (`gf119_disp_dmac_fini`).
+
+### B9.1.5 Display instance RAMHT and window ctxdma
+
+`0x610010 = (inst_addr >> 8) | 9`; live `0x007fa109` → instance at VRAM
+`0x7fa10000`, size `0x10000` (`nvkm_gpuobj_new(0x10000, 0x10000)`), RAMHT at
+its start, size `0x1000` (`nvkm_ramht_new(... 0x1000)`), 512 entries of
+`{u32 handle, u32 context}`.
+
+- Hash: XOR the handle in `bits=12` chunks, then `^ (chid << (bits-4))`;
+  linear probe to the next free slot (`ramht.c`).
+- Context for a window ctxdma (nv50 path, also 470's pre-NVDisplay path):
+  `nvkm_ramht_insert(ramht, object, chid, -10, handle,
+   chid << 28 | chid)` → `context = (obj_offset << 10) | chid<<28 | chid`.
+- Handle: `NV50_DISP_HANDLE_WNDW_CTX(kind) = 0xfb000000 | kind`; nouveau uses
+  `kind = 0` for pitch-linear and the framebuffer page kind for block-linear.
+  `start = 0`, `limit = ram_user - 1`, target VRAM, access RDWR.
+- The bound object is a 24-byte gpuobj (`gf119_dmaobj_bind`): `+0x00 flags0`,
+  `+0x04 start>>8`, `+0x08 limit>>8`, `+0x0c..0x14 = 0`. For VRAM pitch:
+  `flags0 = (kind<<20) | (page<<6) | 9`, `page = 0` (LP) on gf119/gk104.
+- Unbind drops nouveau's RAMHT objects and the instance is freed, so B1
+  allocates a fresh 0x10000 VRAM instance, builds its own RAMHT entry, and
+  re-points `0x610010` before touching the channels.
+
+### B9.1.6 B1 restore-from-snapshot sequence (derived, not yet run)
+
+1. Map BAR0 `0x600000..0x670000` (display engine + channel windows) and BAR1.
+2. Allocate/zero a 0x10000 VRAM display instance (64 KiB aligned, BAR1
+   mappable) and a VRAM pushbuffer per channel; zero both through BAR1.
+3. Write `0x610010 = (inst_vram >> 8) | 9`.
+4. Build one 24-byte pitch ctxdma at instance `+0x1000` for the whole VRAM
+   user range, insert its RAMHT entry with `chid = 1 + head`,
+   `handle = 0xfb000000`, `context = (0x1000 << 10) | chid<<28 | chid`.
+5. Program the core channel (`ctrl 0`) and every used base channel
+   (`ctrl 1+head`) with the B9.1.4 sequence, `suspend_put = 0`.
+6. Push, in order: base image methods (B9.1.3) onto the base pushbuffer;
+   head viewport + mode + `CONTROL_OUTPUT_RESOURCE` + `CONTROL` and
+   `SOR_SET_CONTROL(2) = 0x801` onto the core pushbuffer; then
+   `UPDATE(0x80) = 0x2 << (head*4)` to arm the update.
+7. Program SOR2 clock from the observed `0x613300` class fields (clksor 0xa,
+   divs 0, bit 6), re-run the `0x61d004` power sequence, and leave the
+   surviving trained lane drive (`0x61d110..0x61d120`) untouched. No AUX,
+   no panel power, no link retrain.
+8. Poll each channel's GET and the head/SOR state; never assume success from
+   a kick alone.
+
+Deliberately **not** done by B1: display init capability copies
+(`0x610184`, `0x610190..`), supervisor interrupts (`0x61002c/0x610028`),
+notifier/CRC objects, and the `0x610024` "steal from VBIOS" handshake. Those
+belong to B2 full cold init. B1 is only valid immediately after a nouveau
+unbind, with the panel still powered and the DP link still trained; it must
+refuse to run if `0x610010`/SOR2 do not match the expected post-unbind state.
+
+Open 470 questions recorded, not guessed: the meaning of bit 28 in
+`0x61c004`; bit 6 of the SOR clock word; and why the unbound
+`0x640408 = 0x21ec4000` differs from the written `0x31ec6000` in bits 28/13.
 
 ## Open items (require deeper REA before silicon claims)
 

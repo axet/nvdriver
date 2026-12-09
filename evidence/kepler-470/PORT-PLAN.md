@@ -328,7 +328,10 @@ Plan of record: `evidence/kepler-470/B9-PLAN.md`. Summary:
 3. **B9.1** 470 REA for the pre-NVDisplay EVO path: channel method tables and
    pushbuffer submission, head/window/immediate programming, SOR + DP/eDP
    link training + DPCD/AUX, VPLL, panel power sequencing, backlight, DCB →
-   connector → SOR/head mapping, EDID read.
+   connector → SOR/head mapping, EDID read. **Channel/head/base method map,
+   RAMHT/ctxdma mechanism and the B1 restore sequence are done** (`REA.md`
+   §B9.1, 2026-12-09); DPCD/AUX, panel power and backlight sequencing remain
+   for B2.
 4. **B9.2** offline implementation (`display_evo.rs`, pre-NVDisplay commit
    path in `nvidia_rs_modeset`, DCB/EDID wiring), unit + Unicorn oracles,
    full offline gate.
@@ -649,11 +652,26 @@ an unbound GPU. Every path must end with a clean nouveau restore.
   (`display-state/B9.0b-FINDINGS.md`). Nouveau's remove path clears the head
   raster, `HEAD_SET_CONTROL`, pixel clock and `SOR2 SET_CONTROL`, so warm
   handoff (Path A) and "retarget the live head" (Path D) are **dead** —
-  measured, not guessed. What survives: SOR2 power (`0x617010`), the trained
-  4-lane drive (`0x61d110..0x61d120`), the SOR/PLL clock block
-  (`0x612300`/`0x612380`) and the panel power state; rebind restores the
+  measured, not guessed. What survives: the SOR2 normal-power field
+  (`0x61d004` bit 0; bit 28 is a status bit), the trained 4-lane drive
+  (`0x61d110..0x61d120`) and the panel power state; rebind restores the
   panel exactly. So the cheap first real-scanout path becomes **B1
   restore-from-snapshot** (re-program only what unbind cleared, no panel/AUX
   retraining), while **B2 full cold init** remains the durable deliverable.
   Path C (external DP/TMDS) can run in parallel when a monitor is attached.
-  Next: B9.1 470 REA of the EVO channel + head/base methods for B1.
+  Two register mislabels from this capture were corrected in the B9.1 REA:
+  `0x617010` is a per-head capability word, not SOR power, and SOR2's clock
+  is `0x613300` (not `0x612300`, which is SOR0's).
+- 2026-12-09 (B9.1 EVO REA): `REA.md` §B9.1 records the corrected address
+  map, the core (`0x917d`, window `0x640000`, method `0x400+head*0x300`) and
+  base (`0x917c`, window `0x641000+head*0x1000`, image methods `0x84/0xc0/
+  0x400..0x410`) method maps, the `0x610490+ctrl*0x10` channel-init sequence,
+  the display-instance RAMHT (0x10000 at `0x610010`, 0x1000 hash table) plus
+  window-ctxdma construction (`0xfb000000`, `context=(obj_off<<10)|chid<<28|
+  chid`), and the derived B1 restore sequence. Live decode also proves the
+  bound head scans a **1440x900 base surface scaled 2x** to the 2880x1800
+  panel (`0x6404b8` in vs `0x6404c0` out), so B1 must set the viewport pair,
+  not only the raster. The GK107 base class fix (`0x917c` in the profile,
+  `from_rm_class`, `is_evo_class`) is included; `cargo test -p nv-rs-core
+  --lib display` = 90 passed. Next: implement B1 in the modeset module and
+  run the offline gate before any silicon write.
