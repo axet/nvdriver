@@ -7,7 +7,6 @@ use core::{
     ptr::{self, NonNull},
     sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
-use nv_rs_core::gpu::chip_arch;
 use nv_rs_core::hardware::{self, BootRegisters};
 unsafe extern "C" {
     fn nv_rs_pci_retain_devinit_dma(pci: *mut c_void);
@@ -1194,8 +1193,7 @@ impl KernelGpu {
             // the explicit PCI ID and the arch/impl tuple must agree before
             // probe admits the part; neither source alone is enough.
             let kepler_known = hardware::is_kepler_device(info.device)
-                && chip_arch::profile_for(architecture, implementation)
-                    .is_some_and(|p| p.family == chip_arch::ArchFamily::Kepler);
+                && (architecture, implementation) == (0x0e, 0x07);
             if !hardware::runtime_chip_admitted(info.boot0, info.boot42) && !kepler_known {
                 return Err(-95);
             }

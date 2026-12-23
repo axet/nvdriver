@@ -86,7 +86,7 @@ extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 extern bool nv_rs_modeset_unregister_irq_callback(u32 slot);
 extern int nv_rs_modeset_vram_alloc(u32 gpu_id, u64 size, u64 align, u32 flags,
 				    struct nv_rs_modeset_vram_alloc *out);
-extern void nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
+extern int nv_rs_modeset_vram_free(u32 gpu_id, u64 token);
 extern int nv_rs_modeset_vram_bar1_info(u32 gpu_id, u64 vram_offset, u64 size,
 					u64 *out_bar1_phys);
 extern int nv_rs_modeset_bar1_map(u32 gpu_id, u64 vram_offset, u64 size,
@@ -501,15 +501,6 @@ MODULE_PARM_DESC(kep_super_full,
 		 "clock divider), then clear the per-head super masks and write the 0x6101d0 tail. "
 		 "Supervisor 1 (a read-only arm/asy state resync) is acked as-is; the supervisor-3 "
 		 "OnInt3 IED script needs a VBIOS script runner and is reported only (default 1)");
-
-static bool kep_latch_wait = true;
-module_param(kep_latch_wait, bool, 0444);
-MODULE_PARM_DESC(kep_latch_wait,
-		 "Kepler B1: after kicking the interlocked UPDATE, poll for up to 2 s (servicing the "
-		 "super request) until the active head mirror 0x6404xx holds the pushed OR/control, "
-		 "instead of trusting PUT==GET. The channel drains the UPDATE word before the apply "
-		 "completes, so PUT==GET alone cannot tell a latched update from a pending one "
-		 "(default 1)");
 
 /* Run-17 wedge: with kep_vpll_prog=1 the supervisor-2.1 coef/fN writes to the
  * live VPLL0 (0x614140) land (readback confirms) and the box hard-resets via
@@ -1248,6 +1239,22 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_CRC_ENTRIES             255U  /* 2 header words + 255*16 = 4088 B */
 #define NV_KEP_CRC_CTXDMA_OFF          0x00001060U
 #define NV_KEP_HANDLE_CRC              0xfc000000U
+/* Core-channel completion notifier (cl507d.h/cl917d.h): SET_CONTEXT_DMA_NOTIFIER
+ * (0x088) binds the sync dmaobj, SET_NOTIFIER_CONTROL (0x084) enables NOTIFY
+ * (bit 31) at OFFSET (bits 11:2), and NV_DISP_CORE_NOTIFIER_1 COMPLETION_0.DONE
+ * (word 0 bit 0) is written when the channel completes UPDATE.  A dedicated
+ * 4 KiB VRAM allocation holds NV_KEP_SYNC_SLOTS separate 0x80-byte notifiers;
+ * each submission clears and waits on a free slot, so a fresh DONE can never
+ * come from an earlier update. */
+#define NV_KEP_CORE_SET_NOTIFIER_CONTROL 0x084U
+#define NV_KEP_CORE_SET_CONTEXT_DMA_NOTIFIER 0x088U
+#define NV_KEP_CORE_NOTIFIER_NOTIFY     0x80000000U
+#define NV_KEP_CORE_NOTIFIER_DONE       0x00000001U
+#define NV_KEP_SYNC_NOTIFIER_SIZE      0x00001000U
+#define NV_KEP_SYNC_SLOT_STRIDE        0x00000080U  /* >= NV_DISP_CORE_NOTIFIER_1 (0x54) */
+#define NV_KEP_SYNC_SLOTS              32U
+#define NV_KEP_SYNC_CTXDMA_OFF         0x00001080U
+#define NV_KEP_HANDLE_SYNC             0xf0000000U
 #define NV_KEP_HEAD_VP_POINT_IN        0x0b0U
 #define NV_KEP_HEAD_VP_SIZE_IN         0x0b8U
 #define NV_KEP_HEAD_VP_SIZE_OUT        0x0c0U
@@ -1453,6 +1460,11 @@ struct nv_rs_kms_mem_entry {
 	/* Off its device's mem_list (kms_disown_memory): only its host backing is left, freed by
 	 * kms_free_memory() without a device. Under nv_rs_kms_lock. */
 	bool disowned;
+	/* Video memory whose VRAM token could not be handed back while display DMA
+	 * was unconfirmed. The entry stays on the module-wide Kepler retention list
+	 * until a later B1 initialization confirms the channels stopped. */
+	bool vram_retained;
+	u32 retained_gpu;
 	/* Disowned with a scanout DMA mapping whose RM free was not confirmed: the mapping and its pages have
 	 * two owners, the device's retained-memory list (then its retained session) for the RM side and the
 	 * DRM consumer for the pages. `rm_pending` holds until the client's free is confirmed
@@ -1633,6 +1645,8 @@ struct nv_rs_kms_kepler_quarantine {
 	void __iomem *inst;
 	u64 crc_token;
 	void __iomem *crc_va;
+	u64 sync_token;
+	void __iomem *sync_va;
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf base_pb[NV_RS_KMS_MAX_HEADS];
 };
@@ -1698,6 +1712,9 @@ struct nv_rs_kms_device {
 	struct nv_rs_kms_head_state heads[NV_RS_KMS_MAX_HEADS];
 	/* Kepler (class 0x9170) pre-GSP EVO restore-from-snapshot (REA §B9.1). */
 	bool kep_b1_ready;
+	/* Set only after every submitted Kepler head has a confirmed disable. Scanout
+	 * VRAM and DRM framebuffer ownership stay retained until this is true. */
+	bool kep_quiesce_confirmed;
 	bool kep_bus_master_on; /* B1 turned on PCI bus master; fini must turn it back off. */
 	void __iomem *kep_bar0;
 	u64 kep_inst_vram;
@@ -1709,8 +1726,16 @@ struct nv_rs_kms_device {
 	u64 kep_crc_token;
 	void __iomem *kep_crc_va;
 	bool kep_crc_ready;
+	/* Dedicated completion notifier for B1 UPDATE submissions (NV_DISP_CORE_NOTIFIER_1 at offset 0). */
+	u64 kep_sync_token;
+	void __iomem *kep_sync_va;
+	bool kep_sync_ready;
+	u32 kep_sync_busy;
 	void __iomem *kep_aux;
 	bool kep_dpcd_done;
+	bool kep_dp_ch_valid;
+	u32 kep_dp_ch;
+	bool kep_dp_trained;
 	u32 kep_sor;
 	u32 kep_sor_head;
 	u32 kep_sor_proto;
@@ -1862,6 +1887,12 @@ static void kms_restore_disp_instmem(struct nv_rs_kms_device *dev)
 static LIST_HEAD(nv_rs_retained_session_list);
 static LIST_HEAD(nv_rs_kep_quarantine_list);
 static DEFINE_MUTEX(nv_rs_kep_quarantine_lock);
+/* Video-memory entries whose VRAM token could not be returned while their
+ * display channels were unconfirmed. They outlive the KMS device that allocated
+ * them and are retried by the next confirmed B1 close or B1 initialization. */
+static LIST_HEAD(nv_rs_kep_retained_mem_list);
+static DEFINE_MUTEX(nv_rs_kep_retained_mem_lock);
+static void kms_kepler_retained_mem_process(u32 gpu_id);
 static LIST_HEAD(nv_rs_kms_retiring_sessions);
 static atomic64_t nv_rs_retire_seq_gen = ATOMIC64_INIT(0);
 static atomic64_t nv_rs_kms_handle_gen = ATOMIC64_INIT(1);
@@ -3591,6 +3622,25 @@ static void kep_ctxdma_write(void __iomem *inst, u32 off, u32 flags0,
 	writel(0U, inst + off + 0x14U);
 }
 
+/* Bind one VRAM-backed notifier/context-DMA object into the fresh display
+ * instance: RAMHT slot plus its 24-byte gf119 ctxdma (VRAM, page SP).  Shared
+ * by the optional head CRC notifier and the mandatory core completion notifier
+ * so both use the same identity/range encoding. */
+static int kep_bind_vram_ctxdma(void __iomem *inst, u32 *used, u32 *nused,
+				u32 chid, u32 handle, u32 ctx_off,
+				u64 vram, u32 size)
+{
+	int rc;
+
+	rc = kep_ramht_insert(inst, used, nused, chid, handle, ctx_off);
+	if (rc != 0)
+		return rc;
+	kep_ctxdma_write(inst, ctx_off, 0x00000049U,
+			 (u32)(vram >> 8),
+			 (u32)((vram + size - 1U) >> 8));
+	return 0;
+}
+
 /* Generic "wait for a register bit to clear" with nouveau's 2000 ms budget
  * (nvkm_msec parity). B1's earlier 2000 x udelay(1) was only ~4 ms, which a DP
  * power-up can exceed; poll finely for the first ~200 us, then sleep to the
@@ -4680,8 +4730,15 @@ static void kep_dp_links(struct nv_rs_kms_device *dev, u32 nr, bool ef, u8 bw)
 	/* gf119_sor_dp_links: clksor = 0x612300 + nv50_ior_base(sor), dpctrl =
 	 * 0x61c10c + nv50_sor_link(sor). The macros carry the sor*0x800 stride,
 	 * so the absolute BAR0 word is the window base plus the macro offset. */
-	u32 clksor = (u32)bw << 18;
-	u32 dpctrl = nr ? (((1U << nr) - 1U) << 16) : 0U;
+	u32 clksor;
+	u32 dpctrl;
+
+	/* Zero lanes means there is no link geometry to program. Leave the
+	 * clock/DP window untouched rather than writing an empty lane mask. */
+	if (nr == 0U)
+		return;
+	clksor = (u32)bw << 18;
+	dpctrl = ((1U << nr) - 1U) << 16;
 
 	if (ef)
 		dpctrl |= 0x00004000U;
@@ -4690,10 +4747,8 @@ static void kep_dp_links(struct nv_rs_kms_device *dev, u32 nr, bool ef, u8 bw)
 	 * zero bit0 (enable, set by BeforeLinkTraining) and the dividers. */
 	kep_dp_mask32(dev, NV_RS_KEP_BAR0_BASE + NV_KEP_SOR_CLOCK(dev->kep_sor),
 		      ~0x007c0000U, clksor, "gf119-links-clksor");
-	if (nr != 0U)
-		kep_dp_mask32(dev, NV_RS_KEP_BAR0_BASE +
-			      NV_KEP_SOR_DPCTRL(dev->kep_sor),
-			      ~0x401f4000U, dpctrl, "gf119-links-dpctrl");
+	kep_dp_mask32(dev, NV_RS_KEP_BAR0_BASE + NV_KEP_SOR_DPCTRL(dev->kep_sor),
+		      ~0x401f4000U, dpctrl, "gf119-links-dpctrl");
 }
 
 /* gf119_sor_dp_drive for one logical lane. loff is nv50_sor_link: this board's
@@ -4828,7 +4883,8 @@ static int kep_dp_train_cr(struct nv_rs_kms_device *dev, u32 ch,
 {
 	u32 usec = (u32)(lt->caps[0x00eU] & NV_KEP_DPCD_RC0E_AUX_RD_INTERVAL) * 4000U;
 	int voltage = (int)(lt->conf[0] & NV_KEP_DPCD_LC03_VOLTAGE_SWING_SET);
-	u32 lane;
+	u32 lane, total = 0U;
+	const u32 max_total = 5U * 4U;
 	int tries = 0;
 	bool cr_done = false, abort = false;
 	int rc;
@@ -4852,15 +4908,16 @@ static int kep_dp_train_cr(struct nv_rs_kms_device *dev, u32 ch,
 				break;
 			}
 		}
+		total++;
 		if ((lt->conf[0] & NV_KEP_DPCD_LC03_VOLTAGE_SWING_SET) !=
 		    (u8)voltage) {
 			voltage = (int)(lt->conf[0] & NV_KEP_DPCD_LC03_VOLTAGE_SWING_SET);
 			tries = 0;
 		}
-	} while (!cr_done && !abort && ++tries < 5);
+	} while (!cr_done && !abort && ++tries < 5 && total < max_total);
 
-	pr_info("nvidia_rs_modeset: Kepler B1 dp script cr: done %d abort %d tries %d rc %d\n",
-		cr_done, abort, tries, rc);
+	pr_info("nvidia_rs_modeset: Kepler B1 dp script cr: done %d abort %d tries %d total %u rc %d\n",
+		cr_done, abort, tries, total, rc);
 	return cr_done ? 0 : -1;
 }
 
@@ -4988,7 +5045,7 @@ static bool kep_dp_scripts_train(struct nv_rs_kms_device *dev, u32 ch)
 	return cr_ok && eq_ok;
 }
 
-static void kep_dp_train_run(struct nv_rs_kms_device *dev, u32 ch)
+static bool kep_dp_train_run(struct nv_rs_kms_device *dev, u32 ch)
 {
 	void __iomem *pat = dev->kep_bar0 + NV_KEP_SOR_DP_PATTERN(dev->kep_sor);
 	u8 blk[NV_KEP_AUX_MAX];
@@ -5011,7 +5068,7 @@ static void kep_dp_train_run(struct nv_rs_kms_device *dev, u32 ch)
 	if (rc != 0) {
 		pr_warn("nvidia_rs_modeset: Kepler B1 dp train ch%u: read 0x100 rc %d, aborting\n",
 			ch, rc);
-		return;
+		return false;
 	}
 	pr_info("nvidia_rs_modeset: Kepler B1 dp train ch%u: pre-train 0x100 = %02x 0x101 = %02x (lanes %u)\n",
 		ch, blk[0], blk[1], blk[1] & 0x1fU);
@@ -5137,6 +5194,7 @@ static void kep_dp_train_run(struct nv_rs_kms_device *dev, u32 ch)
 	 * merely awake one without guessing which words the training touched. */
 	pr_info("nvidia_rs_modeset: Kepler B1 dp train ch%u: post-train DPCD map\n", ch);
 	kep_dpcd_read_map(dev, ch);
+	return rc == 0 && cr_done && eq_done && align_done;
 }
 
 /* Bound-healthy SOR register anchors: values read with nouveau bound and the
@@ -5196,13 +5254,13 @@ static u32 kep_sor_anchor_word(u32 sor, u32 reg)
  * clksor word carries bits outside NV_KEP_SOR_CLOCK_MASK (6/16/24/25 set,
  * 7 clear) that kms_kepler_sor_up's masked write cannot reach. Called after
  * sor_up so the power sequence runs first and the end state is the anchor. */
-static void kep_sor_restore_regs(struct nv_rs_kms_device *dev)
+static int kep_sor_restore_regs(struct nv_rs_kms_device *dev)
 {
 	const struct kep_sor_anchor *a;
 	u32 i, n = 0U;
 
 	if (!kep_sor_restore)
-		return;
+		return 0;
 
 	for (i = 0; i < ARRAY_SIZE(kep_sor_anchors); i++) {
 		a = &kep_sor_anchors[i];
@@ -5214,13 +5272,14 @@ static void kep_sor_restore_regs(struct nv_rs_kms_device *dev)
 	}
 
 	if (n == 0U) {
-		pr_warn("nvidia_rs_modeset: Kepler B1 sor restore: SOR%u has no bound-healthy anchor, skipped\n",
+		pr_warn("nvidia_rs_modeset: Kepler B1 sor restore: SOR%u has no bound-healthy anchor, refused\n",
 			dev->kep_sor);
-		return;
+		return -EOPNOTSUPP;
 	}
 	pr_info("nvidia_rs_modeset: Kepler B1 sor restore: SOR%u %u regs from anchors (clksor now %#x)\n",
 		dev->kep_sor, n,
 		readl(dev->kep_bar0 + NV_KEP_SOR_CLOCK(dev->kep_sor)));
+	return 0;
 }
 
 /* Run-16: the SOR BAR0 window the commit leaves at zero. At b1-init it still
@@ -5255,16 +5314,16 @@ static const struct {
  * window back after the anchor restore, so a run tests the hypothesis that the
  * SOR power/link state is what keeps rgpos frozen rather than assuming it.
  * SOR2-only, like the anchor table: the recorded words belong to this panel. */
-static void kep_sor_restore_link(struct nv_rs_kms_device *dev)
+static int kep_sor_restore_link(struct nv_rs_kms_device *dev)
 {
 	u32 i, base, pwr;
 
 	if (!kep_sor_full_restore)
-		return;
+		return 0;
 	if (dev->kep_sor != 2U) {
-		pr_warn("nvidia_rs_modeset: Kepler B1 sor link restore: SOR%u has no recorded link state, skipped\n",
+		pr_warn("nvidia_rs_modeset: Kepler B1 sor link restore: SOR%u has no recorded link state, refused\n",
 			dev->kep_sor);
-		return;
+		return -EOPNOTSUPP;
 	}
 	base = NV_KEP_SOR_CTRL(2U);
 	for (i = 0; i < ARRAY_SIZE(kep_sor_link_anchors); i++)
@@ -5278,17 +5337,22 @@ static void kep_sor_restore_link(struct nv_rs_kms_device *dev)
 	 * for bit31 to clear, then wait for the 0x61c030 sequencer bit 28. */
 	pwr = readl(dev->kep_bar0 + NV_KEP_SOR_POWER(2U)) | 0x80000001U;
 	writel(pwr, dev->kep_bar0 + NV_KEP_SOR_POWER(2U));
-	if (!kep_bit_clear_wait(dev->kep_bar0 + NV_KEP_SOR_POWER(2U), 0x80000000U))
+	if (!kep_bit_clear_wait(dev->kep_bar0 + NV_KEP_SOR_POWER(2U), 0x80000000U)) {
 		pr_warn("nvidia_rs_modeset: Kepler B1 sor link restore: SOR2 power ack stuck (%#x)\n",
 			readl(dev->kep_bar0 + NV_KEP_SOR_POWER(2U)));
-	if (!kep_bit_clear_wait(dev->kep_bar0 + NV_KEP_SOR_POWER2(2U), 0x10000000U))
+		return -EIO;
+	}
+	if (!kep_bit_clear_wait(dev->kep_bar0 + NV_KEP_SOR_POWER2(2U), 0x10000000U)) {
 		pr_warn("nvidia_rs_modeset: Kepler B1 sor link restore: SOR2 sequencer busy (%#x)\n",
 			readl(dev->kep_bar0 + NV_KEP_SOR_POWER2(2U)));
+		return -EIO;
+	}
 	pr_info("nvidia_rs_modeset: Kepler B1 sor link restore: SOR2 %zu link/drive words (win %#x) pwr %#x p2 %#x\n",
 		ARRAY_SIZE(kep_sor_link_anchors) + 2U,
 		readl(dev->kep_bar0 + base + 0x00U),
 		readl(dev->kep_bar0 + NV_KEP_SOR_POWER(2U)),
 		readl(dev->kep_bar0 + NV_KEP_SOR_POWER2(2U)));
+	return 0;
 }
 
 /* Restore the surviving DP link's SOR power and clock (REA B9.1.1/B9.1.6 step 6-7).
@@ -5468,6 +5532,18 @@ static bool kms_kepler_stop_channels(void __iomem *bar0, u32 *touched)
 	return ok;
 }
 
+/* Return one quarantined VRAM token only after the core module confirms it
+ * removed the corresponding RM object. */
+static int kms_kepler_quarantine_token_free(u32 gpu_id, u64 *token)
+{
+	if (!token || *token == 0)
+		return 0;
+	if (nv_rs_modeset_vram_free(gpu_id, *token) == 0)
+		return -EBUSY;
+	*token = 0;
+	return 0;
+}
+
 /* Release a Kepler B1 ownership record only after both channels are confirmed
  * stopped.  DMA buffers, instance memory, BAR0 mappings and the bus-master
  * enable are all retained together while the stop is unconfirmed. */
@@ -5492,18 +5568,23 @@ static int kms_kepler_quarantine_release(struct nv_rs_kms_kepler_quarantine *q)
 		iounmap(q->inst);
 		q->inst = NULL;
 	}
-	if (q->inst_token) {
-		nv_rs_modeset_vram_free(q->gpu_id, q->inst_token);
-		q->inst_token = 0;
-	}
+	rc = kms_kepler_quarantine_token_free(q->gpu_id, &q->inst_token);
+	if (rc != 0)
+		return rc;
 	if (q->crc_va) {
 		iounmap(q->crc_va);
 		q->crc_va = NULL;
 	}
-	if (q->crc_token) {
-		nv_rs_modeset_vram_free(q->gpu_id, q->crc_token);
-		q->crc_token = 0;
+	rc = kms_kepler_quarantine_token_free(q->gpu_id, &q->crc_token);
+	if (rc != 0)
+		return rc;
+	if (q->sync_va) {
+		iounmap(q->sync_va);
+		q->sync_va = NULL;
 	}
+	rc = kms_kepler_quarantine_token_free(q->gpu_id, &q->sync_token);
+	if (rc != 0)
+		return rc;
 	if (q->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&q->core_pb);
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
@@ -5602,6 +5683,8 @@ static void kms_kepler_quarantine_exit(void)
 			iounmap(q->inst);
 		if (q->crc_va)
 			iounmap(q->crc_va);
+		if (q->sync_va)
+			iounmap(q->sync_va);
 		if (q->bar0)
 			iounmap(q->bar0);
 		kfree(q);
@@ -5625,6 +5708,8 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 	q.inst = dev->kep_inst;
 	q.crc_token = dev->kep_crc_token;
 	q.crc_va = dev->kep_crc_va;
+	q.sync_token = dev->kep_sync_token;
+	q.sync_va = dev->kep_sync_va;
 	q.core_pb = dev->kep_core_pb;
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
 		q.base_pb[h] = dev->kep_base_pb[h];
@@ -5635,11 +5720,19 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 	dev->kep_bus_master_on = false;
 	dev->kep_bar0 = NULL;
 	dev->kep_aux = NULL;
+	dev->kep_dpcd_done = false;
+	dev->kep_dp_ch_valid = false;
+	dev->kep_dp_ch = 0xffffffffU;
+	dev->kep_dp_trained = false;
 	dev->kep_inst_token = 0;
 	dev->kep_inst = NULL;
 	dev->kep_crc_token = 0;
 	dev->kep_crc_va = NULL;
 	dev->kep_crc_ready = false;
+	dev->kep_sync_token = 0;
+	dev->kep_sync_va = NULL;
+	dev->kep_sync_ready = false;
+	dev->kep_sync_busy = 0;
 	memset(&dev->kep_core_pb, 0, sizeof(dev->kep_core_pb));
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 		memset(&dev->kep_base_pb[h], 0, sizeof(dev->kep_base_pb[h]));
@@ -5650,6 +5743,7 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 
 	if (!q.chan_touched && !q.bus_master_on && !q.bar0 && !q.aux &&
 	    !q.inst && !q.inst_token && !q.crc_va && !q.crc_token &&
+	    !q.sync_va && !q.sync_token &&
 	    !q.core_pb.os_handle) {
 		bool any_base = false;
 
@@ -5725,7 +5819,7 @@ static void kms_kepler_publish_vram(struct nv_rs_kms_device *dev)
 static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_modeset_vram_alloc inst;
-	u32 used[4];
+	u32 used[8];
 	u32 nused = 0;
 	u32 inst_ptr, clk = 0, sor = 0;
 	u32 sor_head, sor_proto;
@@ -5750,6 +5844,10 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			(unsigned long long)dev->caps.bar0_size, dev->rm_open);
 		return -EOPNOTSUPP;
 	}
+
+	/* The quarantine retry above confirmed that the previous B1 channels
+	 * stopped, so retained scanout VRAM can be handed back now. */
+	kms_kepler_retained_mem_process(dev->gpu_id);
 
 	kms_kepler_publish_vram(dev);
 	if (dev->caps.vram_user_last == 0) {
@@ -5955,9 +6053,11 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			dev->kep_crc_vram = crc.vram_offset;
 			dev->kep_crc_va = ioremap(crc.bar1_phys,
 						  NV_KEP_CRC_NOTIFIER_SIZE);
-			rc = kep_ramht_insert(dev->kep_inst, used, &nused, 0U,
-					      NV_KEP_HANDLE_CRC,
-					      NV_KEP_CRC_CTXDMA_OFF);
+			rc = kep_bind_vram_ctxdma(dev->kep_inst, used, &nused,
+						  0U, NV_KEP_HANDLE_CRC,
+						  NV_KEP_CRC_CTXDMA_OFF,
+						  dev->kep_crc_vram,
+						  NV_KEP_CRC_NOTIFIER_SIZE);
 			if (rc != 0 || !dev->kep_crc_va) {
 				pr_warn("nvidia_rs_modeset: Kepler B1 CRC notifier bind failed (%d)\n",
 					rc);
@@ -5965,12 +6065,6 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			} else {
 				memset_io(dev->kep_crc_va, 0,
 					  NV_KEP_CRC_NOTIFIER_SIZE);
-				kep_ctxdma_write(dev->kep_inst,
-						 NV_KEP_CRC_CTXDMA_OFF,
-						 0x00000049U,
-						 (u32)(dev->kep_crc_vram >> 8),
-						 (u32)((dev->kep_crc_vram +
-							NV_KEP_CRC_NOTIFIER_SIZE - 1U) >> 8));
 				dev->kep_crc_ready = true;
 				pr_info("nvidia_rs_modeset: Kepler B1 crc notifier vram %#llx bar1 %#llx handle %#x\n",
 					(unsigned long long)dev->kep_crc_vram,
@@ -5978,6 +6072,53 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 					NV_KEP_HANDLE_CRC);
 			}
 		}
+	}
+
+	/* Mandatory core completion notifier: every B1 UPDATE is confirmed by a
+	 * fresh COMPLETION_0.DONE write from the channel, never by comparing arm
+	 * registers that may still hold an older submission with identical
+	 * values.  Fail initialization rather than publish a device that cannot
+	 * prove per-submission apply. */
+	if (dev->caps.bar1_phys != 0) {
+		struct nv_rs_modeset_vram_alloc sync;
+
+		memset(&sync, 0, sizeof(sync));
+		rc = nv_rs_modeset_vram_alloc(dev->gpu_id, NV_KEP_SYNC_NOTIFIER_SIZE,
+					      4096ULL, 1U | 4U, &sync);
+		if (rc != 0 || sync.size < NV_KEP_SYNC_NOTIFIER_SIZE ||
+		    !sync.bar1_mappable) {
+			rc = rc ? rc : -ENOMEM;
+			pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier alloc failed (%d)\n",
+				rc);
+			goto fail;
+		}
+		dev->kep_sync_token = sync.token;
+		dev->kep_sync_va = ioremap(sync.bar1_phys, NV_KEP_SYNC_NOTIFIER_SIZE);
+		if (!dev->kep_sync_va) {
+			rc = -ENOMEM;
+			pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier map failed\n");
+			goto fail;
+		}
+		memset_io(dev->kep_sync_va, 0, NV_KEP_SYNC_NOTIFIER_SIZE);
+		rc = kep_bind_vram_ctxdma(dev->kep_inst, used, &nused, 0U,
+					  NV_KEP_HANDLE_SYNC,
+					  NV_KEP_SYNC_CTXDMA_OFF,
+					  sync.vram_offset,
+					  NV_KEP_SYNC_NOTIFIER_SIZE);
+		if (rc != 0) {
+			pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier bind failed (%d)\n",
+				rc);
+			goto fail;
+		}
+		dev->kep_sync_ready = true;
+		pr_info("nvidia_rs_modeset: Kepler B1 sync notifier vram %#llx bar1 %#llx handle %#x\n",
+			(unsigned long long)sync.vram_offset,
+			(unsigned long long)sync.bar1_phys,
+			NV_KEP_HANDLE_SYNC);
+	} else {
+		rc = -EOPNOTSUPP;
+		pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier unavailable without BAR1\n");
+		goto fail;
 	}
 
 	/* gf119_disp_init parity (REA B9.1): the EVO capability copy, the vbios
@@ -6149,7 +6290,7 @@ fail:
 	return rc;
 }
 
-static void kms_put_device_locked(struct nv_rs_kms_device *dev);
+static int kms_put_device_locked(struct nv_rs_kms_device *dev);
 
 static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 {
@@ -6386,10 +6527,17 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	 * CursorImm) is already mapped above, before the display session that needs
 	 * it; the mapping is idempotent and gated on its own pointers. */
 
-	/* Kepler pre-GSP display restore. Non-fatal: a refusal leaves the device
-	 * without hardware commit (B1 disabled) instead of failing the open. */
-	if (dev->rm_open && dev->caps.disp_class == 0x9170U)
-		(void)kms_kepler_b1_init(dev);
+	/* Kepler pre-GSP display restore. A device whose B1 initialization refuses
+	 * cannot submit or confirm scanout, so fail the open instead of publishing
+	 * enabled display state that DRM would adopt without hardware work. */
+	if (dev->rm_open && dev->caps.disp_class == 0x9170U) {
+		rc = kms_kepler_b1_init(dev);
+		if (rc != 0) {
+			kms_put_device_locked(dev);
+			mutex_unlock(&nv_rs_kms_open_lock);
+			return rc;
+		}
+	}
 
 	if (dev->rm_open) {
 		dev->hotplug_irq_slot = nv_rs_modeset_register_irq_callback(
@@ -6446,6 +6594,62 @@ static bool kms_bar1_vmap_idle(struct nv_rs_kms_memory *mem)
 	return idle;
 }
 
+/* fbdev-private scoped mapping of pre-GSP static BAR1 video memory.  The
+ * shared GEM vmap callback refuses all BAR1 video memory, so a PRIME importer
+ * cannot pin the GPU through this path.  The vmap count is drained by
+ * kms_zap_mem_bar1_revokers() before the aperture is detached or freed. */
+static int kms_fbdev_vmap(struct nv_rs_kms_device *dev,
+			  struct nv_rs_kms_memory *mem, void **out_addr)
+{
+	void *addr;
+
+	if (!dev || !mem || !out_addr)
+		return -EINVAL;
+	if (dev->caps.is_gsp_rm || !mem->is_vidmem || !mem->bar1_phys ||
+	    mem->bar1_cookie)
+		return -EOPNOTSUPP;
+
+	mutex_lock(&mem->bar1_lock);
+	if (mem->bar1_revoked || !mem->bar1_phys) {
+		mutex_unlock(&mem->bar1_lock);
+		return -EOPNOTSUPP;
+	}
+	if (!mem->kmap_addr) {
+		void __iomem *io = ioremap_wc(mem->bar1_phys, mem->size);
+
+		if (!io) {
+			mutex_unlock(&mem->bar1_lock);
+			return -ENOMEM;
+		}
+		mem->kmap_addr = (void __force *)io;
+	}
+	if (mem->bar1_vmap_count == U32_MAX) {
+		mutex_unlock(&mem->bar1_lock);
+		return -EBUSY;
+	}
+	mem->bar1_vmap_count++;
+	addr = mem->kmap_addr;
+	mutex_unlock(&mem->bar1_lock);
+	*out_addr = addr;
+	return 0;
+}
+
+static void kms_fbdev_vunmap(struct nv_rs_kms_device *dev,
+			     struct nv_rs_kms_memory *mem, void *addr)
+{
+	(void)dev;
+	(void)addr;
+	if (!mem || !mem->is_vidmem)
+		return;
+	mutex_lock(&mem->bar1_lock);
+	if (mem->bar1_vmap_count > 0) {
+		mem->bar1_vmap_count--;
+		if (mem->bar1_vmap_count == 0)
+			wake_up_all(&mem->bar1_vmap_wq);
+	}
+	mutex_unlock(&mem->bar1_lock);
+}
+
 static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 {
 	struct nv_rs_kms_bar1_revoker *rev;
@@ -6465,10 +6669,11 @@ static void kms_zap_mem_bar1_revokers(struct nv_rs_kms_memory *mem)
 	}
 	mutex_unlock(&mem->bar1_revoke_lock);
 
-	/* Synchronously drain static BAR1 kernel vmap holders (e.g. fbdev or
-	 * PRIME importers) before detaching and iounmapping kmap_addr or letting
-	 * device/VRAM teardown proceed. nv_rs_gem_vunmap() only takes bar1_lock,
-	 * which is not held here, so waiting is deadlock-free. */
+	/* Synchronously drain the fbdev-private scoped BAR1 kernel mappings
+	 * (kms_fbdev_vmap) before detaching and iounmapping kmap_addr or letting
+	 * device/VRAM teardown proceed. The shared GEM vmap callback refuses all
+	 * BAR1 video memory; kms_fbdev_vunmap() only takes bar1_lock, which is
+	 * not held here, so waiting is deadlock-free. */
 	if (mem->is_vidmem && !mem->bar1_cookie)
 		wait_event(mem->bar1_vmap_wq, kms_bar1_vmap_idle(mem));
 
@@ -6513,8 +6718,14 @@ static bool kms_release_entry_rm_handles(struct nv_rs_kms_device *dev,
 		}
 	}
 	if (free_vram && dev && entry->mem.vram_token) {
-		nv_rs_modeset_vram_free(dev->gpu_id, entry->mem.vram_token);
-		entry->mem.vram_token = 0;
+		/* The core module confirms that it found and removed the RM
+		 * object for this token.  If it cannot, keep the token (and the
+		 * entry's ownership of it) instead of losing the allocation. */
+		if (nv_rs_modeset_vram_free(dev->gpu_id,
+					    entry->mem.vram_token) != 0)
+			entry->mem.vram_token = 0;
+		else
+			slot_free_ok = false;
 	}
 	if (dev && entry->fb_slot != 0 && slot_free_ok) {
 		ida_free(&dev->fb_slot_ida, entry->fb_slot);
@@ -6624,10 +6835,17 @@ static void kms_park_retained_mem_list(struct list_head *list, u32 gpu_id, u32 h
 	}
 }
 
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_mem_entry *entry);
+
 static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
 	if (!entry)
+		return;
+	/* The module retention list owns an unconfirmed scanout buffer; a later
+	 * consumer release must not free it a second time. */
+	if (entry->vram_retained)
 		return;
 	if (entry->mem.is_vidmem) {
 		void __iomem *kmap_io = NULL;
@@ -6647,7 +6865,23 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
-		(void)kms_release_entry_rm_handles(dev, entry, true);
+		/* A Kepler scanout buffer may still be fetched by an unconfirmed
+		 * channel. Do not return its VRAM token (and through it the RM
+		 * allocation) until the head disable has been confirmed. */
+		if (dev && dev->caps.disp_class == 0x9170U &&
+		    !dev->kep_quiesce_confirmed) {
+			kms_retain_vidmem_entry(dev, entry);
+			return;
+		}
+		{
+			bool vram_pending = entry->mem.vram_token != 0;
+
+			(void)kms_release_entry_rm_handles(dev, entry, true);
+			if (vram_pending && entry->mem.vram_token) {
+				kms_retain_vidmem_entry(dev, entry);
+				return;
+			}
+		}
 		kms_destroy_mem_entry_sync(entry);
 		kfree(entry);
 		return;
@@ -6703,16 +6937,68 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 	kfree(entry);
 }
 
+/* Move one video-memory entry to the module-wide retention list. The caller has
+ * already taken it off its device list; the entry and its VRAM token stay alive
+ * until kms_kepler_retained_mem_process() confirms the channels stopped. */
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *dev,
+				     struct nv_rs_kms_mem_entry *entry)
+{
+	if (!dev || !entry || entry->vram_retained)
+		return;
+	list_del_init(&entry->link);
+	entry->vram_retained = true;
+	entry->retained_gpu = dev->gpu_id;
+	mutex_lock(&nv_rs_kep_retained_mem_lock);
+	list_add_tail(&entry->link, &nv_rs_kep_retained_mem_list);
+	mutex_unlock(&nv_rs_kep_retained_mem_lock);
+}
+
+/* Retry retained Kepler video memory after a confirmed channel stop. A token
+ * that cannot be handed back stays on the list for the next attempt. */
+static void kms_kepler_retained_mem_process(u32 gpu_id)
+{
+	for (;;) {
+		struct nv_rs_kms_mem_entry *entry = NULL, *iter;
+
+		mutex_lock(&nv_rs_kep_retained_mem_lock);
+		list_for_each_entry(iter, &nv_rs_kep_retained_mem_list, link) {
+			if (iter->mem.vram_token && iter->retained_gpu == gpu_id) {
+				entry = iter;
+				break;
+			}
+		}
+		if (entry)
+			list_del_init(&entry->link);
+		mutex_unlock(&nv_rs_kep_retained_mem_lock);
+		if (!entry)
+			return;
+		if (nv_rs_modeset_vram_free(gpu_id, entry->mem.vram_token) == 0) {
+			mutex_lock(&nv_rs_kep_retained_mem_lock);
+			list_add_tail(&entry->link, &nv_rs_kep_retained_mem_list);
+			mutex_unlock(&nv_rs_kep_retained_mem_lock);
+			return;
+		}
+		entry->mem.vram_token = 0;
+		kms_destroy_mem_entry_sync(entry);
+		kfree(entry);
+	}
+}
+
 /* Leave no Kepler head scanning out before its channels are stopped and the
  * device memory is handed back.  Commit disable runs the full pending-disable
- * path, including a retry when a previous detach was not confirmed. */
-static void kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev)
+ * path, including a retry when a previous detach was not confirmed. Returns
+ * false while any submitted head still lacks a confirmed disable. */
+static bool kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_head_commit commit;
+	bool ok = true;
 	u32 head;
 
-	if (!dev->kep_b1_ready || !dev->kep_bar0)
-		return;
+	if (!dev->kep_b1_ready || !dev->kep_bar0) {
+		dev->kep_quiesce_confirmed = true;
+		return true;
+	}
+	dev->kep_quiesce_confirmed = false;
 	mutex_lock(&dev->commit_lock);
 	for (head = 0; head < NV_RS_KMS_MAX_HEADS; head++) {
 		int rc;
@@ -6723,18 +7009,25 @@ static void kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev)
 		commit.head = head;
 		commit.enable = 0;
 		rc = kms_kepler_b1_commit_head(dev, &commit);
-		if (rc != 0)
+		if (rc != 0) {
+			ok = false;
 			pr_warn("nvidia_rs_modeset: Kepler B1 head%u close disable failed (%d)\n",
 				head, rc);
+		}
 	}
 	mutex_unlock(&dev->commit_lock);
+	dev->kep_quiesce_confirmed = ok;
+	return ok;
 }
 
-/* Called with nv_rs_kms_open_lock held throughout close or open rollback. */
-static void kms_put_device_locked(struct nv_rs_kms_device *dev)
+/* Called with nv_rs_kms_open_lock held throughout close or open rollback.
+ * Returns 0 only when every Kepler head that was submitted has a confirmed
+ * disable; on -EBUSY the scanout VRAM remains on the module retention list. */
+static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 {
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
+	bool kep_quiesced = true;
 	u32 client_h = 0;
 	int i;
 
@@ -6742,7 +7035,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	if (dev->refcount > 1) {
 		dev->refcount--;
 		mutex_unlock(&nv_rs_kms_lock);
-		return;
+		return 0;
 	}
 	dev->refcount = 0;
 	list_del_init(&dev->link);
@@ -6892,8 +7185,10 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	 * shared disp_bar0 unmap in the h_client branches must not race.  If a
 	 * channel cannot be confirmed stopped, b1_fini quarantines the DMA
 	 * resources instead of freeing them. No-op on non-Kepler devices. */
-	kms_kepler_b1_quiesce(dev);
+	kep_quiesced = kms_kepler_b1_quiesce(dev);
 	kms_kepler_b1_fini(dev);
+	if (kep_quiesced && dev->caps.disp_class == 0x9170U)
+		kms_kepler_retained_mem_process(dev->gpu_id);
 
 	{
 		u32 unquiesced_mask = 0U;
@@ -7123,10 +7418,17 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 		dev->session_retention = NULL;
 	}
 	/* Free client buffer mappings only after display/Kepler head and channel
-	 * teardown has quiesced DMA, and before the RM client closes. */
+	 * teardown has quiesced DMA, and before the RM client closes. A Kepler
+	 * scanout buffer whose disable was not confirmed stays on the module
+	 * retention list with its VRAM token instead of being handed back. */
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
 		list_del(&entry->link);
+		if (entry->mem.is_vidmem &&
+		    dev->caps.disp_class == 0x9170U && !kep_quiesced) {
+			kms_retain_vidmem_entry(dev, entry);
+			continue;
+		}
 		kms_free_memory_entry(dev, entry);
 	}
 	mutex_unlock(&nv_rs_kms_lock);
@@ -7148,12 +7450,15 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_destroy(&dev->dp_aux_lock[i]);
 	kfree(dev);
+	return kep_quiesced ? 0 : -EBUSY;
 }
 
-static void kms_close_device(struct nv_rs_kms_device *dev)
+static int kms_close_device(struct nv_rs_kms_device *dev)
 {
+	int rc;
+
 	if (!dev)
-		return;
+		return 0;
 
 	/* Final close programs the same display registers a concurrent open
 	 * would initialize for a new session on this GPU.  The device is off the
@@ -7162,8 +7467,9 @@ static void kms_close_device(struct nv_rs_kms_device *dev)
 	 * is quiet.  Openers take this lock first, and close is always entered
 	 * with no other nv_rs lock held. */
 	mutex_lock(&nv_rs_kms_open_lock);
-	kms_put_device_locked(dev);
+	rc = kms_put_device_locked(dev);
 	mutex_unlock(&nv_rs_kms_open_lock);
+	return rc;
 }
 
 static int kms_get_gpu_caps(struct nv_rs_kms_device *dev,
@@ -8485,7 +8791,8 @@ static void kms_free_memory(struct nv_rs_kms_device *dev,
  * not confirmed is left to the client's free, and its framebuffer slot to the device's slot table. A scanout DMA
  * mapping behind such a handle goes on the device's retained-memory list as well (dma_unconfirmed): it is unmapped
  * once both the client's free is confirmed and the consumer has let go, whichever comes last. Video memory has no
- * host backing and is freed at once. Called under no nv_rs lock.
+ * host backing, but a Kepler buffer whose display stop is unconfirmed stays on the module retention list with its
+ * VRAM token. Called under no nv_rs lock.
  */
 static void kms_disown_memory(struct nv_rs_kms_device *dev,
 			      struct nv_rs_kms_memory *mem)
@@ -8494,11 +8801,29 @@ static void kms_disown_memory(struct nv_rs_kms_device *dev,
 
 	if (!dev || !mem)
 		return;
+	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	if (mem->is_vidmem) {
-		kms_free_memory(dev, mem);
+		mutex_lock(&nv_rs_kms_lock);
+		if (!entry->disowned) {
+			list_del_init(&entry->link);
+			entry->disowned = true;
+		}
+		if (entry->mem.refcount > 1) {
+			entry->mem.refcount--;
+			mutex_unlock(&nv_rs_kms_lock);
+			return;
+		}
+		mutex_unlock(&nv_rs_kms_lock);
+		/* The GPU is going while its display channels may still fetch this
+		 * VRAM. Retain the token; the confirmed-close path releases it. */
+		if (dev->caps.disp_class == 0x9170U &&
+		    !dev->kep_quiesce_confirmed) {
+			kms_retain_vidmem_entry(dev, entry);
+			return;
+		}
+		kms_free_memory_entry(dev, entry);
 		return;
 	}
-	entry = container_of(mem, struct nv_rs_kms_mem_entry, mem);
 	mutex_lock(&nv_rs_kms_lock);
 	if (!entry->disowned) {
 		list_del_init(&entry->link);
@@ -8840,8 +9165,11 @@ static void kep_b1_levers(struct nv_rs_kms_device *dev, u32 head)
 		kep_lever_probe(dev, "core-present");
 	}
 	if (kep_go & 32U) {
-		kep_sor_restore_regs(dev);
-		kep_sor_restore_link(dev);
+		if (kep_sor_restore_regs(dev) != 0 ||
+		    kep_sor_restore_link(dev) != 0) {
+			pr_warn("nvidia_rs_modeset: Kepler B1 levers: sor-anchors restore failed\n");
+			return;
+		}
 		kep_lever_probe(dev, "sor-anchors");
 	}
 	if (kep_go & 16U) {
@@ -9285,15 +9613,52 @@ static bool kep_super_service(struct nv_rs_kms_device *dev)
  * head->asy from 0x660400. The interlocked UPDATE latches the pending (asy)
  * state into the active (arm) window that the raster generator uses, so the
  * apply is observable as the arm OR/control becoming the pushed values. */
+/* Select and clear a notifier slot for one UPDATE submission.  Slots are
+ * dedicated to individual submissions so a completion word from an earlier
+ * (possibly still draining) submission can never satisfy this one. */
+static int kep_b1_sync_prepare(struct nv_rs_kms_device *dev, u32 *off_out)
+{
+	u32 s;
+
+	for (s = 0U; s < NV_KEP_SYNC_SLOTS; s++) {
+		u32 bit = 1U << s;
+		u32 off;
+
+		if (dev->kep_sync_busy & bit)
+			continue;
+		dev->kep_sync_busy |= bit;
+		off = s * NV_KEP_SYNC_SLOT_STRIDE;
+		writel(0U, dev->kep_sync_va + off);
+		dma_wmb();
+		(void)readl(dev->kep_sync_va + off);
+		*off_out = off;
+		return 0;
+	}
+	return -EBUSY;
+}
+
+static void kep_b1_sync_release(struct nv_rs_kms_device *dev, u32 off)
+{
+	dev->kep_sync_busy &= ~(1U << (off / NV_KEP_SYNC_SLOT_STRIDE));
+}
+
+static bool kep_b1_sync_done(struct nv_rs_kms_device *dev, u32 off)
+{
+	return (readl(dev->kep_sync_va + off) & NV_KEP_CORE_NOTIFIER_DONE) != 0U;
+}
+
 /* A same-mode flip can leave the head OR/control words unchanged, so the
  * active proof also covers the Base surface window this commit pushed: the
  * framebuffer offset, size, storage layout and params must all have latched
  * into the arm mirror.  Comparing only OR/control would acknowledge the
- * previous surface after a channel diagnostic timeout. */
+ * previous surface after a channel diagnostic timeout.  The per-submission
+ * completion notifier is required as well: register equality alone can also
+ * match an older submission that happened to program the same values. */
 static bool kep_b1_head_applied(struct nv_rs_kms_device *dev, u32 head,
 				u32 or_val, u32 ctrl_val, u32 surf_off,
 				u32 surf_size, u32 surf_storage, u32 surf_param)
-{	u32 hm = NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head);
+{
+	u32 hm = NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head);
 	u32 bm = NV_KEP_CH_USER + 0x1000U;
 
 	return readl(dev->kep_bar0 + hm + NV_KEP_HEAD_OR) == or_val &&
@@ -9310,18 +9675,24 @@ static bool kep_b1_head_applied(struct nv_rs_kms_device *dev, u32 head,
  * handshake does, so service any super request and watch the active mirror. */
 static bool kep_b1_wait_apply(struct nv_rs_kms_device *dev, u32 head, u32 or_val,
 			      u32 ctrl_val, u32 surf_off, u32 surf_size,
-			      u32 surf_storage, u32 surf_param, const char *label)
+			      u32 surf_storage, u32 surf_param, u32 sync_off,
+			      const char *label)
 {
 	u32 i;
 	bool serviced = false;
 
 	for (i = 0; i < 1000U; i++) {
+		bool done;
+
 		if (kep_super_ack && kep_super_service(dev))
 			serviced = true;
-		if (kep_b1_head_applied(dev, head, or_val, ctrl_val,
+		done = kep_b1_sync_done(dev, sync_off);
+		if (done &&
+		    kep_b1_head_applied(dev, head, or_val, ctrl_val,
 					surf_off, surf_size, surf_storage,
 					surf_param)) {
-			pr_info("nvidia_rs_modeset: Kepler B1 %s: applied after %u ms (rgpos %u/%u)\n",
+			kep_b1_sync_release(dev, sync_off);
+			pr_info("nvidia_rs_modeset: Kepler B1 %s: completion notifier done after %u ms (rgpos %u/%u)\n",
 				label, i,
 				readl(dev->kep_bar0 + NV_KEP_RGPOS_V(head)) & 0xffffU,
 				readl(dev->kep_bar0 + NV_KEP_RGPOS_H(head)) & 0xffffU);
@@ -9329,8 +9700,10 @@ static bool kep_b1_wait_apply(struct nv_rs_kms_device *dev, u32 head, u32 or_val
 		}
 		usleep_range(1000, 2000);
 	}
-	pr_warn("nvidia_rs_modeset: Kepler B1 %s: apply timeout (serviced %u, arm or %#x ctrl %#x base off %#x size %#x storage %#x params %#x want %#x/%#x %#x/%#x/%#x/%#x)\n",
-		label, serviced,
+	if (kep_b1_sync_done(dev, sync_off))
+		kep_b1_sync_release(dev, sync_off);
+	pr_warn("nvidia_rs_modeset: Kepler B1 %s: apply timeout (serviced %u, notifier %u, arm or %#x ctrl %#x base off %#x size %#x storage %#x params %#x want %#x/%#x %#x/%#x/%#x/%#x)\n",
+		label, serviced, kep_b1_sync_done(dev, sync_off),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head) + NV_KEP_HEAD_OR),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head) + NV_KEP_HEAD_CONTROL),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U + NV_KEP_BASE_SURF_OFFSET0),
@@ -9343,7 +9716,8 @@ static bool kep_b1_wait_apply(struct nv_rs_kms_device *dev, u32 head, u32 or_val
 
 /* Disable detach is confirmed when the active head no longer references the
  * Core surface context and the Base channel cleared its image context. */
-static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head)
+static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head,
+			       u32 sync_off)
 {
 	u32 hm = NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head);
 	u32 bm = NV_KEP_CH_USER + 0x1000U;
@@ -9352,12 +9726,18 @@ static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head)
 	for (i = 0; i < 1000U; i++) {
 		if (kep_super_ack)
 			(void)kep_super_service(dev);
-		if (readl(dev->kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS) == 0U &&
-		    readl(dev->kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS) == 0U)
+		if (kep_b1_sync_done(dev, sync_off) &&
+		    readl(dev->kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS) == 0U &&
+		    readl(dev->kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS) == 0U) {
+			kep_b1_sync_release(dev, sync_off);
 			return true;
+		}
 		usleep_range(1000, 2000);
 	}
-	return false;}
+	if (kep_b1_sync_done(dev, sync_off))
+		kep_b1_sync_release(dev, sync_off);
+	return false;
+}
 
 /* One head-0 window (arm = applied, asy = pushed), same dump either way so the
  * two copies can be compared field by field. */
@@ -12439,6 +12819,77 @@ static u32 kms_kepler_base_format(u32 fourcc)
 	}
 }
 
+/* Validate the surface B1 is about to program against the allocation DRM
+ * authorized.  The EVO fetches through a GPU-wide user-VRAM context, so the
+ * 256-byte encoded address, the layout selected from the framebuffer modifier
+ * and the whole tiled/linear footprint (including fb_offset) must stay inside
+ * that one allocation.  Fail closed before any pushbuffer method is encoded. */
+static int kms_kepler_b1_validate_surface(const struct nv_rs_kms_device *dev,
+					  const struct nv_rs_kms_head_commit *commit,
+					  bool block_linear, u32 blockh,
+					  u32 *fb_off_out)
+{
+	const struct nv_rs_kms_memory *mem = commit->primary_mem;
+	u64 base, off, address, pitch, footprint, min_pitch;
+	u64 width = commit->fb_width;
+	u64 height = commit->fb_height;
+	u32 format;
+
+	if (!dev || !commit || !mem || !fb_off_out)
+		return -EINVAL;
+	if (!mem->is_vidmem || mem->no_scanout || !mem->size ||
+	    (!mem->vram_token && !mem->rm_mem_handle))
+		return -EOPNOTSUPP;
+	if (!width || !height || !commit->fb_pitch)
+		return -EINVAL;
+
+	format = kms_kepler_base_format(commit->fb_format);
+	if (!format)
+		return -EOPNOTSUPP;
+	min_pitch = width * ((format == NV_KEP_BASE_FORMAT_R5G6B5) ? 2ULL : 4ULL);
+	if ((u64)commit->fb_pitch < min_pitch)
+		return -EINVAL;
+
+	base = mem->vram_offset;
+	off = commit->fb_offset;
+	pitch = commit->fb_pitch;
+	if ((base & 0xffULL) || (off & 0xffULL))
+		return -EINVAL;
+	if (check_add_overflow(base, off, &address))
+		return -EINVAL;
+	if ((address >> 8) > 0xffffffffULL)
+		return -EINVAL;
+
+	if (block_linear) {
+		u64 rows_per_block, cols, rows, blocks;
+
+		if (blockh > 5U)
+			return -EINVAL;
+		if ((pitch & 63ULL) || (pitch >> 6) > 0x1fffULL)
+			return -EINVAL;
+		rows_per_block = 8ULL << blockh;
+		cols = (pitch + 63ULL) / 64ULL;
+		rows = (height + rows_per_block - 1ULL) / rows_per_block;
+		if (check_mul_overflow(cols, rows, &blocks) ||
+		    check_mul_overflow(blocks, 1ULL << blockh, &blocks) ||
+		    check_mul_overflow(blocks, 512ULL, &footprint))
+			return -EINVAL;
+	} else {
+		if ((pitch & 0xffULL) || (pitch >> 8) > 0x1fffULL)
+			return -EINVAL;
+		if (check_mul_overflow(height - 1ULL, pitch, &footprint) ||
+		    check_add_overflow(footprint, min_pitch, &footprint))
+			return -EINVAL;
+	}
+	if (check_add_overflow(footprint, off, &footprint))
+		return -EINVAL;
+	if (footprint > mem->size)
+		return -EINVAL;
+
+	*fb_off_out = (u32)(address >> 8);
+	return 0;
+}
+
 /* head917d_base: USABLE | PIXEL_DEPTH(BPP_32/BPP_16) | BASE_LUT USAGE_1025. */
 static u32 kms_kepler_base_bounds(u32 format)
 {
@@ -12518,32 +12969,68 @@ static int kep_b1_link_up(struct nv_rs_kms_device *dev, u32 head)
 	rc = kms_kepler_sor_up(dev, true);
 	if (rc != 0)
 		return rc;
-	kep_sor_restore_regs(dev);
-	kep_sor_restore_link(dev);
-	if ((!kep_dpcd_probe && !kep_dp_scripts) || dev->kep_dpcd_done) {
-		kep_sor_dp_status(dev, head, "post-link-up");
-		return 0;
+	rc = kep_sor_restore_regs(dev);
+	if (rc != 0)
+		return rc;
+	rc = kep_sor_restore_link(dev);
+	if (rc != 0)
+		return rc;
+	{
+		bool want_train = kep_dp_scripts || kep_dp_train;
+
+		if (!kep_dpcd_probe && !want_train) {
+			kep_sor_dp_status(dev, head, "post-link-up");
+			return 0;
+		}
+		if (dev->kep_dpcd_done && (!want_train || dev->kep_dp_trained)) {
+			kep_sor_dp_status(dev, head, "post-link-up");
+			return 0;
+		}
 	}
 
-	dev->kep_dpcd_done = true;
-	ch = kep_dpcd_dump(dev);
+	ch = 0xffffffffU;
+	if (!dev->kep_dpcd_done) {
+		dev->kep_dpcd_done = true;
+		ch = kep_dpcd_dump(dev);
+		if (ch != 0xffffffffU) {
+			dev->kep_dp_ch = ch;
+			dev->kep_dp_ch_valid = true;
+			if (kep_edp_wake)
+				kep_edp_wake_run(dev, ch);
+		}
+	} else if (dev->kep_dp_ch_valid) {
+		ch = dev->kep_dp_ch;
+	}
 	if (ch != 0xffffffffU) {
-		if (kep_edp_wake)
-			kep_edp_wake_run(dev, ch);
 		if (kep_dp_scripts) {
 			if (!kep_dp_scripts_train(dev, ch)) {
 				/* A script path that could not reach the sink or the
 				 * SOR window must not leave the lanes unpowered: fall
 				 * back to the legacy power tail, then re-assert the
-				 * enable bit the scripts' BeforeLinkTraining set. */
+				 * enable bit the scripts' BeforeLinkTraining set.
+				 * The fallback is not completed CR/EQ training. */
 				pr_warn("nvidia_rs_modeset: Kepler B1 dp scripts: failed, legacy lane power fallback\n");
+				dev->kep_dp_trained = false;
 				kep_sor_dp_power(dev);
 				rc = -EIO;
+			} else {
+				dev->kep_dp_trained = true;
 			}
 			kep_sor_dp_enable(dev);
 		} else if (kep_dp_train) {
-			kep_dp_train_run(dev, ch);
+			if (kep_dp_train_run(dev, ch)) {
+				dev->kep_dp_trained = true;
+			} else {
+				dev->kep_dp_trained = false;
+				rc = -EIO;
+			}
 		}
+	} else if (kep_dp_scripts || kep_dp_train) {
+		/* The one-shot DPCD probe did not find a channel, so training
+		 * cannot run; report failure so commit does not adopt enabled
+		 * display state without a trained link. */
+		dev->kep_dp_trained = false;
+		rc = -EIO;
 	}
 	kep_sor_dp_status(dev, head, "post-link-up");
 	return rc;
@@ -12578,21 +13065,25 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	u32 out_w, out_h;
 	u64 pclk_hz;
 	bool block_linear;
+	u32 sync_off;
 	int link_rc;
+	int validate_rc;
 
-	if (!dev->kep_bar0 || !core_pb->cpu_va || !base_pb->cpu_va)
+	if (!dev->kep_bar0 || !core_pb->cpu_va || !base_pb->cpu_va ||
+	    !dev->kep_sync_ready || !dev->kep_sync_va)
 		return -ENODEV;
 	if (head != 0U)
 		return -EOPNOTSUPP;
 
 	if (!commit->enable) {
 		bool base_ok, core_ok, detach_ok;
+		u32 sync_off;
 
 		if (!dev->kep_head_submitted[head] && !dev->kep_head_done[head])
 			return 0;
 		/* Reserve both rings before appending either batch: a Base-space
 		 * timeout must not leave unkicked Core commands in the ring. */
-		if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 64U)) {
+		if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 128U)) {
 			kep_b1_busy_warn(dev, 0U, "disable make_room core", core_pb,
 					 dev->kep_core_put);
 			return -EBUSY;
@@ -12600,6 +13091,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		if (!nvdisp_pb_make_room(base_ctrl, base_pb, &dev->kep_base_put[0], 32U)) {
 			kep_b1_busy_warn(dev, 1U, "disable make_room base", base_pb,
 					 dev->kep_base_put[0]);
+			return -EBUSY;
+		}
+		if (kep_b1_sync_prepare(dev, &sync_off) != 0) {
+			pr_warn("nvidia_rs_modeset: Kepler B1 head%u disable: no free completion notifier slot\n",
+				head);
 			return -EBUSY;
 		}
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
@@ -12623,23 +13119,47 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_kickoff(base_ctrl, dev->kep_base_put[0]);
 
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				NV_KEP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+				NV_KEP_HANDLE_SYNC);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				NV_KEP_CORE_SET_NOTIFIER_CONTROL,
+				NV_KEP_CORE_NOTIFIER_NOTIFY | sync_off);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				NV_KEP_CORE_UPDATE, core_update);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				NV_KEP_CORE_SET_NOTIFIER_CONTROL, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->kep_core_put);
 		base_ok = kep_b1_wait_idle_disc(dev, 1U, "disable wait_idle base",
 						base_pb, dev->kep_base_put[0]);
 		core_ok = kep_b1_wait_idle_disc(dev, 0U, "disable wait_idle core",
 						core_pb, dev->kep_core_put);
-		detach_ok = base_ok && core_ok && kep_b1_wait_detach(dev, head);
+		detach_ok = base_ok && core_ok;
+		if (detach_ok) {
+			detach_ok = kep_b1_wait_detach(dev, head, sync_off);
+		} else if (kep_b1_sync_done(dev, sync_off)) {
+			kep_b1_sync_release(dev, sync_off);
+		}
 		if (!detach_ok) {
-			pr_warn("nvidia_rs_modeset: Kepler B1 head%u disable not confirmed (base %u core %u detach %u)\n",
-				head, base_ok, core_ok, detach_ok);
+			pr_warn("nvidia_rs_modeset: Kepler B1 head%u disable not confirmed (base %u core %u detach %u notifier %u)\n",
+				head, base_ok, core_ok, detach_ok,
+				kep_b1_sync_done(dev, sync_off));
 			return -EBUSY;
 		}
+		/* A confirmed disable proves the channels drained every older
+		 * submission, so any timed-out notifier slots from earlier applies
+		 * can be safely cleared for reuse. */
+		dev->kep_sync_busy = 0;
 		dev->kep_head_submitted[head] = false;
 		dev->kep_head_done[head] = false;
 		dev->kep_head_logged[head] = false;
 		return 0;
 	}
+
+	/* One failed/ambiguous apply leaves the previous submission pending:
+	 * do not overwrite the busy asy window with another enable until a
+	 * disable has resolved and confirmed the channel state. */
+	if (dev->kep_head_submitted[head] && !dev->kep_head_done[head])
+		return -EBUSY;
 
 	if (!commit->primary_mem || !commit->primary_mem->is_vidmem ||
 	    !commit->fb_width || !commit->fb_height || !commit->fb_pitch)
@@ -12696,21 +13216,23 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			blockh = block_linear ? 4U : 0U;
 		}
 	}
+	validate_rc = kms_kepler_b1_validate_surface(dev, commit, block_linear,
+						      blockh, &fb_off);
+	if (validate_rc != 0)
+		return validate_rc;
 	if (block_linear) {
 		layout = 0U;
-		pitch_field = ((commit->fb_pitch / 64U) & 0x1fffU) << 8;
+		pitch_field = (commit->fb_pitch / 64U) << 8;
 		handle = NV_KEP_HANDLE_FB_KIND;
 	} else {
 		blockh = 0U;
-		pitch_field = ((commit->fb_pitch >> 8) & 0x1fffU) << 8;
+		pitch_field = (commit->fb_pitch >> 8) << 8;
 		handle = NV_KEP_HANDLE_FB;
 	}
 
 	fb_w = commit->fb_width;
 	fb_h = commit->fb_height;
 	fb_pitch = commit->fb_pitch;
-	fb_off = (u32)((commit->primary_mem->vram_offset +
-			(u64)commit->fb_offset) >> 8);
 
 	/* nv50_head_atomic_check_mode: hardware timing starts one unit into sync. */
 	hactive = m->htotal;
@@ -12785,7 +13307,9 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	/* Core channel: SOR route + head flush order. Not kicked yet. */
 	if (kms_kepler_sor_up(dev, true) != 0)
 		return -EBUSY;
-	kep_sor_restore_regs(dev);
+	link_rc = kep_sor_restore_regs(dev);
+	if (link_rc != 0)
+		return link_rc;
 	/* kep_dump_ranges=2: which of the steps below disturbs the head's live
 	 * 0x616000 block? Site order follows the writes. */
 	kep_b1_dump_step(dev, "step-sorup");
@@ -12795,6 +13319,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	}
 	if (!nvdisp_pb_make_room(base_ctrl, base_pb, &dev->kep_base_put[0], 128U)) {
 		kep_b1_busy_warn(dev, 1U, "make_room base", base_pb, dev->kep_base_put[0]);
+		return -EBUSY;
+	}
+	if (kep_b1_sync_prepare(dev, &sync_off) != 0) {
+		pr_warn("nvidia_rs_modeset: Kepler B1 head%u enable: no free completion notifier slot\n",
+			head);
 		return -EBUSY;
 	}
 
@@ -12926,9 +13455,20 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	kep_sor_tap(dev, "kick-base", 0U);
 	kep_b1_dump_step(dev, "step-kick-base");
 
-	/* Core channel: interlocked UPDATE and kick. */
+	/* Core channel: arm the completion notifier on this submission's slot,
+	 * issue the interlocked UPDATE, then disable the notifier.  The channel
+	 * cannot complete the UPDATE before the supervisor apply latches, so a
+	 * fresh COMPLETION_0.DONE write is proof of this submission alone. */
+	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+			NV_KEP_CORE_SET_CONTEXT_DMA_NOTIFIER,
+			NV_KEP_HANDLE_SYNC);
+	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+			NV_KEP_CORE_SET_NOTIFIER_CONTROL,
+			NV_KEP_CORE_NOTIFIER_NOTIFY | sync_off);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			NV_KEP_CORE_UPDATE, core_update);
+	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+			NV_KEP_CORE_SET_NOTIFIER_CONTROL, 0U);
 	nvdisp_pb_kickoff(core_ctrl, dev->kep_core_put);
 	dev->kep_head_submitted[head] = true;
 	kep_sor_tap(dev, "kick-core", 0U);
@@ -12940,10 +13480,24 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * the SOR_SET_CONTROL method reset the GPU-side link window. Rewrite it
 	 * after the kick, when the routing is live, to test whether the
 	 * interlocked apply or the link retrain is what clears it. */
-	if (kep_sor_reassert || kep_sor_full_restore) {
-		kep_sor_restore_regs(dev);
-		kep_sor_restore_link(dev);
-		kep_b1_dump_step(dev, "step-sor-reassert");
+	{
+		int reassert_rc = 0;
+
+		if (kep_sor_reassert || kep_sor_full_restore) {
+			reassert_rc = kep_sor_restore_regs(dev);
+			if (reassert_rc == 0)
+				reassert_rc = kep_sor_restore_link(dev);
+			kep_b1_dump_step(dev, "step-sor-reassert");
+		}
+		if (reassert_rc != 0) {
+			pr_warn("nvidia_rs_modeset: Kepler B1 head%u post-kick SOR reassert failed (%d)\n",
+				head, reassert_rc);
+			/* Folded into link_rc below, after the link-up call. */
+			dev->kep_head_done[head] = false;
+			link_rc = reassert_rc;
+		} else {
+			link_rc = 0;
+		}
 	}
 
 	/* Both channels are only *diagnosed* here. An interlocked UPDATE
@@ -12967,20 +13521,31 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 
 	/* Run-38: the kicked SOR_SET_CONTROL has reset the GPU-side link by now,
 	 * so re-power/re-clock the SOR and bring the sink up from this point. */
-	link_rc = kep_b1_link_up(dev, head);
+	{
+		int link_up_rc = kep_b1_link_up(dev, head);
+
+		if (link_rc == 0)
+			link_rc = link_up_rc;
+	}
 
 	/* The two UPDATEs only arm the interlock. The channel drains the UPDATE
 	 * word immediately (PUT==GET) but the apply completes with the supervisor
-	 * handshake, so wait for the active mirror to take the pushed state before
-	 * a later commit is allowed to write the busy asy window again. */
-	if (kep_latch_wait &&
-	    !kep_b1_wait_apply(dev, head, or,
+	 * handshake, so always wait for the active mirror to take the pushed state
+	 * before a later commit is allowed to write the busy asy window again or
+	 * the caller may retire the surface it replaced. */
+	if (!kep_b1_wait_apply(dev, head, or,
 			       NV_KEP_HEAD_CONTROL_VAL | (head << 25U),
-			       fb_off, crop_wh, storage, param, "apply")) {
+			       fb_off, crop_wh, storage, param, sync_off,
+			       "apply")) {
+		dev->kep_head_done[head] = false;
 		kep_b1_stall_dump(dev, "apply-timeout");
 		return -EBUSY;
 	}
 
+	if (link_rc != 0) {
+		dev->kep_head_done[head] = false;
+		return link_rc;
+	}
 	dev->kep_head_done[head] = true;
 
 	/* D2: after a wait_idle that passed, is the head timing generator actually
@@ -13072,10 +13637,10 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	if (dev->caps.disp_class == 0x9170U) {
 		if (!dev->kep_b1_ready) {
 			if (!dev->kep_commit_warned) {
-				pr_warn("nvidia_rs_modeset: Kepler B1 has no hardware path (init refused); enabled head commits return -EIO\n");
+				pr_warn("nvidia_rs_modeset: Kepler B1 has no hardware path (init refused); enabled head commits return -EOPNOTSUPP while hardware is unavailable\n");
 				dev->kep_commit_warned = true;
 			}
-			return commit->enable ? -EIO : 0;
+			return commit->enable ? -EOPNOTSUPP : 0;
 		}
 		return kms_kepler_b1_commit_head(dev, commit);
 	}
@@ -13477,9 +14042,11 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 					hbase + NVDISP_HEAD_SET_HBLANK_DELAY, 0U);
 		}
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_VP_POINT_IN, 0U);
+				hbase + NVDISP_HEAD_SET_VP_POINT_IN,
+				have_surface ? crop_xy : 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
-				hbase + NVDISP_HEAD_SET_VP_SIZE_IN, vp);
+				hbase + NVDISP_HEAD_SET_VP_SIZE_IN,
+				have_surface ? crop_wh : vp);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
 				hbase + NVDISP_HEAD_SET_VP_OUT_ADJUST, 0U);
 		nvdisp_pb_push1(&dev->core_pb, &dev->core_put,
@@ -13695,6 +14262,32 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 	return 0;
 }
 
+static int kms_prepare_head_locked(struct nv_rs_kms_device *dev, u32 head,
+				   bool enable)
+{
+	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+	if (dev->caps.disp_class != 0x9170U || !enable)
+		return 0;
+	if (dev->removing)
+		return -ENODEV;
+	/* Readiness is established once at device open; a commit must not retry
+	 * initialization or acknowledge scanout when B1 never became ready. */
+	return dev->kep_b1_ready ? 0 : -EOPNOTSUPP;
+}
+
+static int kms_prepare_head(struct nv_rs_kms_device *dev, u32 head, bool enable)
+{
+	int ret;
+
+	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+	mutex_lock(&dev->commit_lock);
+	ret = kms_prepare_head_locked(dev, head, enable);
+	mutex_unlock(&dev->commit_lock);
+	return ret;
+}
+
 static int kms_commit_head(struct nv_rs_kms_device *dev,
 			   const struct nv_rs_kms_head_commit *commit)
 {
@@ -13713,6 +14306,11 @@ static int kms_commit_head(struct nv_rs_kms_device *dev,
 		mutex_lock(&nv_rs_kms_lock);
 		kms_dp_adopt_retained_cleanups_locked(dev);
 		mutex_unlock(&nv_rs_kms_lock);
+	}
+	ret = kms_prepare_head_locked(dev, commit->head, commit->enable != 0);
+	if (ret != 0) {
+		mutex_unlock(&dev->commit_lock);
+		return ret;
 	}
 	ret = kms_hw_commit_head(dev, commit, &wait_win_ctrl, &wait_win_put);
 	win_off = hs->hw_win_off;
@@ -14442,6 +15040,9 @@ int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 	out_ops->release_issuer_permissions = kms_release_issuer_permissions;
 	out_ops->prepare_scanout         = kms_prepare_scanout;
 	out_ops->set_drm_master          = kms_set_drm_master;
+	out_ops->prepare_head            = kms_prepare_head;
+	out_ops->fbdev_vmap              = kms_fbdev_vmap;
+	out_ops->fbdev_vunmap            = kms_fbdev_vunmap;
 	return 0;
 }
 EXPORT_SYMBOL(nv_rs_kms_get_ops_v2);

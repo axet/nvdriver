@@ -2385,7 +2385,7 @@ static inline void iounmap(void *p) { (void)p; }
 static inline void vunmap(void *p) { (void)p; }
 static inline void put_page(struct page *p) { (void)p; }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; u8 is_gsp_rm; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u32 disp_class; u8 is_gsp_rm; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2422,11 +2422,13 @@ struct nv_rs_kms_mem_entry {
     bool dma_unconfirmed;
     bool rm_pending;
     bool consumer_held;
+    bool vram_retained;
+    u32 retained_gpu;
 };
 static int nv_rs_kms_disowned_lock;
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
-    bool rm_disp_ready; bool hw_channels_ready;
+    bool rm_disp_ready; bool hw_channels_ready; bool kep_quiesce_confirmed;
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
@@ -2480,6 +2482,7 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
     return -1;
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
+static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
 static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
                                                  u64 *out_size, u32 *out_cache, u64 *out_token) {
@@ -2521,7 +2524,7 @@ static void dma_unmap_sgtable(void *dev, void *sgt, int direction, int attrs) {
 }
 static void sg_free_table(void *sgt) { (void)sgt; assert(false); }
 static void put_device(void *dev) { (void)dev; assert(false); }
-static void nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; }
+static int nv_rs_modeset_vram_free(u32 gpu_id, u64 token) { (void)gpu_id; (void)token; return 1; }
 """ + "\n" + funcs + r"""
 int run_tests(void) {
     struct nv_rs_kms_device dev;

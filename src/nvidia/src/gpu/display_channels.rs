@@ -4745,6 +4745,7 @@ mod tests {
         assert_eq!(disp_channel_mem_size(0xc67d), DISP_CHANNEL_MEM_SIZE);
         assert_eq!(disp_channel_mem_size(0x917a), DISP_CHANNEL_MEM_SIZE);
         assert_eq!(disp_channel_mem_size(0xc77f), DISP_CHANNEL_MEM_SIZE);
+        assert_eq!(disp_channel_mem_size(0x9171), DISP_CAPS_PAGE_SIZE);
         assert_eq!(disp_channel_mem_size(NV04_DISPLAY_COMMON), 0);
         assert_eq!(disp_channel_mem_size(NVC372_DISPLAY_SW), 0);
         assert_eq!(disp_channel_mem_size(0xc670), 0);

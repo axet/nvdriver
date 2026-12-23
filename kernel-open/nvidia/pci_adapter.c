@@ -1747,20 +1747,42 @@ static int nv_rs_pci_bus_master_pdev(struct pci_dev *pdev, bool enable)
 static int nv_rs_pci_bus_master_locked(struct nv_rs_pci *p, bool enable)
 {
     int error;
+    bool pin_acquired = false;
 
     if (nv_rs_pci_is_removed(p))
         return -ENODEV;
     if (enable && READ_ONCE(p->suspend_dma_revoked))
         return -EACCES;
     if (enable && !p->dma_module_pin) {
-        /* Acquire the pin before enabling DMA. A failed readback can still
-         * leave mastering enabled, so keep it through PCI lease retirement. */
+        /* Acquire the pin before enabling DMA: a failed readback can still
+         * leave mastering enabled, so keep it until teardown releases it or
+         * the enable rollback below confirms mastering is off. */
         if (!try_module_get(THIS_MODULE))
             return -ENODEV;
         p->dma_module_pin = true;
+        pin_acquired = true;
         dev_info(&p->pdev->dev, "DMA ownership pins nvidia_rs; unbind this GPU before unloading\n");
     }
     error = nv_rs_pci_bus_master_pdev(p->pdev, enable);
+    if (error && enable) {
+        /* pci_set_master() may have enabled mastering even though its
+         * readback failed. Undo it and verify the disable before reporting
+         * the enable failure so a failed open does not leave DMA on. When
+         * the rollback itself cannot be verified, retain the pin because
+         * mastering may still be active. */
+        int rollback = nv_rs_pci_bus_master_pdev(p->pdev, false);
+
+        if (rollback == 0) {
+            if (pin_acquired) {
+                p->dma_module_pin = false;
+                module_put(THIS_MODULE);
+            }
+        } else {
+            dev_warn(&p->pdev->dev,
+                     "DMA bus-master enable failed (%d) and rollback could not be verified (%d)\n",
+                     error, rollback);
+        }
+    }
     return error;
 }
 int nv_rs_pci_bus_master(struct nv_rs_pci *p, bool enable)
