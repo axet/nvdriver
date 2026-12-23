@@ -10,6 +10,7 @@
 #include <linux/ioctl.h>
 #include <linux/list.h>
 #include <linux/mutex.h>
+#include <linux/wait.h>
 
 struct sg_table;
 struct module;
@@ -62,6 +63,7 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar1_phys;
 	u64 bar1_size;
 	void *os_device_ptr;
+	u64 vram_user_last;
 };
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
@@ -213,6 +215,8 @@ struct nv_rs_kms_memory {
 	bool bar1_drain_failed;
 	u64 bar1_revoke_pass;
 	u64 bar1_restore_done_pass;
+	u32 bar1_vmap_count;
+	wait_queue_head_t bar1_vmap_wq;
 	struct mutex bar1_revoke_lock;
 	struct list_head bar1_revokers;
 	u32 rm_mem_handle;

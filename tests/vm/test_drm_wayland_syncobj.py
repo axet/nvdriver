@@ -619,6 +619,8 @@ struct nv_rs_kms_memory {
     bool bar1_revoked;
     bool bar1_suspended;
     bool bar1_peer_suspended;
+    u32 bar1_vmap_count;
+    int bar1_vmap_wq;
 };
 struct nv_rs_kms_semsurf { int id; };
 struct nv_rs_kms_semsurf_waiter { int id; };
@@ -2355,6 +2357,7 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static bool kms_rm_free_confirmed("),
                 extract_function(source, "static void kms_init_mem_entry_sync("),
                 extract_function(source, "static void kms_destroy_mem_entry_sync("),
+                extract_function(source, "static bool kms_bar1_vmap_idle("),
                 extract_function(source, "static int kms_zap_mem_bar1_revokers_until("),
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_release_sysmem_pages("),
@@ -2425,6 +2428,9 @@ static inline void list_del_init(struct list_head *e) { list_del(e); INIT_LIST_H
          pos = container_of(pos->member.next, __typeof__(*pos), member))
 
 struct page { int dummy; };
+struct sg_table;
+struct device;
+typedef int spinlock_t;
 typedef struct { int64_t v; } atomic64_t;
 static atomic64_t nv_rs_kms_handle_gen = { 1 };
 static inline int64_t atomic64_inc_return(atomic64_t *a) { return ++a->v; }
@@ -2438,6 +2444,8 @@ static inline void mutex_unlock(struct mutex *m) { m->locked--; }
 typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+#define init_waitqueue_head(wq) do { (void)(wq); } while (0)
+#define wait_event(wq, cond) do { (void)(wq); if (!(cond)) abort(); } while (0)
 
 struct ida { uint64_t bits[1024]; };
 static int live_ida_slots = 0;
@@ -2481,7 +2489,7 @@ static inline bool kms_mutex_lock_until(struct mutex *lock, unsigned long deadli
     return true;
 }
 
-struct nv_rs_kms_gpu_caps { u32 window_channel_class; };
+struct nv_rs_kms_gpu_caps { u32 window_channel_class; u8 is_gsp_rm; };
 struct nv_rs_modeset_vram_alloc {
     u64 vram_offset; u64 bar1_phys; u64 size; u64 token;
     u8 pte_kind; u8 bar1_mappable; u8 pad[6];
@@ -2501,6 +2509,8 @@ struct nv_rs_kms_memory {
     u64 vram_offset; u64 vram_token; u64 bar1_phys; u64 bar1_cookie;
     bool bar1_revoked; bool bar1_suspended; bool bar1_peer_suspended; bool bar1_zap_done;
     bool bar1_drain_failed; u64 bar1_revoke_pass;
+    u32 bar1_vmap_count;
+    int bar1_vmap_wq;
     struct mutex bar1_lock; struct mutex bar1_revoke_lock;
     struct list_head bar1_revokers;
     u32 rm_mem_handle; u32 rm_ctxdma_handle;
@@ -2545,8 +2555,8 @@ struct nv_rs_kms_device {
     bool win_ready[NV_RS_KMS_MAX_HEADS];
     struct nv_rs_kms_gpu_caps caps;
     struct list_head mem_list;
+    spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
-    int retained_mem_lock;
     u64 bar1_revoke_epoch;
     bool bar1_quiesced;
     struct ida fb_slot_ida;
@@ -2661,6 +2671,7 @@ int run_tests(void) {
     dev.win_ready[0] = true;
     dev.win_ready[1] = true;
     dev.caps.window_channel_class = 0xc67eU;
+    dev.caps.is_gsp_rm = 1;
     INIT_LIST_HEAD(&dev.mem_list);
     INIT_LIST_HEAD(&dev.retained_mem_list);
 
@@ -2715,6 +2726,18 @@ int run_tests(void) {
     if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U || live_ctx_handles != 1)
         return 10;
     dev.caps.window_channel_class = 0xc67eU;
+
+    /* pre-GSP (Kepler) VRAM has no GSP ContextDma to bind: no-op with 0 */
+    dev.caps.is_gsp_rm = 0;
+    {
+        int lock_count = dev.scanout_bind_lock.lock_count;
+        rc = kms_prepare_scanout(&dev, mems[2]);
+        if (rc != 0 || mems[2]->rm_ctxdma_handle != 0U ||
+            live_ctx_handles != 1 ||
+            dev.scanout_bind_lock.lock_count != lock_count)
+            return 48;
+    }
+    dev.caps.is_gsp_rm = 1;
 
     /* !scanout_vram_valid VRAM rejected with -EINVAL */
     query_rm_mem_rc = -1;
