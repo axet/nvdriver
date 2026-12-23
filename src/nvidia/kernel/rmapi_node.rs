@@ -18042,20 +18042,23 @@ fn spill_return(node: &mut Node, gpu_id: u32, token: u64) {
 }
 
 /// Frees a VRAM scanout buffer previously allocated by [`modeset_vram_alloc`].
+/// Returns `true` only when the RM object for `token` was found and removed.
+/// A physical backing still pinned by an imported duplicate or export remains
+/// protected by that remaining reference; it is not this token's ownership.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
+pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) -> bool {
     unsafe {
         let (token_gen, handle) =
             nv_rs_core::rmapi::system::GpuTable::decode_modeset_vram_token(token);
         if token_gen == 0 || handle == 0 {
-            return;
+            return false;
         }
         let Some(node) = live_rmapi_node_mut() else {
-            return;
+            return false;
         };
         if let Some(obj) = node.classes.memory.find(MODESET_VRAM_CLIENT, handle) {
             let obj_gpu = obj.gpu;
@@ -18067,9 +18070,10 @@ pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) {
             {
                 // A Wayland client may still hold the scanout through an imported duplicate or
                 // an export pin: kernel_vram_free hands the frames back only once nothing does.
-                kernel_vram_free(node, MODESET_VRAM_CLIENT, handle, obj_gpu, backing);
+                return kernel_vram_free(node, MODESET_VRAM_CLIENT, handle, obj_gpu, backing);
             }
         }
+        false
     }
 }
 
@@ -18088,7 +18092,7 @@ unsafe fn kernel_vram_free(
     handle: u32,
     gpu: u32,
     backing: nv_rs_core::rmapi::memory::Backing,
-) {
+) -> bool {
     unsafe {
         node.classes.memory.drop_mappings(client, handle, |mapping| {
             nv_rs_core::rmapi::memory::release_video_mapping(&mut KernelOs, gpu, mapping);
@@ -18100,9 +18104,13 @@ unsafe fn kernel_vram_free(
                 gpu,
                 backing,
             );
+            // and of every `pmaFreePages`, as for [`kernel_vram_alloc`]
+            crate::gsp_route::rusd_mem_refresh(node);
+            return true;
         }
-        // and of every `pmaFreePages`, as for [`kernel_vram_alloc`]
+        // A failed lookup still reports PMA memory info, as before this helper.
         crate::gsp_route::rusd_mem_refresh(node);
+        false
     }
 }
 
@@ -18189,7 +18197,7 @@ pub(crate) unsafe fn hmm_vram_root_free(gpu_id: u32, handle: u32) {
         };
         if obj.gpu == gpu_id {
             let backing = obj.backing;
-            kernel_vram_free(node, HMM_VRAM_CLIENT, handle, gpu_id, backing);
+            let _ = kernel_vram_free(node, HMM_VRAM_CLIENT, handle, gpu_id, backing);
         }
     }
 }

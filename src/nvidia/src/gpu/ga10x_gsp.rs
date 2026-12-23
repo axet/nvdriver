@@ -10485,12 +10485,16 @@ mod tests {
     #[test]
     fn modeset_free_releases_only_unreferenced_video() {
         let src = include_str!("../../kernel/rmapi_node.rs");
+        assert!(
+            src.contains("pub(crate) unsafe fn modeset_vram_free(gpu_id: u32, token: u64) -> bool")
+        );
         let modeset = src.split_once("fn modeset_vram_free(").unwrap().1;
         let modeset = modeset.split_once("\n}\n").unwrap().0;
         assert!(modeset.contains("kernel_vram_free("));
         let free = src.split_once("fn kernel_vram_free(").unwrap().1;
         let free = free.split_once("\n}\n").unwrap().0;
         assert!(free.contains("channel::release_video_if_unreferenced("));
+        assert!(free.contains("return true;"));
         assert!(!free.contains("release_video_final"));
     }
 
