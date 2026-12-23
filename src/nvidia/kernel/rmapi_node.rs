@@ -12567,7 +12567,10 @@ fn prefer_pre_gsp_auto_version(boot0: u32) {
         return;
     }
     let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
-    if matches!(architecture, 0x110 | 0x120 | 0x130 | 0x140) {
+    // Kepler (`0x0e0`) only ever has R470 userspace, exactly like Maxwell,
+    // Pascal and Volta, so `driver_version=auto` must follow the pre-GSP
+    // default there too.
+    if matches!(architecture, 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) {
         let _ver_guard = VersionLockGuard::acquire();
         nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
     }
@@ -14441,7 +14444,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
 #[inline(never)]
 pub(crate) unsafe fn query_gpu_hw_facts(
     gpu_id: u32,
-) -> Option<(u32, u32, u64, u64, u64, u64, bool)> {
+) -> Option<(u32, u32, u64, u64, u64, u64, bool, u64)> {
     unsafe {
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
@@ -14456,6 +14459,7 @@ pub(crate) unsafe fn query_gpu_hw_facts(
             None => (0, 0, 0, 0),
         };
         let uses_gsp = facts.uses_gsp_rm();
+        let vram_user_last = facts.video.map_or(0, |v| v.last);
         Some((
             boot0,
             opt_display_fuse,
@@ -14464,6 +14468,7 @@ pub(crate) unsafe fn query_gpu_hw_facts(
             bar1,
             bar1_size,
             uses_gsp,
+            vram_user_last,
         ))
     }
 }
@@ -14493,6 +14498,77 @@ pub(crate) unsafe fn with_gpu_facts<T>(
     {
         let _ = gpu_id;
         f(None)
+    }
+}
+
+/// Publishes the user VRAM region of a pre-GSP GPU that has no engine activation path.
+///
+/// Maxwell/Pascal get `facts.video` from [`legacy_vram_window`] inside
+/// `activate_legacy_runtime`; Kepler is refused before that activation, so the modeset
+/// display path (which owns the pre-GSP display restore on class `0x9170`) measures the
+/// FB size itself and publishes it here. The region policy is exactly the one the
+/// activation path uses, so the display ctxdma limit and the RM allocator window match.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` ->
+/// `nv_rs_rmapi_lock` order).
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Result<u64, i32> {
+    // SAFETY: the caller holds `nv_rs_rmapi_lock` and serializes the node facts,
+    // so `RMAPI_NODE_PTR` is either null or a live node whose GPU facts are valid.
+    unsafe {
+        let node = RMAPI_NODE_PTR;
+        if !valid(node) || vram_bytes == 0 {
+            return Err(-19); // -ENODEV
+        }
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        let limit_mb = crate::adapter_start::effective_vram_limit_mb(pci);
+        if !pci.is_null() {
+            crate::pci::raw_put(pci);
+        }
+        let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(vram_bytes, limit_mb);
+        let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        let Some(facts) = (*node).gpus.facts_mut(gpu_id) else {
+            return Err(-19);
+        };
+        facts.video = Some(nv_rs_core::rmapi::memory::VideoRegion { base: 0, last });
+        facts.vram_total_bytes = total_vram;
+        Ok(last)
+    }
+}
+
+// SAFETY: C helper in kernel-open/nvidia/rmapi_node.c returns either NULL or a
+// fresh refcounted PCI lease; this declaration matches its C signature.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_kepler_pci_get(gpu_id: u32) -> *mut core::ffi::c_void;
+}
+
+/// CPU-zeroes `[offset, offset + bytes)` of a Kepler GPU's VRAM through the
+/// BAR0 PRAMIN window under the live node's refcounted PCI lease. Kepler has
+/// no pre-GSP engine activation (`LiveEnginePool::by_gpu_mut` is empty), so
+/// this is the pre-GSP synchronous zero behind `grant_client_video`'s
+/// `ScrubGrant::Fallback`. `INVALID_STATE` when the node is absent, not a
+/// Kepler GPU, has no owner lease, or the PCI PRAMIN access fails.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn scrub_kepler_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStatus {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; the lease is released once through `raw_put`, and
+    // `pramin_zero_checked` only issues bounded BAR0 register accesses.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        if pci.is_null() {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        let res = crate::rmapi_engine::pramin_zero_checked(pci, offset, bytes)
+            .and_then(|()| crate::rmapi_engine::flush_bus_mask_checked_pci(pci, 1));
+        crate::pci::raw_put(pci);
+        match res {
+            Ok(()) => nv_rs_core::rmapi::status::OK,
+            Err(st) => st,
+        }
     }
 }
 
@@ -14568,6 +14644,8 @@ unsafe fn modeset_vram_window(
 /// `flags & 1 != 0` (`BAR1_MAPPABLE`) constrains the allocation to
 /// `[client_base, min(client_last, bar1_mapped - 1)]`.
 /// `flags & 2 != 0` selects generic block-linear `pte_kind` (`0x06` Turing+, `0xfe` pre-Turing).
+/// `flags & 4 != 0` (`FROM_TOP`) makes RM walk the free extents downwards
+/// (`FLAG_REVERSE`), so the block lands at the top of the BAR1 window.
 ///
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock` order).
@@ -14650,6 +14728,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             &MODESET_VRAM_NEXT_HANDLE,
             size,
             align,
+            (flags & 4) != 0,
             &region,
             pte_kind,
             is_turing_plus,
@@ -14696,6 +14775,7 @@ unsafe fn kernel_vram_alloc(
     next_handle: &AtomicU32,
     size: u64,
     align: u64,
+    reverse: bool,
     region: &nv_rs_core::rmapi::memory::VideoRegion,
     pte_kind: u8,
     is_turing_plus: bool,
@@ -14704,7 +14784,10 @@ unsafe fn kernel_vram_alloc(
     unsafe {
         let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
         let eff_align = align.max(nv_rs_core::rmapi::memory::FRAME);
-        contiguous_vram_params(block, client, size, eff_align);
+        // `flags & 4` asks for RM's descending walk (`FLAG_REVERSE`): the display instance
+        // must not land in low VRAM, where the core channel's surface offset 0 and the
+        // firmware areas live.
+        contiguous_vram_params(block, client, size, eff_align, reverse);
 
         // Same fault latch and scrub wait as a client 0x40 alloc. `video_alloc` alone
         // neither skips a live SCRUBBING span nor sees an unclean CE retire.
@@ -14798,12 +14881,14 @@ unsafe fn kernel_vram_alloc(
 
 /// Fills `block` as the NV_MEMORY_ALLOCATION_PARAMS of a contiguous video memory allocation the driver makes for
 /// itself (a scanout buffer, a chunk lent to the kernel-side area): `size` bytes at `align`, owned by `owner`.
+/// `reverse` makes RM walk the free extents downwards (`FLAG_REVERSE`).
 #[cfg(not(nv_rs_edu_guest))]
 fn contiguous_vram_params(
     block: &mut [u8; nv_rs_core::rmapi::memory::PARAMS],
     owner: u32,
     size: u64,
     align: u64,
+    reverse: bool,
 ) {
     for b in block.iter_mut() {
         // SAFETY: `b` is a valid byte of `block`; one store at a time, the kernel object may not call memset.
@@ -14812,7 +14897,16 @@ fn contiguous_vram_params(
     use nv_rs_core::le::idx::{put_u32, put_u64};
     // owner (+0), flags (+8), attr (+24), size (+64), alignment (+72)
     put_u32(block, 0, owner);
-    put_u32(block, 8, nv_rs_core::rmapi::memory::FLAG_ALIGNMENT_FORCE);
+    put_u32(
+        block,
+        8,
+        nv_rs_core::rmapi::memory::FLAG_ALIGNMENT_FORCE
+            | if reverse {
+                nv_rs_core::rmapi::memory::FLAG_REVERSE
+            } else {
+                0
+            },
+    );
     // PHYSICALITY_CONTIGUOUS (2 << 27) | LOCATION_VIDMEM (0 << 25) | PAGE_SIZE_BIG (2 << 23).
     put_u32(block, 24, (2u32 << 27) | (2u32 << 23));
     put_u64(block, 64, size);
@@ -14954,7 +15048,7 @@ fn spill_lend(node: &mut Node, gpu_id: u32) -> Result<(u64, u64), u32> {
     let tries = if region.base != base { 2 } else { 1 };
     let mut video = None;
     for r in &regions[..tries] {
-        contiguous_vram_params(block, SPILL_CLIENT, CHUNK, ALIGN);
+        contiguous_vram_params(block, SPILL_CLIENT, CHUNK, ALIGN, false);
         match gpu::grant_client_video(
             &mut node.classes.memory,
             engine,
@@ -15170,6 +15264,7 @@ pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32>
             &HMM_VRAM_NEXT_HANDLE,
             HMM_VRAM_ROOT_BYTES,
             HMM_VRAM_ROOT_BYTES,
+            false,
             &region,
             0,
             is_turing_plus,
