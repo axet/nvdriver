@@ -168,16 +168,25 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
         // Kepler display-engine write path lands; until then claiming the
         // standard 0x0f mask would expose four connectors that can never
         // produce a mode.
-        let connected = if matches!(
-            family,
-            nv_rs_core::gpu::chip_arch::ArchFamily::Kepler
-        ) {
+        let kepler = matches!(family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler);
+        let disp = disp_mut();
+        // `DISP_ENGINE` is shared across GPUs; a Kepler GPU's zero connected mask
+        // is only for a Kepler-only host. On a mixed host, skip the zero write
+        // when another display-capable GPU is already configured so that GPU's
+        // connected displays are not reported as absent.
+        if kepler
+            && disp.num_heads != 0
+            && !matches!(disp.family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler)
+        {
+            return;
+        }
+        let connected = if kepler {
             0
         } else {
             // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
             0x0f
         };
-        disp_mut().configure_display(family, 4, 0xff, connected, &[]);
+        disp.configure_display(family, 4, 0xff, connected, &[]);
     }
 }
 
@@ -1365,7 +1374,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
 }
 
 /// Current capability query including `vram_user_last`, negotiated alongside
-/// `NV_RS_KMS_ABI_VERSION == 3`. Returns `0` on success, `-19` (`-ENODEV`) if
+/// `NV_RS_KMS_ABI_VERSION == 5`. Returns `0` on success, `-19` (`-ENODEV`) if
 /// `gpu_id` is unknown, or `-22` (`-EINVAL`).
 #[unsafe(no_mangle)]
 #[inline(never)]
@@ -1742,19 +1751,27 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
 }
 
 /// Frees a VRAM scanout buffer previously allocated via [`nv_rs_modeset_vram_alloc`].
+/// Returns `0` only when the modeset VRAM token was handed back to the RM node.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]
 #[inline(never)]
-pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) {
+pub unsafe extern "C" fn nv_rs_modeset_vram_free(gpu_id: u32, token: u64) -> i32 {
     #[cfg(not(nv_rs_edu_guest))]
-    unsafe {
-        let _guard = LockGuard::acquire();
-        let _node_guard = RmapiNodeLockGuard::acquire();
-        crate::rmapi_node::modeset_vram_free(gpu_id, token);
+    {
+        // SAFETY: the two guards below acquire the documented strict lock order
+        // before `modeset_vram_free` touches the live RM node.
+        unsafe {
+            let _guard = LockGuard::acquire();
+            let _node_guard = RmapiNodeLockGuard::acquire();
+            i32::from(crate::rmapi_node::modeset_vram_free(gpu_id, token))
+        }
     }
     #[cfg(nv_rs_edu_guest)]
-    let _ = (gpu_id, token);
+    {
+        let _ = (gpu_id, token);
+        0
+    }
 }
 
 /// Resolves the BAR1 physical address for `[vram_offset, vram_offset + size)` on `gpu_id`.
