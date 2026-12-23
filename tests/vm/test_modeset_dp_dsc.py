@@ -2943,6 +2943,8 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
     dev->dsc_teardown_fec_ready_mask &= ~dpy_id;
     return true;
 }}
+static void kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev) {{ (void)dev; }}
+static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev) {{ (void)dev; }}
 
 {mark_fn}
 {pending_fn}
@@ -2963,6 +2965,7 @@ static struct nv_rs_kms_device *make_dev(u32 *bar0, u32 *pb) {{
     INIT_LIST_HEAD(&d->retained_mem_list);
     d->session_retention = calloc(1, sizeof(*d->session_retention));
     assert(d->session_retention != NULL);
+    INIT_LIST_HEAD(&d->session_retention->retained_mem_list);
     d->refcount = 1U;
     d->gpu_id = 0x10U;
     d->h_client = 0xc1d00000U;
@@ -3160,7 +3163,7 @@ struct nv_rs_kms_device {{
     bool has_physical_connectors;
     bool connector_probe_ok;
     u32 num_heads;
-    struct {{ u32 max_sors; }} caps;
+    struct {{ u32 max_sors, disp_class; }} caps;
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
     u32 dsc_teardown_fec_ready_mask;
@@ -3626,6 +3629,7 @@ static int nv_rs_modeset_query_gpu_caps(u32 g, struct nv_rs_kms_gpu_caps *c) {{
     }}
     return 0;
 }}
+static int nv_rs_modeset_query_gpu_caps_v2(u32 g, struct nv_rs_kms_gpu_caps *c) {{ return nv_rs_modeset_query_gpu_caps(g, c); }}
 static int nv_rs_modeset_open_gpu(u32 g, void *p) {{ (void)g; (void)p; return rm_open_fails ? -EAGAIN : 0; }}
 static bool probe_channels;
 static u32 fail_head, irq_calls, gpu_closes, client_frees, dma_frees;
@@ -3708,6 +3712,9 @@ static int nv_rs_nvkms_dpy_attr_set(u32 r, u32 dpy, u32 attr, s64 val) {{ (void)
 static u32 kms_dp_pending_dsc_mask_locked(const struct nv_rs_kms_device *d) {{ return d->dsc_teardown_sink_mask; }}
 static u32 kms_dp_pending_dsc_mask(const struct nv_rs_kms_device *d) {{ return kms_dp_pending_dsc_mask_locked(d); }}
 static void kms_dp_mark_dsc_cleanup(struct nv_rs_kms_device *d, u32 s, u32 f, u32 r) {{ d->dsc_teardown_sink_mask |= s | f | r; }}
+static int kms_kepler_b1_init(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static void kms_kepler_b1_quiesce(struct nv_rs_kms_device *d) {{ (void)d; }}
+static void kms_kepler_b1_fini(struct nv_rs_kms_device *d) {{ (void)d; }}
 static bool kms_head_needs_quiesce(const struct nv_rs_kms_head_state *h) {{ return h->hw_dsc_enabled || h->hw_detach_pending; }}
 static void kms_audio_disable_head(struct nv_rs_kms_device *dev, struct nv_rs_kms_head_state *hs, bool pre_modeset) {{
     (void)dev; (void)hs; (void)pre_modeset;
@@ -4293,9 +4300,10 @@ struct nv_rs_kms_head_state {{
 struct nv_rs_kms_device {{
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
+    bool kep_b1_ready, kep_commit_warned;
     int commit_lock; u32 h_client;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors, disp_class; bool is_gsp_rm; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
@@ -4316,6 +4324,10 @@ struct nv_rs_kms_head_commit {{
     u8 audio_eld[NV_RS_KMS_ELD_MAX_BYTES], audio_eld_len, audio_max_freq;
 }};
 
+static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
+                                    const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
+}}
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
 static bool mock_core_room_ok = true;
@@ -4500,6 +4512,7 @@ int main(void) {{
     dev.caps.core_channel_class = 0xc77dU;
     dev.caps.window_channel_class = 0xc67eU;
     dev.caps.max_sors = 4U;
+    dev.caps.disp_class = 0xc770U;
     dev.disp_bar0 = bar0;
     dev.core_pb.cpu_va = &pb;
 
