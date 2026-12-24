@@ -40,7 +40,7 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { struct drm_gem_object *obj[4]; u32 pitches[4]; u64 modifier; };
 struct list_head { struct list_head *next, *prev; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };

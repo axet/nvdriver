@@ -252,7 +252,7 @@ class TestB1QuiesceRetention(unittest.TestCase):
         self.assertRegex(modeset, r"static int kms_close_device\(")
         self.assertRegex(modeset, r"return kep_quiesced \? 0 : -EBUSY;")
         self.assertRegex(abi, r"int \(\*close_device\)\(struct nv_rs_kms_device \*dev\);")
-        self.assertIn("NV_RS_KMS_ABI_VERSION      6U", abi)
+        self.assertIn("NV_RS_KMS_ABI_VERSION      7U", abi)
         self.assertRegex(drm, r"close_rc = nv_kms\.close_device\(kms\);")
         self.assertIn("if (close_rc || nv_dev->kms_close_unconfirmed)", drm)
         self.assertIn("nv_rs_drm_retain_unconfirmed(nv_dev)", drm)

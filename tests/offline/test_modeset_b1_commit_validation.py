@@ -70,6 +70,7 @@ struct nv_rs_kms_head_commit {
 };
 
 __include_format__
+__include_mem_helpers__
 __include_validator__
 
 static struct nv_rs_kms_memory mem = {
@@ -160,8 +161,12 @@ class TestB1CommitValidation(unittest.TestCase):
     def test_validator(self):
         source = MODESET.read_text()
         fmt = extract_function(source, "static u32 kms_kepler_base_format(")
+        mem_scannable = extract_function(source, "static int kms_kepler_b1_mem_scannable(")
+        mem_address = extract_function(source, "static int kms_kepler_b1_mem_address(")
         val = extract_function(source, "static int kms_kepler_b1_validate_surface(")
-        code = HARNESS.replace("__include_format__", fmt).replace("__include_validator__", val)
+        code = (HARNESS.replace("__include_format__", fmt)
+                .replace("__include_mem_helpers__", mem_scannable + "\n\n" + mem_address)
+                .replace("__include_validator__", val))
         with tempfile.TemporaryDirectory() as d:
             cfile = Path(d) / "test.c"
             cfile.write_text(code)

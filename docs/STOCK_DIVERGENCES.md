@@ -982,6 +982,42 @@ a new entry starts at SD-26.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (comment `stock divergence SD-99`).
 - **Status:** open.
 
+### SD-108: the Kepler cursor is programmed from DRM plane state with a 128px cap, a shared VRAM ctxdma and no legacy surface ioctl
+
+- **Stock:** the 470 KMS binary (`_nv002246kms` `0xd260`, `_nv000274kms` `0xd320`, `_nv000266kms` `0xd610` in
+  `rea-projects/dumps/kms470_dis.txt`) programs the head cursor from a 16-byte cursor descriptor: the descriptor
+  carries its own context-DMA handle, its width/height pair is validated against the device cursor maximum read from
+  the display class (`*(u16 *)(*(pNvKms+0x630)+0x18)`, so a 256px cursor is admitted when the maximum exceeds 0xff),
+  and a NULL or invalid descriptor still emits the packet sequence with a NULL-descriptor control word
+  (`0x01000000`) rather than refusing. NVKMS `SetCursorImage`/`MoveCursor` ioctls carry the surface for the image.
+- **nvdriver:** Kepler B1 builds the cursor from DRM plane state (`nv_rs_kms_head_commit` cursor metadata:
+  pitch/format/offset/blend/modifier) instead of a descriptor object. Four differences: (1) the size cap is 128px
+  (square 32/64/128, packed ARGB8888 pitch, LINEAR/INVALID modifier), never 256; (2) the cursor fetches through the
+  Core channel's existing whole-VRAM ctxdma entry (chid 0, `NV_KEP_HANDLE_VRAM`) instead of a dedicated cursor
+  context-DMA; (3) an invalid cursor surface refuses the whole commit (`-EINVAL`/`-EOPNOTSUPP`) instead of emitting a
+  disabled control word with the stale offsets; (4) the legacy NVKMS `SetCursorImage` ioctl returns `-ENODEV` on
+  Kepler — the image is only ever programmed through the DRM atomic commit — while `MoveCursor` programs the
+  CursorImm PIO window at `kep_bar0+0x51000` (cl917a: Free >= 4, point `+0x84`, update `+0x80`). The enable and
+  disable paths emit the 470-exact three-packet sequence (0x47c=0, incrementing 4-data-word 0x484 packet, 0x480
+  control), and every head commit reprograms the cursor (no cursor-only fast path).
+- **Why:** Kepler bring-up had no cursor at all: `nv_rs_drm` advertised a cursor plane but `kms_kepler_b1_commit_head`
+  only wrote a fixed disable word, so GNOME Wayland got no hardware cursor. The 128px cap and the shared VRAM ctxdma
+  avoid the two unported 470 mechanisms (the device-maximum read and the per-surface cursor context DMA); refusing an
+  invalid surface keeps a bad cursor from leaving the head scanning a stale offset.
+- **Stock's likely reason:** guess: 470 keeps one cursor surface object per head with its own context DMA so a cursor
+  can be moved, resized and retired independently of the head scanout; the device-maximum read adapts the cap to the
+  display class.
+- **Suspect it when:** a cursor larger than 128px is refused on Kepler; a cursor never appears although the commit
+  succeeds (check the Core ring for the 0x47c/0x484/0x480 sequence and the VRAM ctxdma fetch); the legacy NVKMS
+  `SetCursorImage` ioctl returns `-ENODEV` on Kepler; or a cursor move does nothing (CursorImm window at
+  `kep_bar0+0x51000`, not `disp_bar0+0x58000`).
+- **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_kepler_b1_validate_cursor`,
+  `kms_kepler_b1_push_cursor_core`, `kms_kepler_b1_commit_head`, `kms_hw_cursor_imm_move`,
+  `nv_rs_modeset_set_cursor_image`, comments `stock divergence SD-108` / `SD-108`),
+  `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`, `nv_rs_plane_format_mod_supported`,
+  `nv_rs_setup_kms_objects`, comment `SD-107`).
+- **Status:** open. Awaiting `[O]` confirmation on mbp113 (GK107M) that the cursor is visible and moves.
+
 ## DRM
 
 ### SD-14: the 620 explicit-sync ioctls clean up after a failed fence and accept a missing one

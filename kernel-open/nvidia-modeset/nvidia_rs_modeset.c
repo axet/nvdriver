@@ -791,6 +791,12 @@ MODULE_PARM_DESC(kep_crc_probe,
 		 "free-running its timing generator (default 0: keeps the proven raster-gate "
 		 "run bit-identical)");
 
+static bool kep_cursor_log;
+module_param(kep_cursor_log, bool, 0444);
+MODULE_PARM_DESC(kep_cursor_log,
+		 "Kepler B1: log each cursor Core program (with head cursor register readback "
+		 "and CursorImm free count) and each DRM CursorImm move (default 0: quiet)");
+
 /* Supervisor handshakes are verbose on purpose, but a handshake that never
  * completes would otherwise flood dmesg and push earlier evidence out of the
  * captured tail. Log the first few per b1-init, then stay quiet. */
@@ -1223,7 +1229,19 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_HEAD_PROCAMP            0x098U
 #define NV_KEP_HEAD_DITHER             0x0a0U   /* 917d: 0x4A0 (not 907d 0x490) */
 #define NV_KEP_HEAD_CURSOR_CTRL        0x080U   /* HEAD_SET_CONTROL_CURSOR (0x480) */
-#define NV_KEP_HEAD_CURSOR_DMA         0x08cU   /* HEAD_SET_CONTEXT_DMA_CURSOR (0x48c) */
+#define NV_KEP_HEAD_PRESENT_CURSOR     0x07cU   /* HEAD_SET_PRESENT_CONTROL_CURSOR (0x47c) */
+#define NV_KEP_HEAD_OFFSETS_CURSOR     0x084U   /* HEAD_SET_OFFSETS_CURSOR(0) (0x484) */
+#define NV_KEP_HEAD_CTX_DMAS_CURSOR    0x08cU   /* HEAD_SET_CONTEXT_DMAS_CURSOR(0) (0x48c) */
+/* CursorImm PIO channel (cl917a.h): per-head user window at BAR0+0x651000+head*0x1000.
+ * Free count at +0x08, UPDATE at +0x80 (INTERLOCK_WITH_CORE bits 3:0), hotspot out
+ * at +0x84 (x bits 15:0, y bits 31:16). Kepler B1 maps kep_bar0 at bar0_phys+0x600000,
+ * so the CursorImm window is kep_bar0 + 0x51000 + head*0x1000. */
+#define NV_KEP_CURSOR_IMM_BASE         0x051000U  /* kep_bar0-relative; abs 0x651000 */
+#define NV_KEP_CURSOR_IMM_STRIDE       0x1000U
+#define NV_KEP_CURSOR_IMM_FREE         0x008U
+#define NV_KEP_CURSOR_IMM_UPDATE       0x080U
+#define NV_KEP_CURSOR_IMM_POINT_OUT    0x084U
+#define NV_KEP_CURSOR_IMM_FREE_MIN     4U       /* curs507a_space: FREE_COUNT >= 4 */
 #define NV_KEP_HEAD_DPCTRL(head)       (0x0016600U + (head) * 0x800U)  /* 0x616600 */
 #define NV_KEP_HEAD_LUT_LO             0x048U   /* HEAD_SET_OUTPUT_LUT_LO (0x448) */
 #define NV_KEP_HEAD_LUT_DMA            0x05cU   /* HEAD_SET_CONTEXT_DMA_LUT (0x45c) */
@@ -1275,7 +1293,19 @@ static u32 kep_super_verbose = 8U;
 /* Keystone register values (REA B9.1.2/B9.1.6, live decode). */
 #define NV_KEP_HEAD_CONTROL_VAL        0x31ec6000U
 #define NV_KEP_BASE_BOUNDS_LUT         0x00020000U  /* BASE_LUT = USAGE_1025 */
-#define NV_KEP_CURSOR_CLR_VAL          0x05000000U  /* disabled|A8R8G8B8|W64_H64 */
+/* 470-exact cursor control words (REA B9.1 _nv002246kms):
+ * ENABLE(31) | COMPOSITION(29:28) | SIZE(27:26) | FORMAT(25:24) | HOTSPOT.
+ * FORMAT A8R8G8B8 = 1<<24 = 0x01000000.  SIZE W32/64/128 = 0/1/2 << 26.
+ * COMPOSITION ALPHA_BLEND=0, PREMULT_ALPHA_BLEND=1<<28 = 0x10000000.
+ * NULL descriptor -> 0x01000000 (disabled, format set, W32).
+ * Valid 32/64/128 -> 0x81/0x85/0x89000000 (enabled). */
+#define NV_KEP_CURSOR_FMT_A8R8G8B8     (1U << 24)
+#define NV_KEP_CURSOR_SIZE_W32         (0U << 26)
+#define NV_KEP_CURSOR_SIZE_W64         (1U << 26)
+#define NV_KEP_CURSOR_SIZE_W128        (2U << 26)
+#define NV_KEP_CURSOR_ENABLE           (1U << 31)
+#define NV_KEP_CURSOR_COMPOSITION_PREMULT (1U << 28)
+#define NV_KEP_CURSOR_CTRL_NULL        (NV_KEP_CURSOR_FMT_A8R8G8B8 | NV_KEP_CURSOR_SIZE_W32)
 #define NV_KEP_SOR_CLOCK_MASK          0x007c0f4fU  /* clksor 22:18, div2 11:8, div1 3:0, bit 6 */
 #define NV_KEP_PROCAMP_VAL             0x00040000U
 #define NV_KEP_PCLK_CFG_CUSTOM         0x00200000U
@@ -1753,6 +1783,11 @@ struct nv_rs_kms_device {
 	bool kep_head_submitted[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_done[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_logged[NV_RS_KMS_MAX_HEADS];
+	/* Last cursor Core state logged with kep_cursor_log=1. */
+	bool kep_cursor_log_valid;
+	u32 kep_cursor_log_ctrl;
+	u32 kep_cursor_log_off;
+	u32 kep_cursor_log_ctxdma;
 	/* A disable batch for this head is queued but not yet confirmed. While
 	 * set, further disable submissions must not append another batch onto a
 	 * channel that has not drained the first one; a retry instead checks
@@ -2749,6 +2784,8 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 				u32 *put, u32 need_bytes);
 static void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
 			    u32 method, u32 data);
+static void nvdisp_pb_push_n(struct nv_rs_modeset_dma_buf *pb, u32 *put,
+			     u32 method, const u32 *data, u32 count);
 static void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off);
 static bool nvdisp_pb_wait_idle(void __iomem *ch_ctrl, u32 target_put);
 static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
@@ -8931,21 +8968,37 @@ static bool nvdisp_pb_make_room(void __iomem *ch_ctrl,
 	return ready;
 }
 
-static inline void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
-				   u32 method_byte_off, u32 data)
+/* Incrementing multi-data-word packet (cl507c opcode 0, METHOD_COUNT = n).
+ * Header: (n << 18) | (method_byte_off & 0xfffc).  Followed by n data words
+ * written to consecutive method addresses starting at method_byte_off.
+ * Used by the 470 cursor sequence for the 4-data-word 0x484 packet
+ * (offsets[0..1] + ctxdmas[0..1]).  nvdisp_pb_push1() is the 1-data-word
+ * instance.  Caller must have reserved 4 + n*4 bytes via
+ * nvdisp_pb_make_room. */
+static inline void nvdisp_pb_push_n(struct nv_rs_modeset_dma_buf *pb, u32 *put,
+				    u32 method_byte_off, const u32 *data, u32 count)
 {
 	u32 *ring = (u32 *)pb->cpu_va;
+	u32 i;
 
-	if (!ring)
+	if (!ring || count == 0U)
 		return;
-	if (*put + 8U > NVDISP_PB_PUT_LIMIT) {
+	if (*put + 4U + count * 4U > NVDISP_PB_PUT_LIMIT) {
 		WRITE_ONCE(ring[*put >> 2], NVDISP_PB_JUMP_0);
 		*put = 0;
 	}
-	WRITE_ONCE(ring[*put >> 2], (1U << 18) | (method_byte_off & 0xfffcU));
+	WRITE_ONCE(ring[*put >> 2], (count << 18) | (method_byte_off & 0xfffcU));
 	*put += 4U;
-	WRITE_ONCE(ring[*put >> 2], data);
-	*put += 4U;
+	for (i = 0; i < count; i++) {
+		WRITE_ONCE(ring[*put >> 2], data[i]);
+		*put += 4U;
+	}
+}
+
+static inline void nvdisp_pb_push1(struct nv_rs_modeset_dma_buf *pb, u32 *put,
+				   u32 method_byte_off, u32 data)
+{
+	nvdisp_pb_push_n(pb, put, method_byte_off, &data, 1U);
 }
 
 static inline void nvdisp_pb_kickoff(void __iomem *ch_ctrl, u32 put_byte_off)
@@ -12807,19 +12860,48 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
-/* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push). */
+/* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push).
+ * Kepler (cl917a): kep_bar0 + 0x51000 + head*0x1000, Free>=4, point +0x84, update +0x80.
+ * Pre-Kepler (cl507a/c37a/etc): disp_bar0 + 0x58000 + head*stride, Free>=2, point +0x208,
+ * update +0x200.  Stock divergence SD-108: the Kepler CursorImm window lives at a different
+ * BAR0 offset and uses different register offsets than the pre-Kepler path. */
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
-	void __iomem *cur_ctrl = dev->disp_bar0 + 0x58000U +
-				 head * NV_UDISP_CHANNEL_STRIDE;
+	bool kepler = (dev->caps.disp_class == 0x9170U);
+	void __iomem *cur_ctrl;
 	u32 pos = (((u32)y & 0xffffU) << 16) | ((u32)x & 0xffffU);
+	u32 free_min, point_off, update_off, free_cnt = 0;
 	int tries;
 
-	for (tries = 0; tries < 10 && readl(cur_ctrl + 0x008U) < 2U; tries++)
+	if (kepler) {
+		if (!dev->kep_bar0)
+			return;
+		cur_ctrl = dev->kep_bar0 + NV_KEP_CURSOR_IMM_BASE +
+			   head * NV_KEP_CURSOR_IMM_STRIDE;
+		free_min = NV_KEP_CURSOR_IMM_FREE_MIN;
+		point_off = NV_KEP_CURSOR_IMM_POINT_OUT;
+		update_off = NV_KEP_CURSOR_IMM_UPDATE;
+	} else {
+		if (!dev->disp_bar0)
+			return;
+		cur_ctrl = dev->disp_bar0 + 0x58000U +
+			   head * NV_UDISP_CHANNEL_STRIDE;
+		free_min = 2U;
+		point_off = 0x208U;
+		update_off = 0x200U;
+	}
+
+	/* FREE_COUNT is bits 5:0 (NV917A_FREE / cl507a FREE); mask so a stray
+	 * upper-bit read cannot fake free space. */
+	for (tries = 0; tries < 10; tries++) {
+		free_cnt = readl(cur_ctrl + NV_KEP_CURSOR_IMM_FREE) & 0x3fU;
+		if (free_cnt >= free_min)
+			break;
 		udelay(1);
-	if (readl(cur_ctrl + 0x008U) >= 2U) {
-		writel(pos, cur_ctrl + 0x208U);
-		writel(0U, cur_ctrl + 0x200U);
+	}
+	if (free_cnt >= free_min) {
+		writel(pos, cur_ctrl + point_off);
+		writel(0U, cur_ctrl + update_off);
 	}
 }
 
@@ -12863,6 +12945,35 @@ static u32 kms_kepler_base_format(u32 fourcc)
 	}
 }
 
+/* Shared Kepler B1 surface checks (SD-108): the VRAM-allocation predicate
+ * (scannable, sized, with a token or RM handle) and the 256-aligned
+ * base+offset -> 32-bit address>>8 encoding every SET_CONTEXT_DMA_* method
+ * consumes.  Split in two so the primary and cursor validators keep their
+ * existing check ordering (token check first, address encoding after the
+ * per-surface geometry checks). */
+static int kms_kepler_b1_mem_scannable(const struct nv_rs_kms_memory *mem)
+{
+	if (!mem->is_vidmem || mem->no_scanout || !mem->size ||
+	    (!mem->vram_token && !mem->rm_mem_handle))
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+static int kms_kepler_b1_mem_address(const struct nv_rs_kms_memory *mem,
+				     u64 off, u64 *address_out)
+{
+	u64 address;
+
+	if ((mem->vram_offset & 0xffULL) || (off & 0xffULL))
+		return -EINVAL;
+	if (check_add_overflow(mem->vram_offset, off, &address))
+		return -EINVAL;
+	if ((address >> 8) > 0xffffffffULL)
+		return -EINVAL;
+	*address_out = address;
+	return 0;
+}
+
 /* Validate the surface B1 is about to program against the allocation DRM
  * authorized.  The EVO fetches through a GPU-wide user-VRAM context, so the
  * 256-byte encoded address, the layout selected from the framebuffer modifier
@@ -12874,15 +12985,14 @@ static int kms_kepler_b1_validate_surface(const struct nv_rs_kms_device *dev,
 					  u32 *fb_off_out)
 {
 	const struct nv_rs_kms_memory *mem = commit->primary_mem;
-	u64 base, off, address, pitch, footprint, min_pitch;
+	u64 off, address, pitch, footprint, min_pitch;
 	u64 width = commit->fb_width;
 	u64 height = commit->fb_height;
 	u32 format;
 
 	if (!dev || !commit || !mem || !fb_off_out)
 		return -EINVAL;
-	if (!mem->is_vidmem || mem->no_scanout || !mem->size ||
-	    (!mem->vram_token && !mem->rm_mem_handle))
+	if (kms_kepler_b1_mem_scannable(mem))
 		return -EOPNOTSUPP;
 	if (!width || !height || !commit->fb_pitch)
 		return -EINVAL;
@@ -12894,14 +13004,9 @@ static int kms_kepler_b1_validate_surface(const struct nv_rs_kms_device *dev,
 	if ((u64)commit->fb_pitch < min_pitch)
 		return -EINVAL;
 
-	base = mem->vram_offset;
 	off = commit->fb_offset;
 	pitch = commit->fb_pitch;
-	if ((base & 0xffULL) || (off & 0xffULL))
-		return -EINVAL;
-	if (check_add_overflow(base, off, &address))
-		return -EINVAL;
-	if ((address >> 8) > 0xffffffffULL)
+	if (kms_kepler_b1_mem_address(mem, off, &address))
 		return -EINVAL;
 
 	if (block_linear) {
@@ -12932,6 +13037,133 @@ static int kms_kepler_b1_validate_surface(const struct nv_rs_kms_device *dev,
 
 	*fb_off_out = (u32)(address >> 8);
 	return 0;
+}
+
+/* Validate the cursor surface for Kepler B1 Core channel programming and
+ * compute the HEAD_SET_CONTROL_CURSOR value.  Returns 0 on success with
+ * *off_out = encoded VRAM offset (address >> 8) and *ctrl_out = control word.
+ *
+ * Constraints (REA B9.1 _nv002246kms + nouveau curs507a_acquire + disp.c):
+ *   - VRAM-backed memory with a valid token/handle
+ *   - ARGB8888 format only (Kepler cursor format field is 1 = A8R8G8B8)
+ *   - Square dimensions, one of 32/64/128 (Kepler max 128: nouveau disp.c
+ *     forces 128 because 256 requires 4K-page migration not yet implemented)
+ *   - Packed pitch (width * 4 bytes for ARGB8888)
+ *   - LINEAR or INVALID modifier only (cursors are never block-linear)
+ *   - 256-byte aligned VRAM offset, 32-bit encoded address
+ *   - Single-plane footprint within the allocation
+ *
+ * Control word encoding (cl917d.h HEAD_SET_CONTROL_CURSOR):
+ *   ENABLE(31) | COMPOSITION_PREMULT(29:28) | SIZE(27:26) | FORMAT(25:24)
+ *   DRM_MODE_BLEND_PREMULTI(0) -> COMPOSITION bits = 01 (PREMULT_ALPHA_BLEND)
+ *   DRM_MODE_BLEND_COVERAGE(1) -> COMPOSITION bits = 00 (ALPHA_BLEND)
+ *
+ * Stock divergence SD-108: the 470 _nv002246kms accepts 256x256 when the
+ * device max exceeds 0xff; Kepler B1 caps at 128 following nouveau's
+ * conservative limit (the 470 path uses a different cursor surface model).
+ */
+static int kms_kepler_b1_validate_cursor(const struct nv_rs_kms_device *dev,
+					 const struct nv_rs_kms_head_commit *commit,
+					 u32 *off_out, u32 *ctrl_out)
+{
+	const struct nv_rs_kms_memory *mem = commit->cursor_mem;
+	u64 off, address, footprint;
+	u32 w, h, size_code;
+
+	if (!dev || !commit || !mem || !off_out || !ctrl_out)
+		return -EINVAL;
+	if (kms_kepler_b1_mem_scannable(mem))
+		return -EOPNOTSUPP;
+
+	/* Format: ARGB8888 only. */
+	if (commit->cursor_format != NV_DRM_FMT_ARGB8888)
+		return -EOPNOTSUPP;
+
+	/* Modifier: LINEAR or INVALID only (no block-linear cursors). */
+	if (commit->cursor_modifier != NV_KEP_FORMAT_MOD_LINEAR &&
+	    commit->cursor_modifier != NV_KEP_FORMAT_MOD_INVALID)
+		return -EOPNOTSUPP;
+
+	w = commit->cursor_w;
+	h = commit->cursor_h;
+	if (!w || !h || w != h)
+		return -EINVAL;
+
+	switch (w) {
+	case 32:  size_code = NV_KEP_CURSOR_SIZE_W32;  break;
+	case 64:  size_code = NV_KEP_CURSOR_SIZE_W64;  break;
+	case 128: size_code = NV_KEP_CURSOR_SIZE_W128; break;
+	default:  return -EOPNOTSUPP;
+	}
+
+	/* Packed pitch required (curs507a_acquire). */
+	if (commit->cursor_pitch != w * 4U)
+		return -EINVAL;
+
+	/* VRAM address: 256-byte aligned base and offset, 32-bit encoded. */
+	off = commit->cursor_offset;
+	if (kms_kepler_b1_mem_address(mem, off, &address))
+		return -EINVAL;
+
+	/* Single-plane packed footprint. */
+	footprint = (u64)(h - 1U) * commit->cursor_pitch + (u64)w * 4U;
+	if (check_add_overflow(footprint, off, &footprint))
+		return -EINVAL;
+	if (footprint > mem->size)
+		return -EINVAL;
+
+	/* Control word. */
+	*ctrl_out = NV_KEP_CURSOR_ENABLE | NV_KEP_CURSOR_FMT_A8R8G8B8 |
+		    size_code;
+	if (commit->cursor_blend == 0U)  /* DRM_MODE_BLEND_PREMULTI */
+		*ctrl_out |= NV_KEP_CURSOR_COMPOSITION_PREMULT;
+
+	*off_out = (u32)(address >> 8);
+	return 0;
+}
+
+/* Emit the 470-exact Kepler B1 cursor program sequence on the Core channel
+ * (REA B9.1 _nv000274kms).  Nine DWORDs (36 bytes) in three packets:
+ *
+ *   1. HEAD_SET_PRESENT_CONTROL_CURSOR (0x47c) = 0  [2 DWORDs, count=1]
+ *      MODE_MONO (bits 1:0 = 0).
+ *   2. HEAD_SET_OFFSETS_CURSOR(0..1) + HEAD_SET_CONTEXT_DMAS_CURSOR(0..1)
+ *      (0x484..0x490) = [off, off, ctxdma, ctxdma]  [5 DWORDs, count=4]
+ *      Incrementing method packet: four consecutive methods from 0x484.
+ *   3. HEAD_SET_CONTROL_CURSOR (0x480) = ctrl  [2 DWORDs, count=1]
+ *
+ * For disable / no cursor: off=0, ctxdma=0, ctrl=NV_KEP_CURSOR_CTRL_NULL.
+ * For enable: off=validated VRAM offset>>8, ctxdma=NV_KEP_HANDLE_VRAM,
+ * ctrl from kms_kepler_b1_validate_cursor().
+ *
+ * The caller must have reserved 36 bytes via nvdisp_pb_make_room().
+ * Stock divergence SD-108: nouveau head917d_curs_set() omits the 0x47c
+ * present-control write and uses non-incrementing single-method packets;
+ * the 470 binary uses the incrementing 4-data-word form and always writes
+ * 0x47c first.  We follow the 470 sequence for exact parity.
+ */
+static void kms_kepler_b1_push_cursor_core(struct nv_rs_kms_device *dev,
+					   u32 hbase, u32 cursor_off,
+					   u32 cursor_ctxdma, u32 cursor_ctrl)
+{
+	struct nv_rs_modeset_dma_buf *core_pb = &dev->kep_core_pb;
+	u32 *put = &dev->kep_core_put;
+	u32 packet[4];
+
+	/* 1. PRESENT_CONTROL_CURSOR = 0 (MONO). */
+	nvdisp_pb_push1(core_pb, put, hbase + NV_KEP_HEAD_PRESENT_CURSOR, 0U);
+
+	/* 2. OFFSETS_CURSOR(0..1) + CONTEXT_DMAS_CURSOR(0..1), incrementing. */
+	packet[0] = cursor_off;
+	packet[1] = cursor_off;
+	packet[2] = cursor_ctxdma;
+	packet[3] = cursor_ctxdma;
+	nvdisp_pb_push_n(core_pb, put, hbase + NV_KEP_HEAD_OFFSETS_CURSOR,
+			 packet, 4U);
+
+	/* 3. CONTROL_CURSOR = ctrl. */
+	nvdisp_pb_push1(core_pb, put, hbase + NV_KEP_HEAD_CURSOR_CTRL,
+			cursor_ctrl);
 }
 
 /* head917d_base: USABLE | PIXEL_DEPTH(BPP_32/BPP_16) | BASE_LUT USAGE_1025. */
@@ -13110,6 +13342,8 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	u64 pclk_hz;
 	bool block_linear;
 	u32 sync_off;
+	u32 cursor_off = 0U, cursor_ctrl = NV_KEP_CURSOR_CTRL_NULL;
+	u32 cursor_ctxdma = 0U;
 	int link_rc;
 	int validate_rc;
 
@@ -13135,8 +13369,9 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		if (!dev->kep_head_submitted[head] && !dev->kep_head_done[head])
 			return 0;
 		/* Reserve both rings before appending either batch: a Base-space
-		 * timeout must not leave unkicked Core commands in the ring. */
-		if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 128U)) {
+		 * timeout must not leave unkicked Core commands in the ring.
+		 * 148 = 128 (original) + 20 (cursor sequence 36B replaces 16B). */
+		if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 148U)) {
 			kep_b1_busy_warn(dev, 0U, "disable make_room core", core_pb,
 					 dev->kep_core_put);
 			return -EBUSY;
@@ -13163,10 +13398,10 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_CTX_DMAS, 0U);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_CURSOR_CTRL, NV_KEP_CURSOR_CLR_VAL);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_CURSOR_DMA, 0U);
+		/* 470-exact cursor disable sequence (SD-108): PRESENT_CONTROL=0,
+		 * offsets/ctxdmas=0, CTRL=NULL descriptor word. */
+		kms_kepler_b1_push_cursor_core(dev, hbase, 0U, 0U,
+					       NV_KEP_CURSOR_CTRL_NULL);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				NV_KEP_CORE_SOR_SET_CTRL(dev->kep_sor), 0U);
 
@@ -13381,6 +13616,18 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	storage = (blockh & 0xfU) | pitch_field | (layout << 24);
 	param = format << 8;
 
+	/* Validate and prepare the cursor surface (470-exact, SD-108).
+	 * If no cursor is requested, use the NULL-descriptor control word.
+	 * If a cursor is requested but invalid, fail closed before any push. */
+	if (commit->cursor_mem && commit->cursor_w > 0U) {
+		validate_rc = kms_kepler_b1_validate_cursor(dev, commit,
+							   &cursor_off,
+							   &cursor_ctrl);
+		if (validate_rc != 0)
+			return validate_rc;
+		cursor_ctxdma = NV_KEP_HANDLE_VRAM;
+	}
+
 	/* Core channel: SOR route + head flush order. Not kicked yet. */
 	if (kms_kepler_sor_up(dev, true) != 0)
 		return -EBUSY;
@@ -13390,7 +13637,8 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	/* kep_dump_ranges=2: which of the steps below disturbs the head's live
 	 * 0x616000 block? Site order follows the writes. */
 	kep_b1_dump_step(dev, "step-sorup");
-	if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 320U)) {
+	/* 340 = 320 (original) + 20 (cursor sequence 36B replaces 16B). */
+	if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 340U)) {
 		kep_b1_busy_warn(dev, 0U, "make_room core", core_pb, dev->kep_core_put);
 		return -EBUSY;
 	}
@@ -13469,11 +13717,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			hbase + NV_KEP_HEAD_CONTROL,
 			NV_KEP_HEAD_CONTROL_VAL | (head << 25));
 
-	/* nv50_head_flush_set_wndw: no cursor/OLUT objects exist, clear the head's. */
-	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_CURSOR_CTRL, NV_KEP_CURSOR_CLR_VAL);
-	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_CURSOR_DMA, 0U);
+	/* 470-exact cursor sequence (SD-108): PRESENT_CONTROL, offsets/ctxdmas,
+	 * then CONTROL.  Enabled cursor uses validated VRAM offset + VRAM ctxdma;
+	 * no cursor uses the NULL-descriptor control word with zero offset/dma. */
+	kms_kepler_b1_push_cursor_core(dev, hbase, cursor_off, cursor_ctxdma,
+				       cursor_ctrl);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			hbase + NV_KEP_HEAD_LUT_LO, 0U);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
@@ -13624,6 +13872,39 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		return link_rc;
 	}
 	dev->kep_head_done[head] = true;
+
+	/* Latch the cursor screen position through the CursorImm PIO window
+	 * (cl917a SET_CURSOR_HOT_SPOT_POINTS_OUT +0x84, UPDATE +0x80) now that
+	 * the Core channel has enabled the cursor surface.  The Core cursor
+	 * methods (0x47c/0x484/0x480) carry only the surface address and control
+	 * word; the on-screen position lives on the CursorImm channel, exactly as
+	 * the generic path does at its out_cursor_imm step and as nouveau
+	 * curs507a_point does.  Without this the head enables the cursor at a
+	 * stale/zero position.  Stock divergence SD-108. */
+	if (commit->cursor_mem && commit->cursor_w > 0U)
+		kms_hw_cursor_imm_move(dev, head, commit->cursor_x,
+				       commit->cursor_y);
+	if (kep_cursor_log &&
+	    (!dev->kep_cursor_log_valid ||
+	     dev->kep_cursor_log_ctrl != cursor_ctrl ||
+	     dev->kep_cursor_log_off != cursor_off ||
+	     dev->kep_cursor_log_ctxdma != cursor_ctxdma)) {
+		u32 ubase = NV_KEP_CH_USER + hbase;
+		u32 imm = NV_KEP_CURSOR_IMM_BASE +
+			  head * NV_KEP_CURSOR_IMM_STRIDE;
+
+		pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor program: ctrl %#x off %#x ctxdma %#x at %d,%d, hw ctrl %#x off %#x dma %#x imm free %u\n",
+			head, cursor_ctrl, cursor_off, cursor_ctxdma,
+			commit->cursor_x, commit->cursor_y,
+			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_CURSOR_CTRL),
+			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_OFFSETS_CURSOR),
+			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_CTX_DMAS_CURSOR),
+			readl(dev->kep_bar0 + imm + NV_KEP_CURSOR_IMM_FREE) & 0x3fU);
+		dev->kep_cursor_log_ctrl = cursor_ctrl;
+		dev->kep_cursor_log_off = cursor_off;
+		dev->kep_cursor_log_ctxdma = cursor_ctxdma;
+		dev->kep_cursor_log_valid = true;
+	}
 
 	/* D2: after a wait_idle that passed, is the head timing generator actually
 	 * running? If rgpos is FROZEN here, the channel consumed every method but
@@ -14322,19 +14603,31 @@ out_cursor_imm:
 static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
 	struct nv_rs_kms_head_state *hs;
+	bool kepler = (dev->caps.disp_class == 0x9170U);
 
 	if (!dev || head >= dev->num_heads)
 		return -EINVAL;
 
 	mutex_lock(&nv_rs_kms_lock);
 	hs = &dev->heads[head];
-	if (!dev->disp_bar0 || !dev->cursor_ready[head] ||
-	    dev->caps.cursor_channel_class == 0 ||
-	    !hs->hw_active || hs->hw_cursor_handle_id == 0) {
+	/* Kepler B1: CursorImm lives at kep_bar0+0x51000, no separate RM
+	 * cursor channel or disp_bar0.  Head must be submitted/done. */
+	if (kepler) {
+		if (!dev->kep_b1_ready || !dev->kep_bar0 ||
+		    !dev->kep_head_submitted[head]) {
+			mutex_unlock(&nv_rs_kms_lock);
+			return -EINVAL;
+		}
+	} else if (!dev->disp_bar0 || !dev->cursor_ready[head] ||
+		   dev->caps.cursor_channel_class == 0 ||
+		   !hs->hw_active || hs->hw_cursor_handle_id == 0) {
 		mutex_unlock(&nv_rs_kms_lock);
 		return -EINVAL;
 	}
 	kms_hw_cursor_imm_move(dev, head, x, y);
+	if (kepler && kep_cursor_log)
+		pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor move: %d,%d\n",
+			head, x, y);
 	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
@@ -16791,8 +17084,16 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	mutex_lock(&nv_rs_kms_lock);
 	removing = kms_dev_removing_locked(kms_dev);
 	mutex_unlock(&nv_rs_kms_lock);
-	if (removing || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
-	    !kms_dev->cursor_ready[req[2]]) {
+	/* Kepler B1: cursor is programmed exclusively through the DRM atomic
+	 * commit path (kms_kepler_b1_commit_head + nv_rs_kms_head_commit cursor
+	 * metadata).  The legacy NVKMS set_cursor_image ioctl has no Kepler
+	 * backing: no disp_bar0, no RM cursor channel, no core_pb.  Stock
+	 * divergence SD-108: Kepler uses Core channel cursor methods instead of
+	 * a separate CursorImm channel for image programming. */
+	if (kms_dev->caps.disp_class == 0x9170U) {
+		rc = -ENODEV;
+	} else if (removing || !kms_dev->disp_bar0 || !kms_dev->hw_channels_ready ||
+		   !kms_dev->cursor_ready[req[2]]) {
 		rc = -ENODEV;
 	} else if (req[3] == 0) {
 		struct nv_rs_kms_head_commit c;
@@ -16877,8 +17178,20 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
-	    kms_dev->caps.cursor_channel_class != 0) {
+	/* Kepler B1: CursorImm at kep_bar0+0x51000, no disp_bar0 or RM cursor channel.
+	 * Pre-Kepler: disp_bar0+0x58000 with RM-allocated cursor channel. */
+	if (kms_dev->caps.disp_class == 0x9170U) {
+		if (kms_dev->kep_b1_ready && kms_dev->kep_bar0 &&
+		    kms_dev->kep_head_submitted[req.head]) {
+			kms_hw_cursor_imm_move(kms_dev, req.head, req.x, req.y);
+			kms_dev->heads[req.head].cursor_x = req.x;
+			kms_dev->heads[req.head].cursor_y = req.y;
+			rc = 0;
+		} else {
+			rc = -EOPNOTSUPP;
+		}
+	} else if (kms_dev->disp_bar0 && kms_dev->cursor_ready[req.head] &&
+		   kms_dev->caps.cursor_channel_class != 0) {
 		void __iomem *cur_ctrl = kms_dev->disp_bar0 + 0x58000U +
 					 req.head * NV_UDISP_CHANNEL_STRIDE;
 		u32 pos = (((u32)(s32)req.y & 0xffffU) << 16) |

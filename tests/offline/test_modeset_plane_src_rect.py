@@ -84,18 +84,22 @@ enum drm_plane_type {
 };
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
+#define DRM_FORMAT_MOD_INVALID 0x00ffffffffffffffULL
 
-struct drm_framebuffer { u32 width, height; };
+struct drm_framebuffer { u32 width, height; u32 pitches[4]; u32 offsets[4]; u64 modifier; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
 struct nv_rs_gem_object { enum nv_rs_gem_kind kind; };
-struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_unscannable_import; };
+struct nv_rs_drm_fb { struct drm_framebuffer base; struct nv_rs_gem_object *nv_gem; bool has_unscannable_import; bool has_modifier; };
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb) {
     return (struct nv_rs_drm_fb *)fb;
 }
 struct drm_crtc { int id; };
 struct drm_crtc_state { int dummy; };
+struct nv_rs_drm_caps { u32 disp_class; };
+struct nv_rs_drm_device { struct nv_rs_drm_caps caps; };
 struct drm_device;
-struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
+struct drm_plane { enum drm_plane_type type; struct nv_rs_drm_device *dev; };
 #define to_nv_drm_dev(dev) (dev)
 #define nv_rs_has_window(nv_dev) ((void)(nv_dev), true)
 struct drm_plane_state {

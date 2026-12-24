@@ -270,6 +270,9 @@ static void kms_start_vblank_locked(struct nv_rs_kms_head_state *hs)
 }
 static void kms_virtual_set_period(struct nv_rs_kms_head_state *hs) { (void)hs; }
 static void kms_dp_adopt_retained_cleanups_locked(struct nv_rs_kms_device *dev) { (void)dev; }
+/* kms_commit_head now gates on Kepler B1 readiness via kms_prepare_head_locked.
+ * The test device is zeroed (disp_class != 0x9170), so the stock path returns 0. */
+static int kms_prepare_head_locked(struct nv_rs_kms_device *dev, u32 head, bool enable) { (void)dev; (void)head; (void)enable; return 0; }
 #define __iomem
 static int kms_hw_commit_head(struct nv_rs_kms_device *dev, const struct nv_rs_kms_head_commit *commit,
                               void **ctrl, u32 *put)

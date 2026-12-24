@@ -784,6 +784,13 @@ static const u32 nv_rs_cursor_formats[] = {
 	DRM_FORMAT_ARGB8888,
 };
 
+/* Kepler cursor modifiers: LINEAR and INVALID only (no block-linear cursors).
+ * Stock divergence SD-108: the 470 cursor path uses pitch-linear VRAM surfaces. */
+static const u64 nv_rs_kepler_cursor_modifiers[] = {
+	DRM_FORMAT_MOD_LINEAR,
+	DRM_FORMAT_MOD_INVALID,
+};
+
 static void nv_rs_fill_modifiers(struct nv_rs_drm_device *nv_dev)
 {
 	int idx = 0;
@@ -4456,6 +4463,30 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    (new_state->crtc_w > 256 || new_state->crtc_h > 256))
 		return -EINVAL;
+	/* Kepler cursor constraints (SD-108, REA B9.1 + nouveau curs507a_acquire):
+	 * square, 32/64/128 only, packed pitch, LINEAR/INVALID modifier, no source crop. */
+	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+	    to_nv_drm_dev(plane->dev)->caps.disp_class == 0x9170U) {
+		struct nv_rs_drm_fb *cur_fb = to_nv_fb(new_state->fb);
+
+		if (new_state->crtc_w != new_state->crtc_h)
+			return -EINVAL;
+		if (new_state->crtc_w != 32 && new_state->crtc_w != 64 &&
+		    new_state->crtc_w != 128)
+			return -EINVAL;
+		if (new_state->fb->pitches[0] != new_state->crtc_w * 4U)
+			return -EINVAL;
+		if (new_state->src_x != 0 || new_state->src_y != 0)
+			return -EINVAL;
+		{
+			u64 mod = cur_fb->has_modifier ?
+				  new_state->fb->modifier : DRM_FORMAT_MOD_INVALID;
+
+			if (mod != DRM_FORMAT_MOD_LINEAR &&
+			    mod != DRM_FORMAT_MOD_INVALID)
+				return -EINVAL;
+		}
+	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
@@ -4488,6 +4519,15 @@ static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
 {
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	size_t i;
+
+	/* Kepler cursor: ARGB8888 + LINEAR/INVALID only (SD-108). */
+	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
+	    nv_dev->caps.disp_class == 0x9170U) {
+		if (format != DRM_FORMAT_ARGB8888)
+			return false;
+		return modifier == DRM_FORMAT_MOD_LINEAR ||
+		       modifier == DRM_FORMAT_MOD_INVALID;
+	}
 
 	(void)format;
 	if (modifier == DRM_FORMAT_MOD_LINEAR)
@@ -5208,6 +5248,14 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			commit.cursor_y = cs->crtc_y;
 			commit.cursor_w = cs->crtc_w;
 			commit.cursor_h = cs->crtc_h;
+			commit.cursor_pitch = cs->fb->pitches[0];
+			commit.cursor_format = cs->fb->format ?
+					       cs->fb->format->format : 0;
+			commit.cursor_offset = cs->fb->offsets[0];
+			commit.cursor_blend = cs->pixel_blend_mode;
+			commit.cursor_modifier = cur_fb->has_modifier ?
+						 cs->fb->modifier :
+						 DRM_FORMAT_MOD_INVALID;
 			if (cur_fb->nv_gem && cur_fb->nv_gem->kind == NV_RS_GEM_NVKMS)
 				commit.cursor_mem = READ_ONCE(cur_fb->nv_gem->kms_mem);
 		}
@@ -5551,8 +5599,16 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.min_height = 1;
 	dev->mode_config.max_width = 16384;
 	dev->mode_config.max_height = 16384;
-	dev->mode_config.cursor_width = 256;
-	dev->mode_config.cursor_height = 256;
+	/* Kepler max cursor is 128x128 (nouveau disp.c: 256 requires 4K-page
+	 * migration not yet implemented).  Pre-Kepler supports 256x256.
+	 * Stock divergence SD-108. */
+	if (nv_dev->caps.disp_class == 0x9170U) {
+		dev->mode_config.cursor_width = 128;
+		dev->mode_config.cursor_height = 128;
+	} else {
+		dev->mode_config.cursor_width = 256;
+		dev->mode_config.cursor_height = 256;
+	}
 	dev->mode_config.preferred_depth = 24;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
@@ -5592,16 +5648,37 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
 
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+		/* Kepler cursor: LINEAR/INVALID modifiers only, COVERAGE blend
+		 * (SD-108).  Pre-Kepler: no modifier list (NULL), PREMULTI only.
+		 * The list is terminated by DRM_FORMAT_MOD_INVALID, as
+		 * drm_universal_plane_init requires. */
+		{
+			const u64 *cur_mods = (nv_dev->caps.disp_class == 0x9170U) ?
+				nv_rs_kepler_cursor_modifiers : NULL;
+
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       cur_mods, DRM_PLANE_TYPE_CURSOR, NULL);
+		}
 		if (ret)
 			goto err_cleanup;
 		drm_plane_helper_add(&nv_dev->cursor_planes[i],
 				     &nv_rs_cursor_plane_helper_funcs);
 #ifdef DRM_MODE_BLEND_PREMULTI
+#ifdef DRM_MODE_BLEND_COVERAGE
+		/* Kepler cursor: COVERAGE only, matching nouveau head917d
+		 * (curs507a_wndw.blend_modes = BIT(DRM_MODE_BLEND_COVERAGE)) and
+		 * head917d_curs_set COMPOSITION=ALPHA_BLEND.  Advertising
+		 * PREMULTI would flip the DRM default to PREMULTI and compose
+		 * Mutter's coverage cursor with PREMULT_ALPHA_BLEND.
+		 * Stock divergence SD-108. */
+		if (nv_dev->caps.disp_class == 0x9170U)
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_COVERAGE));
+		else
+#endif
 		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif

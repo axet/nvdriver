@@ -1374,7 +1374,7 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps(
 }
 
 /// Current capability query including `vram_user_last`, negotiated alongside
-/// `NV_RS_KMS_ABI_VERSION == 5`. Returns `0` on success, `-19` (`-ENODEV`) if
+/// `NV_RS_KMS_ABI_VERSION == 7`. Returns `0` on success, `-19` (`-ENODEV`) if
 /// `gpu_id` is unknown, or `-22` (`-EINVAL`).
 #[unsafe(no_mangle)]
 #[inline(never)]
