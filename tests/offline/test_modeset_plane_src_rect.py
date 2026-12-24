@@ -82,6 +82,9 @@ typedef uint64_t u64;
 #define GFP_KERNEL 0
 #define kzalloc(size, flags) ((void)(flags), calloc(1, size))
 #define kfree free
+#define pr_info_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 
 struct nv_rs_kms_head_commit {
     u32 fb_width;
@@ -99,39 +102,49 @@ enum drm_plane_type {
 };
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
 
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 {
-    u32 width, height, flags, handles[4], pitches[4], offsets[4];
+    u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4];
     u64 modifier[4];
 };
 struct drm_gem_object { u64 size; int refs; };
 struct drm_framebuffer {
     u32 width, height;
     u32 pitches[4];
+    u32 offsets[4];
+    u64 modifier;
     struct drm_gem_object *obj[4];
 };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERMEMORY = 2 };
 struct nv_rs_kms_device { int dummy; };
-struct nv_rs_kms_memory { u8 block_linear; };
+struct nv_rs_kms_memory { u8 block_linear, is_vidmem, no_scanout; };
+struct list_head { struct list_head *next, *prev; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
+    struct nv_rs_kms_device *nv_dev;
+    bool kms_disowned;
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *import_sgt;
 };
 struct nv_rs_drm_fb {
     struct drm_framebuffer base;
     struct nv_rs_gem_object *nv_gem;
+    u64 plane_modifiers[4];
     bool has_modifier;
     bool has_unscannable_import;
+    bool retained;
+    u32 retained_mask;
+    struct list_head retained_link;
 };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
     u64 modifiers[8];
-    struct { uint8_t display_present; u32 window_channel_class; } caps;
+    struct { uint8_t display_present; u32 window_channel_class; u32 disp_class; } caps;
 };
 struct drm_device { struct nv_rs_drm_device nv; };
 struct drm_file { struct nv_rs_gem_object *objects[2]; };
@@ -147,6 +160,7 @@ struct drm_plane { enum drm_plane_type type; struct drm_device *dev; };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #define sg_dma_len(sg) ((sg)->len)
 #define drm_format_info_min_pitch(format, plane, width) (4U * (width))
+static struct nv_rs_kms_device kms_dummy;
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
 } nv_kms = { .prepare_scanout = NULL };
@@ -222,6 +236,7 @@ static void check_fb_create_case(u32 width, u32 height, u32 pitch, u32 flags,
                                  int expect_primary_err, int expect_cursor_err) {
     struct drm_device dev = {
         .nv = {
+            .kms_dev = &kms_dummy,
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
@@ -270,6 +285,7 @@ static void check_fb_create_case(u32 width, u32 height, u32 pitch, u32 flags,
 static void check_two_plane_bl_pitch_fail(u32 pitch0, u32 pitch1) {
     struct drm_device dev = {
         .nv = {
+            .kms_dev = &kms_dummy,
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
@@ -304,6 +320,7 @@ static void check_unscannable_import_fb(u32 width, u32 height, u32 pitch,
                                         u32 flags, u64 mod) {
     struct drm_device dev = {
         .nv = {
+            .kms_dev = &kms_dummy,
             .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
             .caps = { .display_present = 1, .window_channel_class = 0xc97eU },
         },
@@ -391,7 +408,7 @@ int main(void) {
         .base = { 3840, 1080, { 3840U * 4U } },
         .has_unscannable_import = false,
     };
-    struct drm_device dev = { .nv.caps = { .display_present = 1, .window_channel_class = 0xc67eU } };
+    struct drm_device dev = { .nv = { .kms_dev = &kms_dummy, .caps = { .display_present = 1, .window_channel_class = 0xc67eU } } };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
     struct drm_plane_state ps = {
         .crtc = &crtc, .fb = &fb.base, .visible = true,
@@ -526,6 +543,8 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
                 extract_function(drm_src, "static bool nv_rs_pitch_aligned_64b("),
+                extract_function(drm_src, "static int nv_rs_fb_validate_gem_kms("),
+                extract_function(drm_src, "static int nv_rs_fb_plane_size("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),
             ]
