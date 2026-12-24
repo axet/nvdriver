@@ -997,7 +997,9 @@ a new entry starts at SD-26.
   context-DMA; (3) an invalid cursor surface refuses the whole commit (`-EINVAL`/`-EOPNOTSUPP`) instead of emitting a
   disabled control word with the stale offsets; (4) the legacy NVKMS `SetCursorImage` ioctl returns `-ENODEV` on
   Kepler — the image is only ever programmed through the DRM atomic commit — while `MoveCursor` programs the
-  CursorImm PIO window at `kep_bar0+0x51000` (cl917a: Free >= 4, point `+0x84`, update `+0x80`). The enable and
+  CursorImm PIO window at `kep_bar0+0x4d000` (BAR0 `0x64d000` = user 13, head0; cl917a: Free >= 4, point `+0x84`,
+  update `+0x80`), activated with the `gf119_disp_pioc_init` sequence (full write 1 to `0x610490+ctrl*0x10`,
+  `0x610560` for ctrl/user 13, poll status `0x00030000 == 0x00010000`). The enable and
   disable paths emit the 470-exact three-packet sequence (0x47c=0, incrementing 4-data-word 0x484 packet, 0x480
   control), and every head commit reprograms the cursor (no cursor-only fast path).
 - **Why:** Kepler bring-up had no cursor at all: `nv_rs_drm` advertised a cursor plane but `kms_kepler_b1_commit_head`
@@ -1010,7 +1012,7 @@ a new entry starts at SD-26.
 - **Suspect it when:** a cursor larger than 128px is refused on Kepler; a cursor never appears although the commit
   succeeds (check the Core ring for the 0x47c/0x484/0x480 sequence and the VRAM ctxdma fetch); the legacy NVKMS
   `SetCursorImage` ioctl returns `-ENODEV` on Kepler; or a cursor move does nothing (CursorImm window at
-  `kep_bar0+0x51000`, not `disp_bar0+0x58000`).
+  `kep_bar0+0x4d000`, not `disp_bar0+0x58000`; ctrl/user 13 PIO must be activated first).
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_kepler_b1_validate_cursor`,
   `kms_kepler_b1_push_cursor_core`, `kms_kepler_b1_commit_head`, `kms_hw_cursor_imm_move`,
   `nv_rs_modeset_set_cursor_image`, comments `stock divergence SD-108` / `SD-108`),

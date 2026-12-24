@@ -1232,11 +1232,13 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_HEAD_PRESENT_CURSOR     0x07cU   /* HEAD_SET_PRESENT_CONTROL_CURSOR (0x47c) */
 #define NV_KEP_HEAD_OFFSETS_CURSOR     0x084U   /* HEAD_SET_OFFSETS_CURSOR(0) (0x484) */
 #define NV_KEP_HEAD_CTX_DMAS_CURSOR    0x08cU   /* HEAD_SET_CONTEXT_DMAS_CURSOR(0) (0x48c) */
-/* CursorImm PIO channel (cl917a.h): per-head user window at BAR0+0x651000+head*0x1000.
- * Free count at +0x08, UPDATE at +0x80 (INTERLOCK_WITH_CORE bits 3:0), hotspot out
- * at +0x84 (x bits 15:0, y bits 31:16). Kepler B1 maps kep_bar0 at bar0_phys+0x600000,
- * so the CursorImm window is kep_bar0 + 0x51000 + head*0x1000. */
-#define NV_KEP_CURSOR_IMM_BASE         0x051000U  /* kep_bar0-relative; abs 0x651000 */
+/* CursorImm PIO channel (cl917a.h): per-user window at BAR0+0x640000+user*0x1000
+ * (nv50_disp_chan_user).  gf119_disp_curs is ctrl/user 13 for head0, so the
+ * window is BAR0+0x64d000: Free count at +0x08, UPDATE at +0x80 (INTERLOCK_WITH_CORE
+ * bits 3:0), hotspot out at +0x84 (x bits 15:0, y bits 31:16).  Kepler B1 maps
+ * kep_bar0 at bar0_phys+0x600000, so the head0 window is kep_bar0 + 0x4d000
+ * (0x40000 + 13*0x1000); head N would be ctrl/user 13+N (NV_KEP_CURSOR_CHAN_*). */
+#define NV_KEP_CURSOR_IMM_BASE         0x04d000U  /* kep_bar0-relative; abs 0x64d000 */
 #define NV_KEP_CURSOR_IMM_STRIDE       0x1000U
 #define NV_KEP_CURSOR_IMM_FREE         0x008U
 #define NV_KEP_CURSOR_IMM_UPDATE       0x080U
@@ -1663,6 +1665,9 @@ struct nv_rs_kms_retained_session {
  * or timeout can stop exactly the channels that may be running. */
 #define NV_KEP_CHAN_CORE	(1U << 0)
 #define NV_KEP_CHAN_BASE	(1U << 1)
+#define NV_KEP_CURSOR_CHAN_CTRL	13U
+#define NV_KEP_CURSOR_CHAN_USER	13U
+#define NV_KEP_CHAN_CURSOR	(1U << NV_KEP_CURSOR_CHAN_CTRL)
 
 /* Resources held by B1's display channels until the channels are confirmed
  * stopped.  Normal teardown releases them immediately; a channel-stop timeout
@@ -3688,16 +3693,16 @@ static int kep_bind_vram_ctxdma(void __iomem *inst, u32 *used, u32 *nused,
 	return 0;
 }
 
-/* Generic "wait for a register bit to clear" with nouveau's 2000 ms budget
+/* Poll a register until (value & mask) == want within nouveau's 2000 ms budget
  * (nvkm_msec parity). B1's earlier 2000 x udelay(1) was only ~4 ms, which a DP
  * power-up can exceed; poll finely for the first ~200 us, then sleep to the
- * full budget. True = bit clear in budget. Shared by the SOR power-up sequence
+ * full budget. True = match in budget. Shared by the SOR power-up sequence
  * and the gf119 vbios-steal handshake. */
-static bool kep_bit_clear_wait(void __iomem *reg, u32 bit)
+static bool kep_reg_mask_wait(void __iomem *reg, u32 mask, u32 want)
 {
 	u32 i;
 	for (i = 0; i < 2000U; i++) {
-		if (!(readl(reg) & bit))
+		if ((readl(reg) & mask) == want)
 			return true;
 		if (i < 200U)
 			udelay(1);
@@ -3705,6 +3710,11 @@ static bool kep_bit_clear_wait(void __iomem *reg, u32 bit)
 			msleep(1);
 	}
 	return false;
+}
+
+static bool kep_bit_clear_wait(void __iomem *reg, u32 bit)
+{
+	return kep_reg_mask_wait(reg, bit, 0U);
 }
 
 /* gf119_sor_dp.lanes: logical link lane i is driven by hardware lane lanes[i]. */
@@ -5477,6 +5487,27 @@ static void kep_b1_dump_bar0_ranges(struct nv_rs_kms_device *dev, const char *si
 static void kep_b1_dump_step(struct nv_rs_kms_device *dev, const char *site);
 static bool kep_super_service(struct nv_rs_kms_device *dev);
 
+/* gf119_disp_chan_intr(chan, en): enabling sets the channel's bit in 0x6100a0
+ * (the error/irq mask); disabling clears it in both 0x610090 and 0x6100a0.
+ * Core, base and cursor have chid.user 0, 1 and 13 respectively, equal to their
+ * chid.ctrl, so user == ctrl for all three channels. */
+static void kep_chan_intr_enable(struct nv_rs_kms_device *dev, u32 user)
+{
+	void __iomem *reg = dev->kep_bar0 + NV_KEP_INTR_ERR;
+
+	writel(readl(reg) | (1U << user), reg);
+}
+
+static void kep_chan_intr_disable(void __iomem *bar0, u32 user)
+{
+	u32 bit = 1U << user;
+	void __iomem *mask = bar0 + NV_KEP_INTR_MASK;
+	void __iomem *err = bar0 + NV_KEP_INTR_ERR;
+
+	writel(readl(mask) & ~bit, mask);
+	writel(readl(err) & ~bit, err);
+}
+
 /* Program a gf119/gk104 DMAC channel (core or base) exactly as
  * gf119_disp_core_init / gf119_disp_dmac_init (REA §B9.1.4). Both write the
  * pushbuffer target, the suspend PUT and 0x01000013, then poll bit 31 of the
@@ -5499,14 +5530,8 @@ static int kms_kepler_chan_init(struct nv_rs_kms_device *dev, u32 ctrl,
 	 * stopped, while a failure before this point must not be touched. */
 	dev->kep_chan_touched |= 1U << ctrl;
 
-	/* gf119_disp_chan_intr(chan, true): nvkm_disp_chan_init enables the
-	 * channel's error interrupt (0x6100a0 bit = chid.user) BEFORE calling
-	 * chan->func->init. core is ctrl/user 0, base is ctrl/user 1, so the
-	 * enable bit is 1<<ctrl. This latches a channel fault into the
-	 * 0x6101f0+chid*12 error block that kep_b1_dump_chan reads; without it
-	 * a fault may not be captured at all. */
-	writel(readl(dev->kep_bar0 + NV_KEP_INTR_ERR) | (1U << ctrl),
-	       dev->kep_bar0 + NV_KEP_INTR_ERR);
+	/* nvkm_disp_chan_init enables the channel interrupt before func->init. */
+	kep_chan_intr_enable(dev, ctrl);
 
 	writel(push, ch_ctrl + 0x04U);
 	writel(0x00010000U, ch_ctrl + 0x08U);
@@ -5537,6 +5562,7 @@ static int kms_kepler_chan_init(struct nv_rs_kms_device *dev, u32 ctrl,
 static bool kms_kepler_chan_fini(void __iomem *bar0, u32 ctrl, bool core)
 {
 	void __iomem *ch_ctrl = bar0 + NV_KEP_CH_CTRL + ctrl * 0x10U;
+	bool stopped = false;
 	u32 tries;
 
 	if (core)
@@ -5545,13 +5571,59 @@ static bool kms_kepler_chan_fini(void __iomem *bar0, u32 ctrl, bool core)
 		writel((readl(ch_ctrl) & ~0x00001010U) | 0x00001000U, ch_ctrl);
 	writel(readl(ch_ctrl) & ~0x00000003U, ch_ctrl);
 	for (tries = 0; tries < 2000U; tries++) {
-		if (!(readl(ch_ctrl) & (0x001e0000U | 0x80000000U)))
-			return true;
+		if (!(readl(ch_ctrl) & (0x001e0000U | 0x80000000U))) {
+			stopped = true;
+			break;
+		}
 		msleep(1);
 	}
-	pr_warn("nvidia_rs_modeset: Kepler B1 ch%u fini: %08x\n",
-		ctrl, readl(ch_ctrl));
-	return false;
+	if (!stopped)
+		pr_warn("nvidia_rs_modeset: Kepler B1 ch%u fini: %08x\n",
+			ctrl, readl(ch_ctrl));
+	/* nvkm_disp_chan_fini calls func->fini then func->intr(false). */
+	kep_chan_intr_disable(bar0, ctrl);
+	return stopped;
+}
+
+/* gf119_disp_pioc_init/fini (gf119.c): the cursor immediate channel has its
+ * own PIO state machine.  Activation is a full write of 1 to
+ * 0x610490 + ctrl*0x10 (0x610560 for cursor ctrl13), then status bits 17:16
+ * must read 01.  Deactivation clears bit 0 and waits for bits 17:16 to read 00.
+ * nvkm_disp_chan_init enables the channel interrupt before init and
+ * nvkm_disp_chan_fini disables it after fini. */
+static int kms_kepler_pioc_init(struct nv_rs_kms_device *dev, u32 ctrl, u32 user)
+{
+	void __iomem *ch_ctrl = dev->kep_bar0 + NV_KEP_CH_CTRL + ctrl * 0x10U;
+
+	dev->kep_chan_touched |= 1U << ctrl;
+	kep_chan_intr_enable(dev, user);
+	writel(0x00000001U, ch_ctrl);
+	if (!kep_reg_mask_wait(ch_ctrl, 0x00030000U, 0x00010000U)) {
+		pr_warn("nvidia_rs_modeset: Kepler B1 pioc ch%u init: %08x\n",
+			user, readl(ch_ctrl));
+		return -EBUSY;
+	}
+	if (kep_cursor_log)
+		pr_info("nvidia_rs_modeset: Kepler B1 pioc ch%u init: ctrl %#x\n",
+			user, readl(ch_ctrl));
+	return 0;
+}
+
+static bool kms_kepler_pioc_fini(void __iomem *bar0, u32 ctrl, u32 user)
+{
+	void __iomem *ch_ctrl = bar0 + NV_KEP_CH_CTRL + ctrl * 0x10U;
+	bool stopped;
+
+	writel(readl(ch_ctrl) & ~0x00000001U, ch_ctrl);
+	stopped = kep_reg_mask_wait(ch_ctrl, 0x00030000U, 0U);
+	if (!stopped)
+		pr_warn("nvidia_rs_modeset: Kepler B1 pioc ch%u fini: %08x\n",
+			user, readl(ch_ctrl));
+	else if (kep_cursor_log)
+		pr_info("nvidia_rs_modeset: Kepler B1 pioc ch%u fini: ctrl %#x\n",
+			user, readl(ch_ctrl));
+	kep_chan_intr_disable(bar0, user);
+	return stopped;
 }
 
 /* Stop only the channels B1 actually programmed.  A confirmed channel clears
@@ -5564,6 +5636,13 @@ static bool kms_kepler_stop_channels(void __iomem *bar0, u32 *touched)
 		return true;
 	if (!bar0)
 		return false;
+	if (*touched & NV_KEP_CHAN_CURSOR) {
+		if (kms_kepler_pioc_fini(bar0, NV_KEP_CURSOR_CHAN_CTRL,
+					 NV_KEP_CURSOR_CHAN_USER))
+			*touched &= ~NV_KEP_CHAN_CURSOR;
+		else
+			ok = false;
+	}
 	if (*touched & NV_KEP_CHAN_CORE) {
 		if (kms_kepler_chan_fini(bar0, 0U, true))
 			*touched &= ~NV_KEP_CHAN_CORE;
@@ -6289,21 +6368,39 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	rc = kms_kepler_chan_init(dev, 1U, dev->kep_base_pb[0].dma_addr, false);
 	if (rc != 0)
 		goto fail;
+	/* gf119_disp_pioc_init for head0 cursor: ctrl/user 13, activating the
+	 * PIO channel behind the CursorImm user window at BAR0 0x64d000. */
+	rc = kms_kepler_pioc_init(dev, NV_KEP_CURSOR_CHAN_CTRL,
+				  NV_KEP_CURSOR_CHAN_USER);
+	if (rc != 0)
+		goto fail;
+	if (kep_cursor_log)
+		pr_info("nvidia_rs_modeset: Kepler B1 head0 CursorImm PIO ready: ctrl %#x free %u\n",
+			readl(dev->kep_bar0 + NV_KEP_CH_CTRL +
+			      NV_KEP_CURSOR_CHAN_CTRL * 0x10U),
+			readl(dev->kep_bar0 + NV_KEP_CURSOR_IMM_BASE +
+			      NV_KEP_CURSOR_IMM_FREE) & 0x3fU);
 
-	pr_info("nvidia_rs_modeset: Kepler B1 channels up: ch0 ctl %#x put/get %#x/%#x, ch1 ctl %#x put/get %#x/%#x\n",
+	pr_info("nvidia_rs_modeset: Kepler B1 channels up: ch0 ctl %#x put/get %#x/%#x, ch1 ctl %#x put/get %#x/%#x, ch13 ctl %#x free %u\n",
 		readl(dev->kep_bar0 + NV_KEP_CH_CTRL),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 4U),
 		readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U),
-		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1004U));
+		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1004U),
+		readl(dev->kep_bar0 + NV_KEP_CH_CTRL +
+		      NV_KEP_CURSOR_CHAN_CTRL * 0x10U),
+		readl(dev->kep_bar0 + NV_KEP_CURSOR_IMM_BASE +
+		      NV_KEP_CURSOR_IMM_FREE) & 0x3fU);
 
 	dev->kep_b1_ready = true;
-	pr_info("nvidia_rs_modeset: Kepler B1 ready (inst %#llx, SOR%u head%u proto %u clock %#x, ch ctl %#x/%#x)\n",
+	pr_info("nvidia_rs_modeset: Kepler B1 ready (inst %#llx, SOR%u head%u proto %u clock %#x, ch ctl %#x/%#x curs ctl %#x)\n",
 		(unsigned long long)dev->kep_inst_vram, dev->kep_sor,
 		dev->kep_sor_head, dev->kep_sor_proto, dev->kep_sor_clock,
 		readl(dev->kep_bar0 + NV_KEP_CH_CTRL),
-		readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U));
+		readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U),
+		readl(dev->kep_bar0 + NV_KEP_CH_CTRL +
+		      NV_KEP_CURSOR_CHAN_CTRL * 0x10U));
 
 	/* kep_restore_globals: run-14's b1-init diff showed the unbind clearing
 	 * 0x610058 (healthy 0x01000000), 0x610074 (0x2) and 0x6101e0 (0x200).
@@ -12860,8 +12957,34 @@ static int kms_validate_mode(struct nv_rs_kms_device *dev, u32 dpy_id,
 	return rc;
 }
 
+/* Wait up to 100 ms (curs507a_space -> nvif_msec 100) for the CursorImm PIO
+ * channel's FREE_COUNT to reach free_min.  CursorImm writes are posted through
+ * the PIO channel; point and update each wait separately in nouveau. */
+static bool kms_kepler_cursor_imm_wait_free(void __iomem *cur_ctrl,
+					    u32 free_min, u32 *free_out)
+{
+	ktime_t deadline = ktime_add_us(ktime_get(), 100000ULL);
+	u32 reads = 0;
+	u32 free_cnt;
+
+	for (;;) {
+		free_cnt = readl(cur_ctrl + NV_KEP_CURSOR_IMM_FREE) & 0x3fU;
+		if (free_cnt >= free_min)
+			break;
+		if (ktime_after(ktime_get(), deadline))
+			break;
+		if (reads++ < 200U)
+			udelay(1);
+		else
+			msleep(1);
+	}
+	*free_out = free_cnt;
+	return free_cnt >= free_min;
+}
+
 /* Write CursorImm PIO hotspot coordinates and trigger immediate update (no Core/Window push).
- * Kepler (cl917a): kep_bar0 + 0x51000 + head*0x1000, Free>=4, point +0x84, update +0x80.
+ * Kepler (cl917a): kep_bar0 + 0x4d000 + head*0x1000 (user 13 + head),
+ * Free>=4 before point +0x84 and again before update +0x80 (curs507a).
  * Pre-Kepler (cl507a/c37a/etc): disp_bar0 + 0x58000 + head*stride, Free>=2, point +0x208,
  * update +0x200.  Stock divergence SD-108: the Kepler CursorImm window lives at a different
  * BAR0 offset and uses different register offsets than the pre-Kepler path. */
@@ -12871,6 +12994,9 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 	void __iomem *cur_ctrl;
 	u32 pos = (((u32)y & 0xffffU) << 16) | ((u32)x & 0xffffU);
 	u32 free_min, point_off, update_off, free_cnt = 0;
+	u32 free0 = 0, free_p = 0, free_u = 0;
+	u32 point_rb = 0, update_rb = 0;
+	bool point_ok = false, update_ok = false;
 	int tries;
 
 	if (kepler) {
@@ -12881,6 +13007,26 @@ static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x
 		free_min = NV_KEP_CURSOR_IMM_FREE_MIN;
 		point_off = NV_KEP_CURSOR_IMM_POINT_OUT;
 		update_off = NV_KEP_CURSOR_IMM_UPDATE;
+		free0 = readl(cur_ctrl + NV_KEP_CURSOR_IMM_FREE) & 0x3fU;
+		point_ok = kms_kepler_cursor_imm_wait_free(cur_ctrl, free_min,
+							    &free_p);
+		if (point_ok) {
+			writel(pos, cur_ctrl + point_off);
+			point_rb = readl(cur_ctrl + point_off);
+			update_ok = kms_kepler_cursor_imm_wait_free(cur_ctrl,
+								     free_min,
+								     &free_u);
+		}
+		if (update_ok) {
+			writel(0U, cur_ctrl + update_off);
+			update_rb = readl(cur_ctrl + update_off);
+		}
+		if (kep_cursor_log)
+			pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor imm move: pos %d,%d free %u/%u/%u point %#x update %#x ok %u/%u\n",
+				head, x, y, free0, free_p, free_u,
+				point_rb, update_rb,
+				point_ok ? 1U : 0U, update_ok ? 1U : 0U);
+		return;
 	} else {
 		if (!dev->disp_bar0)
 			return;
@@ -13893,13 +14039,15 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		u32 imm = NV_KEP_CURSOR_IMM_BASE +
 			  head * NV_KEP_CURSOR_IMM_STRIDE;
 
-		pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor program: ctrl %#x off %#x ctxdma %#x at %d,%d, hw ctrl %#x off %#x dma %#x imm free %u\n",
+		pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor program: ctrl %#x off %#x ctxdma %#x at %d,%d, hw ctrl %#x off %#x dma %#x imm free %u pioc ctrl %#x\n",
 			head, cursor_ctrl, cursor_off, cursor_ctxdma,
 			commit->cursor_x, commit->cursor_y,
 			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_CURSOR_CTRL),
 			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_OFFSETS_CURSOR),
 			readl(dev->kep_bar0 + ubase + NV_KEP_HEAD_CTX_DMAS_CURSOR),
-			readl(dev->kep_bar0 + imm + NV_KEP_CURSOR_IMM_FREE) & 0x3fU);
+			readl(dev->kep_bar0 + imm + NV_KEP_CURSOR_IMM_FREE) & 0x3fU,
+			readl(dev->kep_bar0 + NV_KEP_CH_CTRL +
+			      NV_KEP_CURSOR_CHAN_CTRL * 0x10U));
 		dev->kep_cursor_log_ctrl = cursor_ctrl;
 		dev->kep_cursor_log_off = cursor_off;
 		dev->kep_cursor_log_ctxdma = cursor_ctxdma;
@@ -13926,10 +14074,14 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		u32 cuser = NV_KEP_CH_USER;
 		u32 buser = NV_KEP_CH_USER + 0x1000U;
 
-		pr_info("nvidia_rs_modeset: Kepler B1 head%u landed: ch %#x/%#x put/get %#x/%#x %#x/%#x, sor %#x/%#x, or %#x, ctrl %#x, pclk %#x, raster %#x, size %#x, params %#x, bounds %#x, base size %#x params %#x storage %#x offset %#x, ctxdma base %#x head %#x, dp %#x state %#x\n",
+		pr_info("nvidia_rs_modeset: Kepler B1 head%u landed: ch %#x/%#x curs ctl %#x free %u put/get %#x/%#x %#x/%#x, sor %#x/%#x, or %#x, ctrl %#x, pclk %#x, raster %#x, size %#x, params %#x, bounds %#x, base size %#x params %#x storage %#x offset %#x, ctxdma base %#x head %#x, dp %#x state %#x\n",
 			head,
 			readl(dev->kep_bar0 + NV_KEP_CH_CTRL),
 			readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U),
+			readl(dev->kep_bar0 + NV_KEP_CH_CTRL +
+			      NV_KEP_CURSOR_CHAN_CTRL * 0x10U),
+			readl(dev->kep_bar0 + NV_KEP_CURSOR_IMM_BASE +
+			      NV_KEP_CURSOR_IMM_FREE) & 0x3fU,
 			readl(dev->kep_bar0 + cuser),
 			readl(dev->kep_bar0 + cuser + 4U),
 			readl(dev->kep_bar0 + buser),
@@ -14610,7 +14762,7 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 
 	mutex_lock(&nv_rs_kms_lock);
 	hs = &dev->heads[head];
-	/* Kepler B1: CursorImm lives at kep_bar0+0x51000, no separate RM
+	/* Kepler B1: CursorImm lives at kep_bar0+0x4d000, no separate RM
 	 * cursor channel or disp_bar0.  Head must be submitted/done. */
 	if (kepler) {
 		if (!dev->kep_b1_ready || !dev->kep_bar0 ||
@@ -14625,9 +14777,6 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 		return -EINVAL;
 	}
 	kms_hw_cursor_imm_move(dev, head, x, y);
-	if (kepler && kep_cursor_log)
-		pr_info("nvidia_rs_modeset: Kepler B1 head%u cursor move: %d,%d\n",
-			head, x, y);
 	mutex_unlock(&nv_rs_kms_lock);
 	return 0;
 }
@@ -17178,7 +17327,7 @@ static long nv_rs_modeset_move_cursor(struct nv_rs_modeset_file *f,
 		return -EOPNOTSUPP;
 	}
 	mutex_lock(&nv_rs_kms_lock);
-	/* Kepler B1: CursorImm at kep_bar0+0x51000, no disp_bar0 or RM cursor channel.
+	/* Kepler B1: CursorImm at kep_bar0+0x4d000, no disp_bar0 or RM cursor channel.
 	 * Pre-Kepler: disp_bar0+0x58000 with RM-allocated cursor channel. */
 	if (kms_dev->caps.disp_class == 0x9170U) {
 		if (kms_dev->kep_b1_ready && kms_dev->kep_bar0 &&
