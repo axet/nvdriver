@@ -8122,7 +8122,9 @@ static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
 		kms_bar1_restore_cursor_del_locked(dev, entry);
-		list_del(&entry->link);
+		/* kms_retain_vidmem_entry() takes ownership through list_del_init();
+		 * a bare list_del() would leave LIST_POISON in the node it reinitializes. */
+		list_del_init(&entry->link);
 		if (entry->mem.is_vidmem &&
 		    dev->caps.disp_class == 0x9170U && !kep_quiesced) {
 			kms_retain_vidmem_entry(dev, entry);
