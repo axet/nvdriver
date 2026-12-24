@@ -45,7 +45,7 @@ typedef uint64_t u64;
 struct drm_format_info { unsigned int num_planes, hsub, vsub; };
 struct drm_mode_fb_cmd2 { u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4]; u64 modifier[4]; };
 struct drm_gem_object { u64 size; int refs; };
-struct drm_framebuffer { u32 width, height, pitches[4]; struct drm_gem_object *obj[4]; };
+struct drm_framebuffer { u32 width, height, pitches[4], offsets[4]; struct drm_gem_object *obj[4]; u64 modifier; };
 struct list_head { struct list_head *next, *prev; };
 struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
@@ -167,10 +167,10 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch) {
         },
     };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
-    struct scatterlist sgl[2] = { { .len = 4096ULL }, { .len = 16384ULL } };
+    struct scatterlist sgl[2] = { { .len = 4096ULL }, { .len = 64ULL * 1024ULL * 1024ULL } };
     struct sg_table sgt = { .nents = 2U, .sgl = sgl };
     struct nv_rs_gem_object buf = {
-        .base.size = 16384ULL,
+        .base.size = 64ULL * 1024ULL * 1024ULL,
         .kind = NV_RS_GEM_DMABUF,
         .import_sgt = &sgt,
     };
