@@ -258,6 +258,11 @@ struct nv_rs_kms_head_commit {
 	s32 cursor_y;
 	u32 cursor_w;
 	u32 cursor_h;
+	u32 cursor_pitch;     /* Cursor framebuffer pitch in bytes (packed = w * 4) */
+	u32 cursor_format;    /* DRM_FORMAT_* fourcc (ARGB8888 only on Kepler) */
+	u32 cursor_offset;    /* Cursor framebuffer offset within the GEM object */
+	u32 cursor_blend;     /* DRM_MODE_BLEND_* (PREMULTI or COVERAGE) */
+	u64 cursor_modifier;  /* DRM_FORMAT_MOD_* (LINEAR or INVALID on Kepler) */
 	u8  audio_eld[NV_RS_KMS_ELD_MAX_BYTES];
 	u8  audio_eld_len;
 	u8  audio_max_freq;

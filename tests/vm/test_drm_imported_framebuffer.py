@@ -192,10 +192,10 @@ static void check_unscannable_bl_dmabuf(u32 width, u32 height, u32 pitch, u32 of
         },
     };
     struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
-    struct scatterlist sgl[2] = { { .len = 4096ULL }, { .len = 16384ULL } };
+    struct scatterlist sgl[2] = { { .len = 4096ULL }, { .len = 64ULL * 1024ULL * 1024ULL } };
     struct sg_table sgt = { .nents = 2U, .sgl = sgl };
     struct nv_rs_gem_object buf = {
-        .base.size = 16384ULL,
+        .base.size = 64ULL * 1024ULL * 1024ULL,
         .kind = NV_RS_GEM_DMABUF,
         .import_sgt = &sgt,
     };

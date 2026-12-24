@@ -60,6 +60,9 @@ typedef uint64_t u64;
 #define GFP_KERNEL 0
 #define kzalloc(size, flags) ((void)(flags), calloc(1, size))
 #define kfree free
+#define pr_info_ratelimited(...) ((void)0)
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 
 struct nv_rs_kms_head_commit {
     u32 fb_width;
@@ -77,10 +80,11 @@ enum drm_plane_type {
 };
 
 #define DRM_PLANE_NO_SCALING (1 << 16)
+#define DRM_FORMAT_MOD_LINEAR 0ULL
 
 struct drm_format_info { unsigned int num_planes, hsub, vsub, cpp; };
 struct drm_mode_fb_cmd2 {
-    u32 width, height, flags, handles[4], pitches[4], offsets[4];
+    u32 width, height, pixel_format, flags, handles[4], pitches[4], offsets[4];
     u64 modifier[4];
 };
 struct drm_gem_object { u64 size; int refs; };
@@ -98,6 +102,8 @@ enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERM
 struct nv_rs_kms_device { int dummy; };
 struct nv_rs_kms_memory {
     u8 block_linear;
+    u8 is_vidmem;
+    u8 no_scanout;
     u8 has_surface_params;
     u32 surface_layout;
     u32 log2_gobs_per_block_y;
@@ -105,17 +111,24 @@ struct nv_rs_kms_memory {
 };
 #include "nv_rs_surface_valid.h"
 #define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
+struct list_head { struct list_head *next, *prev; };
 struct nv_rs_gem_object {
     struct drm_gem_object base;
     enum nv_rs_gem_kind kind;
+    struct nv_rs_kms_device *nv_dev;
+    bool kms_disowned;
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *import_sgt;
 };
 struct nv_rs_drm_fb {
     struct drm_framebuffer base;
     struct nv_rs_gem_object *nv_gem;
+    u64 plane_modifiers[4];
     bool has_modifier;
     bool has_unscannable_import;
+    bool retained;
+    u32 retained_mask;
+    struct list_head retained_link;
 };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
@@ -123,6 +136,7 @@ struct nv_rs_drm_device {
     struct {
         uint8_t display_present;
         u32 window_channel_class;
+        u32 disp_class;
         u8 generic_page_kind;
         u8 page_kind_generation;
         u8 sector_layout;
@@ -952,6 +966,9 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
+                extract_function(drm_src, "static bool nv_rs_pitch_aligned_64b("),
+                extract_function(drm_src, "static int nv_rs_fb_validate_gem_kms("),
+                extract_function(drm_src, "static int nv_rs_fb_plane_size("),
                 extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),
