@@ -1281,6 +1281,10 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_PCLK_CFG_CUSTOM         0x00200000U
 #define NV_KEP_PRESENT_NON_TEARING     0x00000010U  /* NON_TEARING, interval 1 */
 #define NV_KEP_PRESENT_IMMEDIATE       0x00000100U  /* IMMEDIATE, interval 0 */
+/* base507c_image_clr parks the window with BEGIN_MODE=NON_TEARING and
+ * MIN_PRESENT_INTERVAL=0 before clearing SET_CONTEXT_DMA_ISO, so the interlocked
+ * UPDATE sees a quiescent present state instead of the enable's interval. */
+#define NV_KEP_PRESENT_NON_TEARING_I0  0x00000000U
 #define NV_KEP_OR_DEPTH_BPP_24_444     0x00000005U
 #define NV_KEP_BASE_FORMAT_A8R8G8B8    0x000000cfU
 #define NV_KEP_BASE_FORMAT_A2B10G10R10 0x000000d1U
@@ -1749,6 +1753,12 @@ struct nv_rs_kms_device {
 	bool kep_head_submitted[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_done[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_logged[NV_RS_KMS_MAX_HEADS];
+	/* A disable batch for this head is queued but not yet confirmed. While
+	 * set, further disable submissions must not append another batch onto a
+	 * channel that has not drained the first one; a retry instead checks
+	 * whether the queued batch has completed via its notifier slot. */
+	bool kep_head_disable_pending[NV_RS_KMS_MAX_HEADS];
+	u32 kep_head_disable_sync_off[NV_RS_KMS_MAX_HEADS];
 	u32 kep_chan_touched;
 	struct nv_rs_kms_kepler_quarantine *kep_q_slot;
 	bool kep_commit_warned;
@@ -5739,6 +5749,8 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 		dev->kep_head_submitted[h] = false;
 		dev->kep_head_done[h] = false;
 		dev->kep_head_logged[h] = false;
+		dev->kep_head_disable_pending[h] = false;
+		dev->kep_head_disable_sync_off[h] = 0;
 	}
 
 	if (!q.chan_touched && !q.bus_master_on && !q.bar0 && !q.aux &&
@@ -9716,21 +9728,29 @@ static bool kep_b1_wait_apply(struct nv_rs_kms_device *dev, u32 head, u32 or_val
 	return false;
 }
 
-/* Disable detach is confirmed when the active head no longer references the
- * Core surface context and the Base channel cleared its image context. */
-static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head,
-			       u32 sync_off)
+/* Disable detach is confirmed when the submission's completion notifier fired
+ * and the active head no longer references the Core surface context while the
+ * Base channel cleared its image context. */
+static bool kep_b1_detach_applied(struct nv_rs_kms_device *dev, u32 head,
+				  u32 sync_off)
 {
 	u32 hm = NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head);
 	u32 bm = NV_KEP_CH_USER + 0x1000U;
+
+	return kep_b1_sync_done(dev, sync_off) &&
+	       readl(dev->kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS) == 0U &&
+	       readl(dev->kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS) == 0U;
+}
+
+static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head,
+			       u32 sync_off)
+{
 	u32 i;
 
 	for (i = 0; i < 1000U; i++) {
 		if (kep_super_ack)
 			(void)kep_super_service(dev);
-		if (kep_b1_sync_done(dev, sync_off) &&
-		    readl(dev->kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS) == 0U &&
-		    readl(dev->kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS) == 0U) {
+		if (kep_b1_detach_applied(dev, head, sync_off)) {
 			kep_b1_sync_release(dev, sync_off);
 			return true;
 		}
@@ -9739,6 +9759,28 @@ static bool kep_b1_wait_detach(struct nv_rs_kms_device *dev, u32 head,
 	if (kep_b1_sync_done(dev, sync_off))
 		kep_b1_sync_release(dev, sync_off);
 	return false;
+}
+
+/* Adopt a queued disable whose completion landed after its wait timed out.
+ * Returns false while the submission is still outstanding. */
+static bool kep_b1_finish_pending_disable(struct nv_rs_kms_device *dev, u32 head)
+{
+	u32 sync_off;
+
+	if (!dev->kep_head_disable_pending[head])
+		return false;
+	sync_off = dev->kep_head_disable_sync_off[head];
+	if (!kep_b1_detach_applied(dev, head, sync_off))
+		return false;
+	dev->kep_sync_busy = 0;
+	dev->kep_head_submitted[head] = false;
+	dev->kep_head_done[head] = false;
+	dev->kep_head_logged[head] = false;
+	dev->kep_head_disable_pending[head] = false;
+	dev->kep_head_disable_sync_off[head] = 0;
+	pr_info("nvidia_rs_modeset: Kepler B1 head%u disable confirmed on retry\n",
+		head);
+	return true;
 }
 
 /* One head-0 window (arm = applied, asy = pushed), same dump either way so the
@@ -13081,6 +13123,15 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		bool base_ok, core_ok, detach_ok;
 		u32 sync_off;
 
+		/* A disable batch for this head is already queued and unconfirmed.
+		 * Appending another would pile commands onto a channel that has not
+		 * drained the first (run-114 pinned Core GET at the OLUT method
+		 * while PUT ran ahead on each retry).  Do not resubmit; only adopt
+		 * the queued batch as confirmed once its notifier and both context
+		 * clears have landed, so a late completion still resolves. */
+		if (dev->kep_head_disable_pending[head] &&
+		    !kep_b1_finish_pending_disable(dev, head))
+			return -EBUSY;
 		if (!dev->kep_head_submitted[head] && !dev->kep_head_done[head])
 			return 0;
 		/* Reserve both rings before appending either batch: a Base-space
@@ -13100,8 +13151,16 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 				head);
 			return -EBUSY;
 		}
+		/* nv50_head_flush_clr order is olut -> core -> curs, then the SOR
+		 * detach (nv50_sor_atomic_disable).  head907d_olut_clr disables
+		 * HEAD_SET_OUTPUT_LUT_LO before head907d_core_clr clears
+		 * HEAD_SET_CONTEXT_DMAS_ISO; our previous core-first order cleared
+		 * the head context while the OLUT/cursor were still live, which the
+		 * EVO supervisor rejects (run-114 base UPDATE INVALID_STATE). */
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				NV_KEP_CORE_SOR_SET_CTRL(dev->kep_sor), 0U);
+				hbase + NV_KEP_HEAD_LUT_LO, 0U);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_CTX_DMAS, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
@@ -13109,11 +13168,15 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_CURSOR_DMA, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_LO, 0U);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
+				NV_KEP_CORE_SOR_SET_CTRL(dev->kep_sor), 0U);
 
-		/* base507c_image_clr + base507c_update, kicked first. */
+		/* base507c_image_clr + base507c_update, kicked first. image_clr
+		 * parks SET_PRESENT_CONTROL (NON_TEARING, interval 0) before
+		 * clearing SET_CONTEXT_DMA_ISO so the interlocked UPDATE sees a
+		 * quiescent present state. */
+		nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
+				NV_KEP_BASE_PRESENT_CONTROL,
+				NV_KEP_PRESENT_NON_TEARING_I0);
 		nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
 				NV_KEP_BASE_CTX_DMAS, 0U);
 		nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
@@ -13131,6 +13194,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				NV_KEP_CORE_SET_NOTIFIER_CONTROL, 0U);
 		nvdisp_pb_kickoff(core_ctrl, dev->kep_core_put);
+		/* Both batches are now queued and kicked; mark the disable pending
+		 * so a retry cannot append a second batch before this one is
+		 * confirmed (or the device is quarantined). */
+		dev->kep_head_disable_pending[head] = true;
+		dev->kep_head_disable_sync_off[head] = sync_off;
 		base_ok = kep_b1_wait_idle_disc(dev, 1U, "disable wait_idle base",
 						base_pb, dev->kep_base_put[0]);
 		core_ok = kep_b1_wait_idle_disc(dev, 0U, "disable wait_idle core",
@@ -13154,13 +13222,20 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		dev->kep_head_submitted[head] = false;
 		dev->kep_head_done[head] = false;
 		dev->kep_head_logged[head] = false;
+		dev->kep_head_disable_pending[head] = false;
+		dev->kep_head_disable_sync_off[head] = 0;
 		return 0;
 	}
 
 	/* One failed/ambiguous apply leaves the previous submission pending:
 	 * do not overwrite the busy asy window with another enable until a
-	 * disable has resolved and confirmed the channel state. */
-	if (dev->kep_head_submitted[head] && !dev->kep_head_done[head])
+	 * disable has resolved and confirmed the channel state. A queued-but-
+	 * unconfirmed disable batch likewise must not be overwritten by an
+	 * enable, but first adopt it if its completion has since landed. */
+	if (dev->kep_head_disable_pending[head])
+		(void)kep_b1_finish_pending_disable(dev, head);
+	if ((dev->kep_head_submitted[head] && !dev->kep_head_done[head]) ||
+	    dev->kep_head_disable_pending[head])
 		return -EBUSY;
 
 	if (!commit->primary_mem || !commit->primary_mem->is_vidmem ||

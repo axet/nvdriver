@@ -4441,8 +4441,10 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	struct drm_plane_state *new_state = drm_atomic_get_new_plane_state(state, plane);
 	struct drm_crtc_state *crtc_state;
 
-	if (!new_state->crtc || !new_state->fb)
+	if (!new_state->crtc || !new_state->fb) {
+		new_state->visible = false;
 		return 0;
+	}
 	if (to_nv_fb(new_state->fb)->has_unscannable_import)
 		return -EINVAL;
 	/* A commit takes the cursor image from NVKMS memory only and would show no cursor for an import. Stock refuses
@@ -4825,6 +4827,22 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
+		if (nv_dev->caps.disp_class == 0x9170U) {
+			struct drm_plane_state *ps = NULL;
+
+			if (crtc->primary)
+				ps = drm_atomic_get_new_plane_state(state, crtc->primary);
+			if (!ps && crtc->primary)
+				ps = crtc->primary->state;
+			/* Kepler B1 cannot program an enabled head without
+			 * primary scanout memory (kms_kepler_b1_commit_head()
+			 * rejects a missing primary_mem). Returning -EINVAL
+			 * lets drm_framebuffer_remove()/atomic_remove_fb()
+			 * retry with the CRTC disabled instead of failing in
+			 * atomic_flush after the primary fb was detached. */
+			if (!ps || !ps->fb || ps->crtc != crtc || !ps->visible)
+				return -EINVAL;
+		}
 		{
 			struct drm_plane *planes[2] = { crtc->primary, crtc->cursor };
 			unsigned int pi;
@@ -4937,8 +4955,7 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	int rc;
 
 	(void)state;
-	/* Detach scanout window and wait for Core UPDATE completion before
-	 * disabling vblank so atomic_flush never signals completion while scanout runs. */
+	/* Detach the scanout window and wait for Core UPDATE completion. */
 	mutex_lock(&nv_crtc->cursor_lock);
 	rc = kms ? 0 : -ENODEV;
 	if (kms) {
@@ -4961,15 +4978,21 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 		WRITE_ONCE(nv_crtc->hw_cursor_fb_id, 0);
 	mutex_unlock(&nv_crtc->cursor_lock);
 	if (rc != 0) {
-		/* Disable not confirmed: keep cursor/event state and retained
-		 * framebuffers, and retain the active/ambiguous plane FBs. */
+		/* Disable not confirmed: the hardware may still select these
+		 * surfaces, so keep the retained framebuffer references and the
+		 * cursor cache.  The DRM bookkeeping below still runs. */
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
 
 		nv_rs_drm_retained_planes(nv_dev, nv_crtc, ps, cs, false);
-		return;
+	} else {
+		nv_rs_drm_retained_planes(nv_dev, nv_crtc, NULL, NULL, true);
 	}
-	nv_rs_drm_retained_planes(nv_dev, nv_crtc, NULL, NULL, true);
+	/* drm_atomic_helper_commit_crtc_disable() re-acquires vblank right after
+	 * this hook and WARNs ("driver forgot to call drm_crtc_vblank_off()")
+	 * unless it was released, and commit_hw_done() WARNs unless the pending
+	 * event was consumed.  Both therefore run even when the hardware disable
+	 * was not confirmed; only the framebuffer retention is conditional. */
 	drm_crtc_vblank_off(crtc);
 	if (crtc->state && !crtc->state->active && crtc->state->event) {
 		unsigned long flags;

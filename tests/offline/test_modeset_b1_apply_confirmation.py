@@ -47,11 +47,13 @@ typedef char __iomem;
 #define NV_KEP_CORE_HEAD_BASE(head) (0x400U + (head) * 0x300U)
 #define NV_KEP_HEAD_OR 0x004U
 #define NV_KEP_HEAD_CONTROL 0x008U
+#define NV_KEP_HEAD_CTX_DMAS 0x074U
 #define NV_KEP_BASE_SURF_OFFSET0 0x400U
 #define NV_KEP_BASE_SURF_OFFSET1 0x404U
 #define NV_KEP_BASE_SURF_SIZE 0x408U
 #define NV_KEP_BASE_SURF_STORAGE 0x40cU
 #define NV_KEP_BASE_SURF_PARAMS 0x410U
+#define NV_KEP_BASE_CTX_DMAS 0x0c0U
 #define NV_KEP_RGPOS_V(head) (0x00016340U + (head) * 0x800U)
 #define NV_KEP_RGPOS_H(head) (0x00016344U + (head) * 0x800U)
 #define NV_KEP_CORE_NOTIFIER_DONE 0x00000001U
@@ -64,6 +66,9 @@ struct nv_rs_kms_device {
     u32 kep_sync_busy;
     bool kep_head_submitted[4];
     bool kep_head_done[4];
+    bool kep_head_logged[4];
+    bool kep_head_disable_pending[4];
+    u32 kep_head_disable_sync_off[4];
 };
 
 static char bar[0x100000];
@@ -83,6 +88,8 @@ __include_release__
 __include_done__
 __include_applied__
 __include_wait__
+__include_detach_applied__
+__include_finish_pending__
 
 static struct nv_rs_kms_device dev;
 
@@ -107,6 +114,8 @@ int main(void)
     const u32 or_val = 0x150U, ctrl = 0x31ec6000U;
     const u32 surf_off = 0x1010U, surf_size = 0x05a005a0U;
     const u32 storage = 0x01000400U, param = 0xcf00U;
+    u32 hm = NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(0);
+    u32 bm = NV_KEP_CH_USER + 0x1000U;
 
     dev.kep_bar0 = (__iomem *)bar;
     dev.kep_sync_va = (__iomem *)syncbar;
@@ -149,6 +158,42 @@ int main(void)
     assert(kep_b1_sync_prepare(&dev, &off1) == -EBUSY);
     assert(dev.kep_head_submitted[0] && !dev.kep_head_done[0]);
 
+    /* Pending disable retry: unconfirmed against the completion notifier or
+     * either context DMA stays pending and untouched; detach confirmation
+     * adopts it and clears stale submission/sync state. */
+    dev.kep_head_submitted[0] = true;
+    dev.kep_head_done[0] = false;
+    dev.kep_head_logged[0] = true;
+    dev.kep_head_disable_pending[0] = true;
+    dev.kep_head_disable_sync_off[0] = NV_KEP_SYNC_SLOT_STRIDE;
+    dev.kep_sync_busy = 0x5U;
+    writel(0U, dev.kep_sync_va + NV_KEP_SYNC_SLOT_STRIDE);
+    writel(1U, dev.kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS);
+    writel(0U, dev.kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS);
+    assert(!kep_b1_finish_pending_disable(&dev, 0));
+    assert(dev.kep_head_disable_pending[0]);
+    assert(dev.kep_sync_busy == 0x5U);
+
+    writel(NV_KEP_CORE_NOTIFIER_DONE, dev.kep_sync_va + NV_KEP_SYNC_SLOT_STRIDE);
+    assert(!kep_b1_finish_pending_disable(&dev, 0));
+    assert(dev.kep_head_disable_pending[0]);
+
+    writel(0U, dev.kep_bar0 + hm + NV_KEP_HEAD_CTX_DMAS);
+    writel(1U, dev.kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS);
+    assert(!kep_b1_finish_pending_disable(&dev, 0));
+    assert(dev.kep_head_submitted[0] && !dev.kep_head_done[0]);
+    assert(dev.kep_head_logged[0]);
+    assert(dev.kep_head_disable_sync_off[0] == NV_KEP_SYNC_SLOT_STRIDE);
+
+    writel(0U, dev.kep_bar0 + bm + NV_KEP_BASE_CTX_DMAS);
+    assert(kep_b1_finish_pending_disable(&dev, 0));
+    assert(!dev.kep_head_disable_pending[0]);
+    assert(dev.kep_head_disable_sync_off[0] == 0U);
+    assert(!dev.kep_head_submitted[0] && !dev.kep_head_done[0] &&
+           !dev.kep_head_logged[0]);
+    assert(dev.kep_sync_busy == 0U);
+    assert(!kep_b1_finish_pending_disable(&dev, 0));
+
     puts("ok");
     return 0;
 }
@@ -164,11 +209,14 @@ class TestB1ApplyConfirmation(unittest.TestCase):
             extract_function(source, "static bool kep_b1_sync_done("),
             extract_function(source, "static bool kep_b1_head_applied("),
             extract_function(source, "static bool kep_b1_wait_apply("),
+            extract_function(source, "static bool kep_b1_detach_applied("),
+            extract_function(source, "static bool kep_b1_finish_pending_disable("),
         ]
         code = HARNESS
         for token, part in zip([
             "__include_prepare__", "__include_release__", "__include_done__",
             "__include_applied__", "__include_wait__",
+            "__include_detach_applied__", "__include_finish_pending__",
         ], parts):
             code = code.replace(token, part)
         with tempfile.TemporaryDirectory() as d:

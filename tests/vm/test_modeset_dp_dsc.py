@@ -2085,6 +2085,59 @@ int main(void) {
     mock_new_ps = &ps10;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     assert(mock_validate_calls == 1U && mock_validate_last_fmt == 0x30335258U);
+
+    /* Kepler (disp_class 0x9170): an active CRTC requires a visible primary
+     * plane attached to it, so drm_framebuffer_remove() gets -EINVAL and
+     * retries with the CRTC disabled instead of failing in atomic_flush. */
+    mock_validate_rc = 0;
+    mock_old_ps = &ps8;
+    mock_new_ps = &ps8;
+    st.needs_modeset = false;
+    mock_nv_dev.caps.disp_class = 0x9170U;
+    crtc.primary = &prim;
+    prim.state = &ps8;
+    ps8.fb = &fb8;
+    ps8.crtc = &crtc;
+    ps8.visible = true;
+    mock_validate_calls = 0U;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    assert(mock_validate_calls == 0U);
+
+    /* Missing primary plane. */
+    crtc.primary = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    crtc.primary = &prim;
+
+    /* Detached primary framebuffer. */
+    ps8.fb = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.fb = &fb8;
+
+    /* Primary plane not attached to this CRTC. */
+    ps8.crtc = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.crtc = &crtc;
+
+    /* Invisible primary plane. */
+    ps8.visible = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    ps8.visible = true;
+
+    /* No plane state in this commit: fall back to primary->state. */
+    mock_new_ps = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    prim.state = NULL;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+    prim.state = &ps8;
+    mock_new_ps = &ps8;
+
+    /* Disable retry pass (enable=false, primary fb already removed) passes. */
+    crtc.primary = NULL;
+    st.enable = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+    st.enable = true;
+    st.active = false;
+    assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
     return 0;
 }
 """
@@ -5813,8 +5866,9 @@ struct nv_rs_kms_device {{
     bool removing;
     bool rm_disp_ready, connector_probe_ok, has_physical_connectors, hw_channels_ready;
     bool dp_manual_enabled;
+    bool kep_b1_ready, kep_commit_warned;
     u32 ca_boot_dpy, ca_boot_head, ca_boot_sor, num_heads;
-    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors; bool is_gsp_rm; }} caps;
+    struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, max_sors, disp_class; bool is_gsp_rm; }} caps;
     void __iomem *disp_bar0;
     struct nv_rs_modeset_dma_buf core_pb, win_pb[NV_RS_KMS_MAX_HEADS];
     u32 core_put, win_put[NV_RS_KMS_MAX_HEADS];
@@ -5991,6 +6045,10 @@ static bool kms_dp_drain_head_pending_mask(struct nv_rs_kms_device *d, struct nv
 static void kms_dp_record_rollback_cleanup(struct nv_rs_kms_device *d, struct nv_rs_kms_head_state *hs, u32 dpy) {{ (void)d; (void)hs; (void)dpy; }}
 static bool kms_hw_detach_head_core(struct nv_rs_kms_device *d, u32 h) {{ (void)d; (void)h; return true; }}
 static bool kms_hw_quiesce_heads_for_enable(struct nv_rs_kms_device *d, u32 h, u32 dpy) {{ (void)d; (void)h; (void)dpy; return true; }}
+static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
+                                     const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; return 0;
+}}
 
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
