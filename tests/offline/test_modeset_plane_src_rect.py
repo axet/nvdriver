@@ -185,6 +185,7 @@ static void drm_gem_object_put(struct drm_gem_object *obj) {
 struct drm_plane_state {
     struct drm_crtc *crtc;
     struct drm_framebuffer *fb;
+    bool visible;
     u32 src_x, src_y, src_w, src_h;
     s32 crtc_x, crtc_y;
     u32 crtc_w, crtc_h;
@@ -393,7 +394,7 @@ int main(void) {
     struct drm_device dev = { .nv.caps = { .display_present = 1, .window_channel_class = 0xc67eU } };
     struct drm_plane primary = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
     struct drm_plane_state ps = {
-        .crtc = &crtc, .fb = &fb.base,
+        .crtc = &crtc, .fb = &fb.base, .visible = true,
         .src_x = 1920U << 16, .src_y = 0U,
         .src_w = 1920U << 16, .src_h = 1080U << 16,
         .crtc_w = 1920U, .crtc_h = 1080U,
@@ -499,6 +500,17 @@ int main(void) {
     assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
     fb.base.pitches[0] = 0U;
     assert(nv_rs_plane_atomic_check(&primary, &st) == -EINVAL);
+    /* Detached or fb-less plane state clears stale visibility. */
+    ps.src_x = 0;
+    ps.src_w = 1920U << 16;
+    ps.crtc = NULL;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    assert(!ps.visible);
+    ps.crtc = &crtc;
+    ps.visible = true;
+    ps.fb = NULL;
+    assert(nv_rs_plane_atomic_check(&primary, &st) == 0);
+    assert(!ps.visible);
     return 0;
 }
 """
