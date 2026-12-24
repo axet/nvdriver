@@ -2690,7 +2690,7 @@ Existing entries keep their original numbers.
   `nv_rs_modeset_set_cursor_image`, comments `stock divergence SD-108` / `SD-108`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`, `nv_rs_plane_format_mod_supported`,
   `nv_rs_setup_kms_objects`, comment `SD-107`).
-- **Status:** open. Awaiting `[O]` confirmation on mbp113 (GK107M) that the cursor is visible and moves.
+- **Status:** open. `[O]` on mbp113 (GK107M) run 125: the 128x128 ARGB8888 cursor plane was active on `crtc-0`, and the Core/CursorImm log tracked moves through `2586,1618`, `2873,1796` and `1435,898`; the captured desktop shows a visible cursor, although that run used the older end-to-end predicate and reported `moves=0/3`. The revised hidden-cursor test has not yet completed a clean hardware run.
 
 ## DRM
 
