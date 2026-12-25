@@ -6372,13 +6372,16 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			pr_warn("nvidia_rs_modeset: Kepler B1 diag map failed; dpcd probe/scripts off\n");
 	}
 
-	/* Gate on the post-unbind display instance pointer: low byte 9 =
-	 * instance-present encoding, upper bits nonzero = live instance. */
+	/* Log the display instance pointer left by the previous display owner:
+	 * nouveau's unbind leaves a live instance ((addr >> 8) | 9), while a
+	 * cold boot with no prior driver leaves the firmware's enable-only
+	 * value (0x00000001 observed on mbp113) or 0.  B1 builds and publishes
+	 * its own instance below, so none of these values is a refusal. */
 	inst_ptr = readl(dev->kep_bar0 + NV_KEP_DISP_INST_PTR);
-	if ((inst_ptr & 0xffU) != 9U || inst_ptr == 0U) {
-		rc = -EAGAIN;
-		goto fail;
-	}
+	pr_info("nvidia_rs_modeset: Kepler B1 display instance pointer %#x (%s)\n",
+		inst_ptr,
+		inst_ptr == 0U ? "cold boot" :
+		((inst_ptr & 0xffU) == 9U ? "live" : "firmware"));
 
 	/* Locate the SOR still driving the panel. The SOR->head route is the core
 	 * channel's SOR_SET_CONTROL method (0x200 + sor*0x20, class 0x917d), but
