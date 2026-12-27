@@ -14872,9 +14872,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         result
     }
 
-    /// 0x503b (`NV50_P2P`, `NV503B_ALLOC_PARAMETERS`, 72 bytes; `_nv049876rm`).
+    /// 0x503b (`NV50_P2P`, `NV503B_ALLOC_PARAMETERS`, 72 bytes in 580; `_nv049876rm`).
+    /// 470's block is the 32-byte prefix: no EGM masks and no BAR1/fabric DMA outputs
+    /// (`_nv033362rm` reads only +0..+0x18 and rewrites the two peer masks at +8/+0xc).
     fn p2p_object(&mut self, object: &ObjectRef, params: &mut [u8]) -> NvStatus {
-        if params.len() < 72 {
+        let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+        let min_params = if r470 { 32 } else { 72 };
+        if params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let sub_a = get(params, 0);
@@ -14882,8 +14886,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let peer_mask_a = get(params, 8);
         let peer_mask_b = get(params, 12);
         let flags = get(params, 28);
-        let egm_mask_a = get(params, 32);
-        let egm_mask_b = get(params, 36);
+        let (egm_mask_a, egm_mask_b) = if r470 {
+            (0, 0)
+        } else {
+            (get(params, 32), get(params, 36))
+        };
         let Some(entry_a) = self
             .classes
             .find(object.client, sub_a)
@@ -14906,7 +14913,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if sub_a == sub_b && (egm_mask_a != egm_mask_b || peer_mask_a != peer_mask_b) {
             return status::INVALID_ARGUMENT;
         }
-        if (flags & 1) != 0 {
+        if !r470 && (flags & 1) != 0 {
             return status::INVALID_ARGUMENT;
         }
         let (gpu_a, gpu_b) = (entry_a.gpu_id, entry_b.gpu_id);
@@ -14927,15 +14934,17 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         let Some(slot) = self.classes.p2p_links.ensure_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        // Output fields initialized by `_nv049876rm` (piVar2[10..18]).
-        put(params, 40, u32::MAX);
-        put(params, 44, u32::MAX);
-        put(params, 48, 0);
-        put(params, 52, 0);
-        put(params, 56, u32::MAX);
-        put(params, 60, u32::MAX);
-        put(params, 64, 0);
-        put(params, 68, 0);
+        if !r470 {
+            // Output fields initialized by `_nv049876rm` (piVar2[10..18]).
+            put(params, 40, u32::MAX);
+            put(params, 44, u32::MAX);
+            put(params, 48, 0);
+            put(params, 52, 0);
+            put(params, 56, u32::MAX);
+            put(params, 60, u32::MAX);
+            put(params, 64, 0);
+            put(params, 68, 0);
+        }
         *slot = Some(P2pLinkEntry {
             client: object.client,
             handle: object.handle,
@@ -15119,7 +15128,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             return status::INSUFFICIENT_RESOURCES;
         }
         let mut reply = [0u8; memory::PARAMS];
-        copy_block(&mut reply, &params[..memory::PARAMS]);
+        copy_block(&mut reply, params);
         let compr_req = (get(params, 24) >> 12) & 3;
         let gpu_id = device.gpu_id;
         let eviction = self.engine.eviction_engine(gpu_id).is_some();
@@ -15146,7 +15155,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 && self.classes.evict_one(self.os, engine, gpu_id) == Ok(true)
             {
                 retry = false;
-                copy_block(&mut reply, &params[..memory::PARAMS]);
+                copy_block(&mut reply, params);
                 continue;
             }
             break result;
@@ -15155,7 +15164,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Ok(memory::ScrubGrant::Clean(video)) => (video, true),
             Ok(memory::ScrubGrant::Fallback(video)) => (video, false),
             Err(status::NO_MEMORY) if !self.classes.memory.video_held(gpu_id) => {
-                copy_block(&mut reply, &params[..memory::PARAMS]);
+                copy_block(&mut reply, params);
                 let Ok(grant) = memory::gtt_request(&mut reply, &region, turing_plus, geom) else {
                     return status::NO_MEMORY;
                 };
@@ -15183,7 +15192,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     true,
                 );
                 if rc == status::OK {
-                    copy_block(&mut params[..memory::PARAMS], &reply);
+                    copy_block(params, &reply);
                 }
                 return rc;
             }
@@ -15268,7 +15277,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             self.classes
                 .memory
                 .track_video(object.client, object.handle, params, turing_plus);
-            copy_block(&mut params[..memory::PARAMS], &reply);
+            copy_block(params, &reply);
         } else {
             self.classes.memory.free_scatter_id(granted.scatter_id);
         }
@@ -15290,7 +15299,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 (!f.is_gv100() && f.arch()[0] >= 0x160, f.page_geometry())
             });
         let mut reply = [0u8; memory::PARAMS];
-        copy_block(&mut reply, &params[..memory::PARAMS]);
+        copy_block(&mut reply, params);
         let request = match memory::system_for_geom(&mut reply, turing_plus, geom) {
             Ok(request) => request,
             Err(status) => return status,
@@ -15344,7 +15353,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 return status;
             }
         }
-        copy_block(&mut params[..memory::PARAMS], &reply);
+        copy_block(params, &reply);
         self.publish_system(object, device.gpu_id, pages, &reply, request, false)
     }
 
@@ -15500,7 +15509,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         };
         let reserves = memory::virtual_reserves(params);
         let mut reply = [0u8; memory::PARAMS];
-        copy_block(&mut reply, &params[..memory::PARAMS]);
+        copy_block(&mut reply, params);
         let (turing_plus, geom) = self
             .gpus
             .facts_mut(device.gpu_id)
@@ -15637,7 +15646,7 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             put(&mut reply, 32, u32::from(virt_kind));
         }
         let sparse = (get(&reply, 8) & memory::FLAG_SPARSE) != 0;
-        copy_block(&mut params[..memory::PARAMS], &reply);
+        copy_block(params, &reply);
         self.memory_entry_stamped(
             object,
             memory::Object {
@@ -16377,7 +16386,11 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                         .channels
                         .preempt(&mut *self.engine, client, handle, params)
                 }
-                (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
+                (Kind::Channel, channel::CMD_CLASS_ENGINE_ID)
+                | (Kind::Channel, channel::CMD_CLASS_ENGINE_ID_R470)
+                    if cmd == channel::CMD_CLASS_ENGINE_ID
+                        || crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 =>
+                {
                     classes.channels.class_engine_id(client, handle, params)
                 }
                 (Kind::EngineObject, ctrl_ext10::CMD_CLS_9072_0101)

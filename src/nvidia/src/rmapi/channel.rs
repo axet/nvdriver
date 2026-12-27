@@ -127,6 +127,9 @@ pub const CMD_PREEMPT: u32 = 0xa06c_0105;
 pub const CMD_CHANNEL_LIST: u32 = 0x80_170d;
 pub const CMD_SET_CHANNEL_PROPERTIES: u32 = 0x80_170f;
 pub const CMD_CLASS_ENGINE_ID: u32 = 0x906f_0101;
+/// 470.256.02 alias of `0x906f0101` (`_nv028765rm` tail-jumps the channel HAL's
+/// `getClassEngineID` slot, the same operation the 580 handler `_nv039929rm` runs).
+pub const CMD_CLASS_ENGINE_ID_R470: u32 = 0xa06f_0101;
 pub const CMD_CHANNEL_SCHEDULE: u32 = 0xa06f_0103;
 pub const CMD_CHANNEL_BIND: u32 = 0xa06f_0104;
 pub const CMD_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
@@ -2978,7 +2981,12 @@ impl<A: RmAlloc> Table<A> {
         request: &GroupRequest,
     ) -> NvStatus {
         let params = request.params;
-        if params.len() < GROUP_PARAMS {
+        let min_params = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            16
+        } else {
+            GROUP_PARAMS
+        };
+        if params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let (space_handle, engine_type) = (word(params, 8), word(params, 12));

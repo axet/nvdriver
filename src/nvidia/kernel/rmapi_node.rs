@@ -18979,10 +18979,23 @@ pub(crate) unsafe fn execute_kernel_rmapi_op(ops_cmd: *mut core::ffi::c_void) {
         }
         #[cfg(not(nv_rs_edu_guest))]
         let _fast_sync_guard = FastNonstallSyncGuard::enter(node as *const Node, escape, top);
-        let (params_ptr, params_len) = match (&mut *node).prepare(&call, top) {
+        let (params_ptr, mut params_len) = match (&mut *node).prepare(&call, top) {
             Step::Finish(_) => return,
             Step::Copy { address, len } => (address as *mut u8, len),
         };
+        // The kernel's 580-shaped NV0005 event block is 24 bytes even under the 470
+        // interface, whose class table says 32 (stock divergence SD-1951g). The kernel
+        // op carries the caller's explicit `paramsSize` at +0x20; use it for the shorter
+        // legacy block rather than reading 8 bytes past it.
+        if escape == nv_rs_core::rmapi::escape::RM_ALLOC
+            && nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::R470
+            && top.len() >= 0x24
+            && matches!(nv_rs_core::le::idx::u32(top, 0x0c), 0x05 | 0x78 | 0x79 | 0x7e)
+            && nv_rs_core::le::idx::u32(top, 0x20) == 24
+            && params_len == 32
+        {
+            params_len = 24;
+        }
         let params = if !params_ptr.is_null() && params_len != 0 {
             slice::from_raw_parts_mut(params_ptr, params_len)
         } else {
@@ -20529,6 +20542,13 @@ unsafe fn execute(
         ptr::write(write_count, pending.count as u32);
         value
     }
+}
+
+/// Status offset of an escape block, respecting the active 470/580 layout;
+/// `usize::MAX` when the block has no status field.
+#[unsafe(no_mangle)]
+pub extern "C" fn nv_rs_rmapi_status_offset(escape: u32, size: usize) -> usize {
+    nv_rs_core::rmapi::node::status_offset(escape, size).unwrap_or(usize::MAX)
 }
 
 /// A parameter or string copy faulted; see `ControlNode::copy_fault`.

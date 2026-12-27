@@ -5921,3 +5921,12 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a Kepler job waits for GPU completion/fence progress, a query reports synthetic addresses, or a display-software object only works because the vblank stub answered active.
 - **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::kepler_stubs`, `KEPLER_STUB_*`), `src/nvidia/src/rmapi/channel.rs` (`ENGDESC_SW`, `next_sw_class_id`, `object_alloc`, `class_engine_id`), `src/nvidia/src/rmapi/gpu.rs` (`disp_sw_notify_on_vblank_470`), `src/nvidia/src/rmapi/event.rs`; comments `stock divergence SD-1951f` / `SD-1951`.
 - **Status:** open.
+
+### SD-1951g — R470 kernel-mode event allocations also accept the 580-shaped 24-byte block
+- **Stock:** 470.256.02's class table gives the Event classes (`0x05`, `0x78`, `0x79`, `0x7e`) 32-byte parameter blocks, and its in-kernel client sends that 32-byte layout (`NV0005_ALLOC_PARAMETERS` with reserved +0x8, hClass +0xc, notifyIndex +0x10, data +0x18).
+- **nvdriver:** `nvidia_rs_modeset.ko` still builds the 580-shaped 24-byte block (`hClass` +0x8, `notifyIndex` +0xc, `data` +0x10) and passes `paramsSize = 24` in its kernel `NVOS64` op. The kernel RM path sizes the copy from that explicit `paramsSize` for these classes, and the server accepts the 24-byte block from the kernel caller; `event::fixup`/`event::construct` decode it with the legacy offsets. Userspace allocations still use the exact 32-byte 470 layout.
+- **Why:** the open modeset module is shared with 580 and has not been rebuilt to emit a second, 470-specific event layout; reading 32 bytes from its 24-byte stack block would misread the callback and read past the block.
+- **Stock's likely reason:** stock 470's `nvidia-modeset.ko` is built from the same branch and uses the 32-byte header.
+- **Suspect it when:** a 470 kernel event's notify index or callback pointer is wrong, or a userspace 24-byte event block is unexpectedly accepted.
+- **Code:** `src/nvidia/src/rmapi/server.rs` (`Server::alloc`), `src/nvidia/kernel/rmapi_node.rs` (`execute_kernel_rmapi_op`), `src/nvidia/src/rmapi/event.rs` (`fixup`, `construct`); comments `stock divergence SD-1951g`.
+- **Status:** open.

@@ -228,6 +228,7 @@ extern u32 nv_rs_rmapi_resolve_dmabuf_object(void *node, u64 owner, u64 control_
                                              struct nv_rs_dmabuf_pin *pin);
 extern void nv_rs_rmapi_dmabuf_unpin(void *node, const struct nv_rs_dmabuf_pin *pin);
 extern int nv_rs_rmapi_copy_fault(u32 escape, u8 *top, size_t top_length, bool output);
+extern size_t nv_rs_rmapi_status_offset(u32 escape, size_t size);
 extern bool nv_rs_rmapi_nested_copy_out(const u8 *top, size_t top_length);
 extern bool nv_rs_rmapi_params_copy_out(u32 escape, const u8 *top, size_t top_length,
                                         const u8 *params, size_t params_length, bool had_nonzero_tail);
@@ -13195,24 +13196,23 @@ static bool nv_rs_desc_reply_copy(struct nv_rs_desc_reply *reply, void __user *u
  * request block names and the RM status it carries; false for other requests and short blocks. */
 static bool nv_rs_rmapi_rm_op_status(u32 command, const u8 *top, u32 size, u32 *id, u32 *st)
 {
+    size_t offset;
+
     if (size < 0x20)
         return false;
-    if (command == 0x2b) {
-        *id = *(const u32 *)(top + 12);
-        *st = size >= 0x30 ? *(const u32 *)(top + 40) : *(const u32 *)(top + 28);
-        return true;
-    }
-    if (command == 0x2a) {
-        *id = *(const u32 *)(top + 8);
-        *st = *(const u32 *)(top + 28);
-        return true;
-    }
     if (command == 0x4a && size >= 0xb8) {
         *id = *(const u32 *)(top + 8);
         *st = *(const u32 *)(top + 0x14);
         return true;
     }
-    return false;
+    if (command != 0x2b && command != 0x2a)
+        return false;
+    offset = nv_rs_rmapi_status_offset(command, size);
+    if (offset == (size_t)-1 || offset + sizeof(u32) > size)
+        return false;
+    *id = *(const u32 *)(top + (command == 0x2b ? 12 : 8));
+    *st = *(const u32 *)(top + offset);
+    return true;
 }
 
 static long nv_rs_rmapi_ioctl(struct file *file, unsigned int command, unsigned long argument)

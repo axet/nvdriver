@@ -49159,6 +49159,29 @@ fn kepler_is_a_pre_gsp_physical_device() {
     assert!(!tu102.is_pre_gsp());
 }
 
+/// 470's `NV503B_ALLOC_PARAMETERS` is the 32-byte prefix of 580's 72-byte block: the
+/// handler accepts it and leaves the absent EGM/BAR1 output words alone.
+#[test]
+fn r470_nv50_p2p_alloc_takes_the_32_byte_prefix() {
+    let (mut node, _call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    let who = caller(0, false, 1);
+    let mut p = [0u8; 32];
+    p[0..4].copy_from_slice(&subdevice.to_le_bytes());
+    p[4..8].copy_from_slice(&subdevice.to_le_bytes());
+    p[16..24].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    p[24..28].copy_from_slice(&0x1000u32.to_le_bytes());
+    p[28..32].copy_from_slice(&1u32.to_le_bytes());
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let (st, handle) = alloc(&mut node, &who, owner, CLASS_P2P, &p);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    assert_ne!(handle, 0);
+    assert_eq!(
+        &p[16..],
+        &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x10, 0, 0, 1, 0, 0, 0]
+    );
+}
+
 /// 470 GK107 userspace asks `CE_GET_CAPS_V2` (0x20802a03) while enumerating its copy
 /// engines. The 470 handler `_nv038649rm` fills the two-byte caps table of a present
 /// engine; GK107 COPY0/COPY1 carry the same 0x0361 word as `0x20802a01`.
