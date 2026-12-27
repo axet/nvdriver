@@ -395,7 +395,7 @@ pub fn route_580(command: u32) -> Option<&'static Route> {
 /// The route of `command` under the active RM API (see `rmapi::abi`).
 pub fn route_in(abi: crate::rmapi::abi::Abi, command: u32) -> Option<&'static Route> {
     match abi {
-        crate::rmapi::abi::Abi::R580 => route_580(command),
+        crate::rmapi::abi::Abi::R580 | crate::rmapi::abi::Abi::R470 => route_580(command),
         // a GMCAPI release: the profile's routes (blocks that changed, new commands), its removed commands
         // unknown, everything else as 580.178.04 (`tools/driver_profile.py`, from the release's `uvm_ioctl.h`)
         crate::rmapi::abi::Abi::Gmc => {

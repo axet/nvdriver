@@ -691,7 +691,11 @@ impl GpuTable {
         self.gpus
             .iter()
             .flatten()
-            .find(|gpu| gpu.facts.as_ref().is_some_and(|f| &f.uuid == uuid))
+            .find(|gpu| {
+                gpu.facts
+                    .as_ref()
+                    .is_some_and(|f| f.gid_uuid(gpu.card.gpu_id) == *uuid)
+            })
             .map(|gpu| (gpu.card.minor_number, gpu.card.gpu_id))
     }
     /// PCI BAR0 physical base address of a GPU, if present and non-zero.
@@ -816,6 +820,27 @@ impl SystemView for GpuTable {
     }
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
+    }
+    fn gpu_pci_ids(&self, gpu_id: u32) -> Option<(u16, u16, u16, u16)> {
+        let facts = self
+            .gpus
+            .iter()
+            .flatten()
+            .find(|gpu| gpu.card.gpu_id == gpu_id)?
+            .facts
+            .as_ref()?;
+        Some((
+            (facts.pci_device_id & 0xffff) as u16,
+            (facts.pci_device_id >> 16) as u16,
+            (facts.pci_subsystem_id & 0xffff) as u16,
+            (facts.pci_subsystem_id >> 16) as u16,
+        ))
+    }
+    fn host_bridge_ids(&self) -> (u16, u16) {
+        (
+            self.props.chipset.bridge_vendor,
+            self.props.chipset.bridge_device,
+        )
     }
     /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2774-2786`): the first slot, in index order, whose
     /// `gpuId` matches; a free slot holds `INVALID_ID` and keeps the init record of the GPU it last held.
@@ -963,10 +988,12 @@ pub fn wait_open_complete(bytes: &mut [u8]) -> i32 {
 /// `memblock_size` from `ESC_SYS_PARAMS`, `numa_mem_addr = 0`, `numa_mem_size = 0`,
 /// `use_auto_online = 0`, `offline_addresses.numEntries = 0`.
 pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
-    if bytes.len() != 0x230 {
-        return EINVAL;
-    }
-    let num_entries = crate::le::idx::u32(bytes, 0x228);
+    let num_entries_offset = match bytes.len() {
+        0x230 => 0x228,
+        0x228 => 0x220, // 470's 552-byte NV_ESC_NUMA_INFO
+        _ => return EINVAL,
+    };
+    let num_entries = crate::le::idx::u32(bytes, num_entries_offset);
     if num_entries > 64 {
         return EBUSY;
     }
@@ -976,7 +1003,7 @@ pub fn numa_info(memblock_size: u64, bytes: &mut [u8]) -> i32 {
     crate::le::idx::put_u64(bytes, 0x10, 0);
     crate::le::idx::put_u64(bytes, 0x18, 0);
     bytes[0x20] = 0;
-    crate::le::idx::put_u32(bytes, 0x228, 0);
+    crate::le::idx::put_u32(bytes, num_entries_offset, 0);
     0
 }
 

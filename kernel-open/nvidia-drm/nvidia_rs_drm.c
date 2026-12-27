@@ -54,6 +54,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
 #include <drm/drm_blend.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_connector.h>
 #include <drm/drm_crtc.h>
 #include <drm/drm_drv.h>
@@ -818,7 +819,7 @@ static const u32 nv_rs_cursor_formats[] = {
 };
 
 /* Kepler cursor modifiers: LINEAR and INVALID only (no block-linear cursors).
- * Stock divergence SD-108: the 470 cursor path uses pitch-linear VRAM surfaces. */
+ * Stock divergence SD-1951d: the 470 cursor path uses pitch-linear VRAM surfaces. */
 static const u64 nv_rs_kepler_cursor_modifiers[] = {
 	DRM_FORMAT_MOD_LINEAR,
 	DRM_FORMAT_MOD_INVALID,
@@ -4773,7 +4774,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 			    gem->base.size < (w == 32 ? 8192 : w * w * 4))
 				return -EINVAL;
 		}
-		/* Kepler cursor constraints (SD-108, REA B9.1 + nouveau curs507a_acquire):
+		/* Kepler cursor constraints (SD-1951d, REA B9.1 + nouveau curs507a_acquire):
 		 * square, 32/64/128 only, packed pitch, LINEAR/INVALID modifier, no source crop. */
 		if (to_nv_drm_dev(plane->dev)->caps.disp_class == 0x9170U) {
 			struct nv_rs_drm_fb *cur_fb = to_nv_fb(new_state->fb);
@@ -4838,7 +4839,7 @@ static bool nv_rs_plane_format_mod_supported(struct drm_plane *plane,
 	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
 	size_t i;
 
-	/* Kepler cursor: ARGB8888 + LINEAR/INVALID only (SD-108). */
+	/* Kepler cursor: ARGB8888 + LINEAR/INVALID only (SD-1951d). */
 	if (plane->type == DRM_PLANE_TYPE_CURSOR &&
 	    nv_dev->caps.disp_class == 0x9170U) {
 		if (format != DRM_FORMAT_ARGB8888)
@@ -5160,6 +5161,14 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 
 	if (!crtc_state)
 		return 0;
+	if (crtc_state->gamma_lut) {
+		int gamma_size = drm_color_lut_size(crtc_state->gamma_lut);
+
+		/* head907d_olut: the Kepler output LUT has 257/1025 interpolated
+		 * entries, fed from 256 or 1024 table entries. */
+		if (gamma_size != 256 && gamma_size != 1024)
+			return -EINVAL;
+	}
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
 		return -EINVAL;
 	if (!crtc_state->enable)
@@ -5487,6 +5496,13 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		commit.head = to_nv_crtc(crtc)->head;
 		commit.enable = 1;
 		commit.tearing = crtc_state->async_flip ? 1 : 0;
+		if (crtc_state->gamma_lut) {
+			commit.gamma_lut = (const struct nv_rs_kms_color_lut *)
+					  crtc_state->gamma_lut->data;
+			commit.gamma_lut_size =
+				(u32)drm_color_lut_size(crtc_state->gamma_lut);
+		}
+		commit.gamma_lut_changed = crtc_state->color_mgmt_changed ? 1U : 0U;
 
 		/* Resolve active connector's dpy_id, signal type, and SOR index. */
 		for (ci = 0; ci < nv_dev->num_connectors; ci++) {
@@ -5919,7 +5935,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.max_height = 16384;
 	/* Kepler max cursor is 128x128 (nouveau disp.c: 256 requires 4K-page
 	 * migration not yet implemented).  Pre-Kepler supports 256x256.
-	 * Stock divergence SD-108. */
+	 * Stock divergence SD-1951d. */
 	if (nv_dev->caps.disp_class == 0x9170U) {
 		dev->mode_config.cursor_width = 128;
 		dev->mode_config.cursor_height = 128;
@@ -5967,7 +5983,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 #endif
 
 		/* Kepler cursor: LINEAR/INVALID modifiers only, COVERAGE blend
-		 * (SD-108).  Pre-Kepler: no modifier list (NULL), PREMULTI only.
+		 * (SD-1951d).  Pre-Kepler: no modifier list (NULL), PREMULTI only.
 		 * The list is terminated by DRM_FORMAT_MOD_INVALID, as
 		 * drm_universal_plane_init requires. */
 		{
@@ -5991,7 +6007,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		 * head917d_curs_set COMPOSITION=ALPHA_BLEND.  Advertising
 		 * PREMULTI would flip the DRM default to PREMULTI and compose
 		 * Mutter's coverage cursor with PREMULT_ALPHA_BLEND.
-		 * Stock divergence SD-108. */
+		 * Stock divergence SD-1951d. */
 		if (nv_dev->caps.disp_class == 0x9170U)
 			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
 							     BIT(DRM_MODE_BLEND_COVERAGE));
@@ -6010,6 +6026,13 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
+		if (nv_dev->caps.disp_class == 0x9170U) {
+			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, 256);
+			if (ret)
+				goto err_cleanup;
+			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base,
+						   0U, false, 1024U);
+		}
 	}
 
 	ret = drm_vblank_init(dev, nv_dev->num_heads);

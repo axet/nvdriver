@@ -220,7 +220,7 @@ pub fn rm_ioctl<B: nv_rs_core::transport::RmBackend>(
         0x29 => nv_rs_abi::RM_FREE_IOCTL,
         0x2a => nv_rs_abi::RM_CONTROL_IOCTL,
         0x2b => {
-            if bytes.len() == 32 {
+            if matches!(bytes.len(), 32 | 40) {
                 nv_rs_core::transport::RM_ALLOC_LEGACY_IOCTL
             } else {
                 nv_rs_abi::RM_ALLOC_IOCTL
@@ -240,7 +240,7 @@ pub fn rm_ioctl<B: nv_rs_core::transport::RmBackend>(
 /// if output copy also fails (rmapi epilogue cpStatus ordering).
 pub fn nested_copy_error(command: u32, bytes: &mut [u8], output: bool) -> i32 {
     let offset = match (command, bytes.len()) {
-        (0x2a, 32) | (0x2b, 32) => 28,
+        (0x2a, 32) | (0x2b, 32) | (0x2b, 40) => 28,
         (0x2b, 48) => 40,
         _ => return EINVAL,
     };

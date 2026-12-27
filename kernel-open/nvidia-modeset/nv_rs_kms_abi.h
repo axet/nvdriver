@@ -218,6 +218,14 @@ struct nv_rs_kms_memory {
 	u32 refcount;
 };
 
+/* One output gamma LUT entry, matching struct drm_color_lut (u16 R, G, B). */
+struct nv_rs_kms_color_lut {
+	u16 red;
+	u16 green;
+	u16 blue;
+	u16 reserved;
+};
+
 struct nv_rs_kms_head_commit {
 	u32 head;
 	u32 dpy_id;
@@ -253,6 +261,12 @@ struct nv_rs_kms_head_commit {
 	u8  audio_eld_len;
 	u8  audio_max_freq;
 	u8  audio_pad[2];
+	/* DRM CRTC GAMMA_LUT blob contents (NULL/0 disables the output LUT).  The
+	 * pointer is valid for the duration of commit_head(). */
+	const struct nv_rs_kms_color_lut *gamma_lut;
+	u32 gamma_lut_size;
+	u8  gamma_lut_changed;
+	u8  gamma_lut_pad[3];
 };
 
 struct nv_rs_kms_device;
@@ -375,7 +389,7 @@ struct nv_rs_kms_ops {
 void nv_rs_kms_boot_route(struct nv_rs_kms_device *dev, u32 *head,
 			  u32 *dpy, u32 *side_mask);
 
-#define NV_RS_KMS_ABI_VERSION      7U
+#define NV_RS_KMS_ABI_VERSION      8U
 
 int nv_rs_kms_get_ops_v2(struct nv_rs_kms_ops *out_ops, u32 abi_version,
 			 size_t ops_size, size_t head_commit_size);

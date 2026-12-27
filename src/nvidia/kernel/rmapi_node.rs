@@ -12572,7 +12572,12 @@ fn prefer_pre_gsp_auto_version(boot0: u32) {
     // default there too.
     if matches!(architecture, 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) {
         let _ver_guard = VersionLockGuard::acquire();
-        nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
+        if architecture == 0x0e0 {
+            // stock divergence SD-1951c: Kepler auto uses the 470.256.02 interface.
+            nv_rs_core::rmapi::client::prefer_kepler_auto_driver_version();
+        } else {
+            nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
+        }
     }
 }
 
