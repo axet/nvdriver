@@ -1834,6 +1834,7 @@ DRM_CLOCK_TEST_HEADER = r"""
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 typedef uint64_t u64;
 
@@ -1866,12 +1867,23 @@ struct drm_display_mode {
 };
 enum drm_mode_status { MODE_OK = 0, MODE_CLOCK_HIGH = 1, MODE_CLOCK_LOW = 2 };
 #define NV_RS_HAVE_DRM_CONN_MODE_VALID_CONST 1
+struct drm_color_lut {
+    u16 red, green, blue, reserved;
+};
+struct drm_property_blob {
+    u32 length;
+};
+static inline int drm_color_lut_size(const struct drm_property_blob *blob) {
+    return (int)(blob->length / sizeof(struct drm_color_lut));
+}
 struct drm_crtc_state {
     bool enable;
     bool active;
     bool async_flip;
     bool needs_modeset;
     struct drm_display_mode adjusted_mode;
+    struct drm_property_blob *gamma_lut;
+    bool color_mgmt_changed;
 };
 #define ARRAY_SIZE(array) (sizeof(array) / sizeof((array)[0]))
 typedef struct drm_crtc_state nv_rs_drm_atomic_state_t;
@@ -2036,6 +2048,19 @@ int main(void) {
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
     st.adjusted_mode.clock = -1;
     assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+
+    /* GAMMA_LUT accepts 256/1024 entries; other sizes fail closed. */
+    st.adjusted_mode.clock = 148500;
+    {
+        struct drm_property_blob gamma = { .length = 100U * sizeof(struct drm_color_lut) };
+        st.gamma_lut = &gamma;
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        gamma.length = 256U * sizeof(struct drm_color_lut);
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        gamma.length = 1024U * sizeof(struct drm_color_lut);
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        st.gamma_lut = NULL;
+    }
 
     /* Connector mode_valid mirrors pre-C97D 31-bit filter so 4K@240Hz is pruned
      * before atomic modeset, letting userspace auto-select 4K@120Hz DSC. */

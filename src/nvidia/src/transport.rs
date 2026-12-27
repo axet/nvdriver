@@ -11,20 +11,20 @@ pub const RM_ALLOC_LEGACY_IOCTL: u32 = 0xc020462b;
 /// NVOS21 (32-byte wrapper) and NVOS64 (48-byte wrapper) are separate formats,
 /// not a native/compat distinction. Both are used unchanged on i386/x86_64.
 pub fn decode_alloc(top: &[u8]) -> Result<RmAlloc, TransportError> {
-    if top.len() == 48 {
-        return Ok(RmAlloc::decode(top).expect("fixed length"));
-    }
-    if top.len() != 32 {
-        return Err(TransportError::TopLength {
+    match top.len() {
+        48 => Ok(RmAlloc::decode(top).expect("fixed length")),
+        32 | 40 => {
+            let mut expanded = [0u8; 48];
+            crate::le::idx::copy(&mut expanded[..24], &top[..24]);
+            crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
+            crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
+            Ok(RmAlloc::decode(&expanded).expect("fixed length"))
+        }
+        actual => Err(TransportError::TopLength {
             expected: 48,
-            actual: top.len(),
-        });
+            actual,
+        }),
     }
-    let mut expanded = [0u8; 48];
-    crate::le::idx::copy(&mut expanded[..24], &top[..24]);
-    crate::le::idx::copy(&mut expanded[32..36], &top[24..28]);
-    crate::le::idx::copy(&mut expanded[40..44], &top[28..32]);
-    Ok(RmAlloc::decode(&expanded).expect("fixed length"))
 }
 pub trait RmBackend {
     /// Read-only validation before the OS adapter follows nested user pointers.
@@ -141,7 +141,17 @@ pub fn dispatch<B: RmBackend>(
         }
         RM_ALLOC_IOCTL | RM_ALLOC_LEGACY_IOCTL => {
             let legacy = request == RM_ALLOC_LEGACY_IOCTL;
-            top_length(top, if legacy { 32 } else { 48 })?;
+            let valid = if legacy {
+                matches!(top.len(), 32 | 40)
+            } else {
+                top.len() == 48
+            };
+            if !valid {
+                return Err(TransportError::TopLength {
+                    expected: if legacy { 32 } else { 48 },
+                    actual: top.len(),
+                });
+            }
             let mut args = decode_alloc(top).expect("length checked");
             // Linux escape.c forces all userspace root classes to ROOT_CLIENT.
             if matches!(args.class, 0 | 1 | 0x41) {

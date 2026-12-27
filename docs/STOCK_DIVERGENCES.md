@@ -2799,7 +2799,7 @@ Existing entries keep their original numbers.
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_hw_detach_head_core`, `kms_core_update_sync`).
 - **Status:** open.
 
-### SD-108: the Kepler cursor is programmed from DRM plane state with a 128px cap, a shared VRAM ctxdma and no legacy surface ioctl
+### SD-1951d: the Kepler cursor is programmed from DRM plane state with a 128px cap, a shared VRAM ctxdma and no legacy surface ioctl
 
 - **Stock:** the 470 KMS binary (`_nv002246kms` `0xd260`, `_nv000274kms` `0xd320`, `_nv000266kms` `0xd610` in
   `rea-projects/dumps/kms470_dis.txt`) programs the head cursor from a 16-byte cursor descriptor: the descriptor
@@ -2832,7 +2832,7 @@ Existing entries keep their original numbers.
   `kep_bar0+0x4d000`, not `disp_bar0+0x58000`; ctrl/user 13 PIO must be activated first).
 - **Code:** `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_kepler_b1_validate_cursor`,
   `kms_kepler_b1_push_cursor_core`, `kms_kepler_b1_commit_head`, `kms_hw_cursor_imm_move`,
-  `nv_rs_modeset_set_cursor_image`, comments `stock divergence SD-108` / `SD-108`),
+  `nv_rs_modeset_set_cursor_image`, comments `stock divergence SD-1951d` / `SD-1951d`),
   `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_plane_atomic_check`, `nv_rs_plane_format_mod_supported`,
   `nv_rs_setup_kms_objects`, comment `SD-107`).
 - **Status:** open. `[O]` on mbp113 (GK107M) run 125: the 128x128 ARGB8888 cursor plane was active on `crtc-0`, and the Core/CursorImm log tracked moves through `2586,1618`, `2873,1796` and `1435,898`; the captured desktop shows a visible cursor, although that run used the older end-to-end predicate and reported `moves=0/3`. The revised hidden-cursor test has not yet completed a clean hardware run.
@@ -5291,10 +5291,39 @@ Existing entries keep their original numbers.
 
 ## Kepler S3 resume
 
-### SD-109 — Kepler S3 resume replays VBIOS POST and restores only the low and display snapshots
+### SD-1951e — Kepler S3 resume replays VBIOS POST and restores only the low and display snapshots
 - **Stock:** on a pre-GSP Kepler GPU, 470/580 save GPU state on suspend and restore it on resume (`gpuStateUnload`/`gpuStateLoad` and the memory/display HAL methods); ordinary VRAM contents are not preserved across the D3hot transition.
 - **nvdriver:** With `nv_rs_pci_core_pm=1`, system suspend leaves the D3hot transition to the PCI core, omits the manual save/disable and the system-suspend `pm_runtime_err_work` flush (which can block across suspend), and on resume restores Bus Master and clears suspend DMA revocation even for a diagnostic-only Kepler so B1 can rebuild its DMA channels. Kepler S3 then replays the VBIOS POST scripts 0 and 1 (`kep_resume_vbios_post=24`; bit 8 script 0, bit 16 script 1) immediately after D3hot exit, restores only the low BAR/PRAMIN/window snapshot (`kep_restore_mask` bit 0), programs the sysmem flush page and flushes LTC, and after B1 init has rebuilt the display channels and notifier restores the display snapshot (bit 3). The FBPA/MC/LTC/clock snapshots (regions 1/2/4/5/6) are **not** restored: the VBIOS replay initializes memory, and replaying those boot-time snapshots over it leaves exactly one quarter of 256-byte VRAM address-hash blocks losing dirty writebacks (observed: `COPYSCAN` reports ~331392 bad dwords out of 1327104 on mask 7/119/127, 0 on mask 1/9). Restoring the display snapshot before B1 init reads back zero and fails B1; restoring it after B1 preserves the supervisor stage-3 request and completion notifier (`apply: completion notifier done`, no `flip_done` timeout). `nv_rs_drm_fbdev_fb_dirty` restores the whole fbdev shadow through the scoped BAR1 `ioremap_wc` mapping on resume. The active hardware-cursor framebuffer bytes are likewise snapshotted before D3hot and written back to VRAM on resume (`nv_rs_drm_cursor_shadow_save`/`restore`): D3hot loses the cursor surface, while Mutter caches the cursor image and only moves the already-bound hardware cursor plane, so without this it appears as a garbled 128x128 box after resume.
 - **Why:** D3hot clears/invalidates the GPU's memory-controller/FBPA/LTC state, and the closed driver's state-load path is not ported for this pre-GSP bring-up. The VBIOS replay is the verified bring-up sequence; its trained memory state must survive resume, whereas the low/display host-visible state must come from the pre-suspend snapshot.
 - **Stock's likely reason:** stock saves and restores through its own GPU state load/unload rather than re-running POST, and has no equivalent boot-snapshot overlay to clobber trained LTC/FBPA state.
 - **Suspect it when:** a real S3 cycle leaves the panel dark, `Kepler B1 apply` times out with `notifier 0` / `flip_done timed out`, `COPYSCAN` reports about 25% bad blocks, the screen has blocky corruption after resume while `fb_dirty` source data is correct, or the mouse cursor becomes a garbled box/noise after resume while the desktop and cursor moves are otherwise healthy.
 - **Code:** `kernel-open/nvidia/pci_driver.c` (`nv_rs_pci_core_pm`, `nv_rs_pm_enter_d3hot`, `nv_rs_pm_power_on_and_verify`, `nv_rs_pm_do_suspend`, `nv_rs_pm_do_resume`), `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kep_restore_mask`, `kep_resume_vbios_post`, `kep_restore_state`, `nv_rs_ms_cb_suspend`, `nv_rs_ms_cb_resume`, `kep_vbios_display_init`, `kep_gpu_state_save`, `kep_gpu_state_restore`, `kms_vblank_work_fn`), `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_drm_fbdev_fb_dirty`, `nv_rs_drm_cursor_vmap`, `nv_rs_drm_cursor_shadow_save`, `nv_rs_drm_cursor_shadow_restore`, `nv_rs_drm_cursor_shadow_clear`, `nv_rs_drm_cb_gpu_suspend`, `nv_rs_drm_cb_gpu_resume`). **Status:** open (validated on GK107M mbp113 with real S3, GNOME, cursor moves and repeated S3 cycles, including final cleaned build and byte-exact cursor image restore).
+
+## Kepler 470 interface
+
+### SD-1951 — GK107 R470 queries use fixed GR topology, GR info, CE caps and GPU-info replies
+- **Stock:** 470.256.02 `nv-kernel.o_binary` on GK107 serves `0x20800101` `GPU_GET_INFO` through `_nv038892rm`, `0x208002a01` `CE_GET_CAPS` through `_nv038650rm` and GR topology/info through the chip HAL and live GR engine. The GK107 has one GPC, two TPCs and two 192-core SMX units, and two copy engines; the GR/caps values come from hardware or the chip tables (`evidence/kepler-470/REA.md`, `rea-projects/dumps/dis470.txt`).
+- **nvdriver:** Under `Abi::R470`, `src/nvidia/src/rmapi/gpu.rs` uses a fixed GK107 floorsweep (`gpc_mask=0x1`, `tpc_masks=[0x3]`) and fixed GK107 GR info entries, returns CE caps `0x0361` for copy-engine types `9`, `10`, `0x40` and `0x41`, and answers 470's GPU-info indices with the constant board predicates/zeros (`0`, `1` or `gemini`). This applies to GK107 (`arch 0x0e0`, implementation 7) on the diagnostic `runtime_engines=0` path; there is no live GR engine to query.
+- **Why:** The existing pre-GSP attach path reads Volta GR register addresses; on GK107 both the floorsweep masks and GR static info read zero/invalid, which made 470 userspace (`rustmark --list-gpus`) fail GPU enumeration. The constants are the GK107 values 470 userspace expects.
+- **Stock's likely reason:** guess: stock has a complete GK107 HAL and a live GR/CE engine, so it reads those values instead of hard-coding them.
+- **Suspect it when:** another GK10x variant (GK104/GK106) reports this fixed GK107 layout, a GR-info index that stock derives from fuses reads zero/one, or a copy-engine query returns unsupported for a non-GK107 engine type.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`kepler_gk107_gr_fs`, `effective_gr_fs`, `kepler_gk107_gr_info`, `gpu_info_v1_for_gpu`, `ce_get_caps_470`), comments `stock divergence SD-1951`.
+- **Status:** open. `[T]` on mbp113 (GK107M): the R470 build enumerates the NVIDIA device; `[A]`/`[D]` the constants are the GK107 values from the 470 handlers and chip tables.
+
+### SD-1951b — Same-process multi-open device sharing is accepted under R470
+- **Stock:** The 580 CPU-RM `Bound::device` share check requires the client owning `share` to match the caller's owner token and returns `INVALID_CLIENT` otherwise (`src/nvidia/src/rmapi/gpu.rs`). 470 userspace opens `/dev/nvidiactl` more than once in one process and shares a device allocation across those file clients (470 libGLX).
+- **nvdriver:** Under `Abi::R470`, if the sharer's owner differs from the caller's but both belong to the same process token (`scope.caller.pid` and `isolation_of(share)`), the share is accepted; other ABIs keep the strict owner check.
+- **Why:** Without this, 470 libGLX's second `/dev/nvidiactl` open is refused when it imports a device from the first, which breaks desktop GL setup.
+- **Stock's likely reason:** guess: 470's original `rmapi` either shares the same process token across its handles or allows same-process clients to share.
+- **Suspect it when:** a 470 process gets `INVALID_CLIENT` when sharing a device across two control fds, or a non-Kepler client unexpectedly shares a device from another owner token.
+- **Code:** `src/nvidia/src/rmapi/gpu.rs` (`Bound::device` share check), comment `stock divergence SD-1951b`.
+- **Status:** open. `[T]` on mbp113: 470 libGLX initializes through the multi-open path.
+
+### SD-1951c — `driver_version=auto` on Kepler reports 470.256.02 and selects the R470 ABI
+- **Stock:** 580.178.04's auto/default interface is the 580.178.04 R580 interface; 470.256.02 is the last release with GK10x support and uses its own 470 RM ABI/identity/control tables.
+- **nvdriver:** When the boot GPU is Kepler (`arch 0x0e0`) and `driver_version=auto`, `prefer_kepler_auto_driver_version()` reports `470.256.02` and `abi::current()` selects `Abi::R470` (generated 470 control/resource tables, 470 identity, 470 parameter sizes, 40-byte alloc wrapper, 256-byte `PROBED_IDS`, 552-byte `NUMA_INFO`, 4120-byte `SM_ORDER`, Kepler classes). Maxwell/Pascal/Volta pre-GSP GPUs keep `580.178.04`; explicitly configured versions are unchanged.
+- **Why:** 580 userspace dropped Kepler, while the available `/dev/nvidia*` userspace on GK107 is 470.256.02 and speaks the 470 RM interface. Reporting 580 makes 470 clients reject the interface or misparse layouts.
+- **Stock's likely reason:** guess: the original driver release matches the userspace version, so no per-architecture auto switch is needed.
+- **Suspect it when:** a GK107 reports `580.178.04`/uses R580 tables, a 470 userspace query returns `INVALID_CLASS` or an allocation size mismatch, or a Maxwell+ GPU unexpectedly reports 470 after booting with `driver_version=auto`.
+- **Code:** `src/nvidia/src/rmapi/client.rs` (`KEPLER_AUTO_DRIVER_VERSION`, `prefer_auto_default`, `prefer_kepler_auto_default`, `active_driver_is_r470`), `src/nvidia/kernel/rmapi_node.rs` (`prefer_pre_gsp_auto_version`), `src/nvidia/src/rmapi/abi.rs` (`Abi::R470`, `IDENTITY_470`), `src/nvidia/src/rmapi/server.rs` (`allocation_descriptor`), comments `stock divergence SD-1951c`.
+- **Status:** open. Validated `[T]` on mbp113 (GK107M) with the deployed R470 build and 470 userspace (`rustmark --list-gpus`); gamma LUT programmed and retained across S3 on the same build.

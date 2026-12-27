@@ -421,6 +421,7 @@ pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
         (escape::RM_ALLOC, 0x20) => Some(28),
+        (escape::RM_ALLOC, 0x28) => Some(28),
         (escape::RM_ALLOC, 0x30) => Some(40),
         (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
         (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
@@ -1326,6 +1327,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
+        // 470 CE_GET_CAPS (0x20802a01, 16 bytes): params[8] is a user pointer to the
+        // 2-byte caps table; stock fills it through that pointer (`_nv038650rm`).
+        if cmd == 0x2080_2a01 && params.len() == 16 && word(params, 4) == 2 {
+            let ptr = quad(params, 8);
+            return (ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 2,
+            });
+        }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
             return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
@@ -5308,13 +5319,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         };
         let result: NvStatus = match escape {
             escape::RM_ALLOC => {
-                let legacy = top.len() == 0x20;
+                let has_flags = top.len() == 0x30;
                 let mut request = Alloc {
                     root: word(top, 0),
                     parent: word(top, 4),
                     new: word(top, 8),
                     class,
-                    flags: if legacy { 0 } else { word(top, 36) },
+                    flags: if has_flags { word(top, 36) } else { 0 },
                 };
                 // rmapiFixupAllocParams: an Event-class request gets its source handle,
                 // and possibly another class and parent, before the server sees it.

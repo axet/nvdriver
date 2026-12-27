@@ -240,7 +240,10 @@ pub const CMD_ENGINES: u32 = 0x2080_0170;
 pub const CMD_FB_CAPS_V2: u32 = 0x80_1307;
 pub const CMD_FB_SET_ZBC_REFERENCED: u32 = 0x80_1308;
 pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
+pub const CMD_GPU_INFO_V1: u32 = 0x2080_0101;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
+pub const CMD_GPU_BYTE_TABLE_470: u32 = 0x2080_0159;
+pub const CMD_CE_GET_CAPS_470: u32 = 0x2080_2a01;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
 pub const CMD_GPU_ECC_STATUS: u32 = 0x2080_012f;
@@ -5085,14 +5088,19 @@ fn gp100_doubled_clock_khz(gpu: &GpuFacts, domain: u32) -> Option<u32> {
 /// (+4, `os_is_grid_supported()`) and `virtualizationMode` (+0). The padding at +5..+8 keeps the caller's bytes: stock
 /// copies the whole block in and back out.
 pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: bool) {
-    params[4] = u8::from(grid_supported);
     put(params, 0, mode);
+    if params.len() > 4 {
+        params[4] = u8::from(grid_supported);
+    }
 }
 
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
 /// host, which Linux bare metal is not (`os_is_vgx_hyper` is false).
 pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     let mode = if gpu.is_virtual {
         2
     } else if gpu.passthru {
@@ -5488,6 +5496,70 @@ pub(super) fn gpu_info_v2_for_gpu(
     status::OK
 }
 
+/// 470 `0x20800101` `NV2080_CTRL_CMD_GPU_GET_INFO` (16-byte wrapper, list of
+/// `{ index, data }` entries behind `listPtr`). The 470 handler (`_nv038892rm`)
+/// validates a non-zero count and list pointer and dispatches to the chip's GPU-info
+/// worker; the indices queried by 470 userspace on Kepler are 0x11, 0x21, 0x22, 0x26,
+/// 0x27, 0x2a and 0x37.
+///
+/// stock divergence SD-1951: indices without a live GK107 hardware source return the
+/// fixed 470 userspace values below (0, 1 or the board predicates) rather than being
+/// read from the chip's GPU-info HAL.
+fn gpu_info_v1_for_gpu(gpu: &GpuFacts, params: &[u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() != 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = match v1_info_list_nonzero_count(
+        params,
+        nested,
+        crate::rmapi::abi::gpu_info_max_list_size(),
+    ) {
+        Ok(count) => count,
+        Err(st) => return st,
+    };
+    let gemini = is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id);
+    for i in 0..count {
+        let entry = &mut nested[i * 8..i * 8 + 8];
+        let idx = get(entry, 0);
+        let val = match idx {
+            0x11 => u32::from(gpu.is_tesla_brand()),
+            0x20 | 0x21 | 0x26 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 | 0x48 => 0,
+            0x22 => u32::from(gemini),
+            0x31 | 0x37 | 0x3d => 1,
+            0x45 => u32::from(gpu.props.is_virtual || gpu.props.use_virtual_copy_on_suspend),
+            _ => return status::INVALID_ARGUMENT,
+        };
+        put(entry, 4, val);
+    }
+    status::OK
+}
+
+/// 470 `0x208002a01` `NV2080_CTRL_CMD_CE_GET_CAPS` (16 bytes): `engineType` (+0),
+/// `capsTblSize` (+4, must be 2), and a user pointer (+8) to the two-byte caps word.
+/// The 470 handler fills the caps through that pointer (`_nv038650rm`); on Kepler the
+/// two copy engines report caps 0x0361.
+///
+/// stock divergence SD-1951: the GV100/Kepler caps value is fixed here rather than
+/// queried from the chip's CE HAL.
+fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() != 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 4) != 2 {
+        return status::INVALID_ARGUMENT;
+    }
+    let engine = get(params, 0);
+    let cap: u16 = match engine {
+        9 | 10 | 0x40 | 0x41 => 0x0361,
+        _ => return status::NOT_SUPPORTED,
+    };
+    if nested.len() < 2 || quad(params, 8) == 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    crate::le::idx::put_u16(nested, 0, cap);
+    status::OK
+}
+
 /// Validates the `{ NvU32 listSize; NvP64 listPtr; }` header (16 bytes) and `nested` buffer of
 /// a deprecated v1 `{ index, data }` info-list control matching stock `CONVERT_TO_V2_EX` /
 /// `ctrlparamAcquire` (`rmapi_deprecated_control.c:236-265` in 580.178.04 & 620.73.04) and
@@ -5703,6 +5775,8 @@ fn fb_info_index_val(
     idx: u32,
 ) -> Result<u32, NvStatus> {
     let val = match idx {
+        // 470 userspace queries DRAM_PAGE_STRIDE (0x2); the 470 handler accepts it.
+        0x2 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => 0,
         0x10 | 0x17 | 0x18 | 0x30 | 0x32 | 0x33 | 0x34 | 0x36 | 0x3a => 0,
         0x4 => match topology {
             Some(t) => t.partition_mask.count_ones(),
@@ -6558,6 +6632,7 @@ pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize 
 /// Returns `(sms_per_tpc, sm_version)` for pre-GSP architectures (Maxwell/Pascal/Volta).
 pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     match (arch[0], arch[1]) {
+        (0x0e0, _) => (1, 0x300),   // GK10x (SM 3.0/3.5)
         (0x110, _) => (1, 0x500),   // GM10x (SM 5.0)
         (0x120, _) => (1, 0x502),   // GM20x (SM 5.2)
         (0x130, 0) => (1, 0x600),   // GP100 (SM 6.0)
@@ -6671,6 +6746,62 @@ const fn pascal_gr_info(chip: u32, idx: u32) -> Option<u32> {
     Some(row[group])
 }
 
+/// GK107 (`arch 0x0e0`, implementation 7) has one GPC with two TPCs, one SM per TPC.
+///
+/// stock divergence SD-1951: stock 470 reads the floorsweep masks through its GK107
+/// attach registers; this attach path uses Volta GR addresses, so GK107 uses the fixed
+/// chip layout.
+fn kepler_gk107_gr_fs() -> GrFloorsweeping {
+    GrFloorsweeping {
+        gpc_mask: 0x1,
+        tpc_masks: [0x3, 0, 0, 0, 0, 0, 0, 0],
+    }
+}
+
+/// The active GPC/TPC topology for controls that ask for it. The attach register read
+/// covers Volta addresses, so R470 on GK107 uses the chip's fixed one-GPC/two-TPC layout
+/// (stock divergence SD-1951).
+fn effective_gr_fs(gpu: &GpuFacts) -> Option<GrFloorsweeping> {
+    if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+        && gpu.arch()[0] == 0x0e0
+        && gpu.arch()[1] == 7
+    {
+        Some(kepler_gk107_gr_fs())
+    } else {
+        gpu.gr_fs
+    }
+}
+
+/// GR info entries of 470.256.02 on GK107 (Kepler SM 3.0). Values not listed keep the
+/// shared pre-GSP defaults in `fill_gr_info`.
+///
+/// stock divergence SD-1951: these are the GK107 chip constants because the R470 path
+/// has no live GR engine/HAL to query for them.
+const fn kepler_gk107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
+    Some(match idx {
+        0x07 => 1,              // LITTER_NUM_GPCS
+        0x08 => 2,              // SHADER_PIPE_COUNT
+        0x09 => 2,              // SHADER_PIPE_SUB_COUNT
+        0x0c => 0x300,          // SM_VERSION_3_0
+        0x14 => 1,              // LITTER_NUM_GPCS
+        0x15 => 2,              // LITTER_NUM_FBPS
+        0x17 => 2,              // LITTER_NUM_TPC_PER_GPC
+        0x19 => 4,              // LITTER_NUM_MXBAR_FBP_PORTS
+        0x1b => 2,              // LITTER_NUM_FBPAS
+        0x1c => 2,              // LITTER_NUM_PES_PER_GPC
+        0x1d => sm_count * 192, // GPU_CORE_COUNT (two SMX of 192 cores)
+        0x1e => 2,              // LITTER_NUM_TPCS_PER_PES
+        0x1f => 2,              // LITTER_NUM_MXBAR_HUB_PORTS
+        0x20 => 1,              // LITTER_NUM_SM_PER_TPC
+        0x22 => 0,              // RT_CORE_COUNT
+        0x23 => 0,              // TENSOR_CORE_COUNT
+        0x25 => 2,              // LITTER_NUM_LTCS
+        0x28 => 0,              // LITTER_NUM_LTC_PER_FBP
+        0x2b => 0,              // LITTER_NUM_FBPA_PER_FBP
+        _ => return None,
+    })
+}
+
 fn fill_gr_info(
     arch: [u32; 3],
     fs: &GrFloorsweeping,
@@ -6720,6 +6851,7 @@ fn fill_gr_info(
             _ => 0,
         };
         let val = match (arch, gm107_gr_info(idx, sm_count)) {
+            ([0x0e0, 7, _], _) => kepler_gk107_gr_info(idx, sm_count).unwrap_or(val),
             ([0x110, 7, _], Some(gm107)) => gm107,
             ([0x130, chip, _], _) => pascal_gr_info(chip, idx).unwrap_or(val),
             _ => val,
@@ -6903,17 +7035,19 @@ pub fn gr_global_sm_order_for_arch(
     fs: &GrFloorsweeping,
     params: &mut [u8],
 ) -> NvStatus {
-    // 580.178.04: 9,240 bytes = 512 * 18 B (`0x2400`) + `numSmCount`/`numTpc` at `0x2400`.
-    // R620 620.73.04: 10,264 bytes = 512 * 20 B (`0x2800`) + `numSmCount`/`numTpc` at `0x2800`.
-    if params.len() < 9240 {
-        return status::INVALID_PARAM_STRUCT;
-    }
-    clear(params);
+    // 470: 4,120 bytes = 512 * 8 B (`0x1000`) + `numSmCount`/`numTpc` at `0x1000`.
+    // 580.178.04: 9,240 bytes = 512 * 18 B (`0x2400`) + counts at `0x2400`.
+    // R620 620.73.04: 10,264 bytes = 512 * 20 B (`0x2800`) + counts at `0x2800`.
     let (entry_stride, tail_offset) = if params.len() >= 10_264 {
         (20usize, 0x2800usize)
-    } else {
+    } else if params.len() >= 9240 {
         (18usize, 0x2400usize)
+    } else if params.len() >= 4120 {
+        (8usize, 0x1000usize)
+    } else {
+        return status::INVALID_PARAM_STRUCT;
     };
+    clear(params);
     let (sms_per_tpc, _) = gr_arch_sm_params(arch);
     let gpc_count = (fs.gpc_mask.count_ones() as usize).min(fs.tpc_masks.len());
     let mut num_tpc = 0u16;
@@ -6947,7 +7081,7 @@ pub fn gr_global_sm_order_for_arch(
                     }
                     let base = usize::from(num_sm) * entry_stride;
                     let words: [u16; 9] = [gpc as u16, tpc_id, sm_in_tpc, num_tpc, 0, 0, 0, 0, 0];
-                    for (w_idx, &w) in words.iter().enumerate() {
+                    for (w_idx, &w) in words.iter().take(entry_stride / 2).enumerate() {
                         let lo = (w & 0xff) as u8;
                         let hi = (w >> 8) as u8;
                         params[base + 2 * w_idx] = lo;
@@ -13144,7 +13278,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         if share != 0 && share != object.client {
             match (scope.owner_of)(share) {
                 None => return status::INVALID_OBJECT_HANDLE,
-                Some(owner) if owner != scope.caller.owner => return status::INVALID_CLIENT,
+                Some(owner) if owner != scope.caller.owner => {
+                    // stock divergence SD-1951b: 470 userspace opens /dev/nvidiactl
+                    // more than once in a process and shares a device across those files
+                    // (470 libGLX); the same process token is accepted there, unlike the
+                    // strict owner check used for the other ABIs.
+                    let same_process = scope.caller.pid != 0
+                        && (scope.isolation_of)(share) == Some(u64::from(scope.caller.pid));
+                    if !(same_process
+                        && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470)
+                    {
+                        return status::INVALID_CLIENT;
+                    }
+                }
                 Some(_) => {}
             }
         }
@@ -16140,17 +16286,22 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             channel::CLASS_GROUP => self.channel_group(object, params, scope),
             channel::CLASS_SHARE => self.context_share(object, params),
             channel::CLASS_CHANNEL
+            | channel::CLASS_CHANNEL_KEPLER_A
+            | channel::CLASS_CHANNEL_KEPLER_B
             | channel::CLASS_CHANNEL_MAXWELL
             | channel::CLASS_CHANNEL_PASCAL => self.gpfifo_channel(object, params, scope),
             channel::CLASS_COMPUTE
+            | channel::CLASS_COMPUTE_KEPLER
             | channel::CLASS_COMPUTE_MAXWELL_A
             | channel::CLASS_COMPUTE_MAXWELL_B
             | channel::CLASS_COMPUTE_PASCAL_A
             | channel::CLASS_COMPUTE_PASCAL_B
+            | channel::CLASS_GRAPHICS_KEPLER
             | channel::CLASS_3D_VOLTA
             | channel::CLASS_TWOD
             | channel::CLASS_I2M
             | channel::CLASS_COPY
+            | channel::CLASS_COPY_KEPLER
             | channel::CLASS_COPY_MAXWELL
             | channel::CLASS_COPY_PASCAL_A
             | channel::CLASS_COPY_PASCAL_B
@@ -16760,6 +16911,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             || !matches!(
                 object.class,
                 channel::CLASS_CHANNEL
+                    | channel::CLASS_CHANNEL_KEPLER_A
+                    | channel::CLASS_CHANNEL_KEPLER_B
                     | channel::CLASS_CHANNEL_MAXWELL
                     | channel::CLASS_CHANNEL_PASCAL
             )
@@ -16983,6 +17136,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(bars) => pci_bar_info(bars, params),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GPU_INFO_V1 => gpu_info_v1_for_gpu(gpu, params, self.nested),
+            CMD_GPU_BYTE_TABLE_470 => byte_table(&gpu.props, params),
             // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
             CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
                 gpu_info_v2_for_gpu(
@@ -17731,6 +17886,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 }
             }
             CMD_GPU_ECC_STATUS => {
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                {
+                    return status::NOT_SUPPORTED;
+                }
                 clear(params);
                 // 580.178.04 `_nv031075rm` (Subdevice+0x2a8 -> `_nv057872rm` on a
                 // monolithic pre-GSP RM, RM variant index 2), physical GPUs only: for a VF
@@ -18261,6 +18421,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CE_GET_CAPS_470 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
+                ce_get_caps_470(params, self.nested)
+            }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {
                     return status::INVALID_PARAM_STRUCT;
@@ -18547,15 +18710,53 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if gpu.is_gv100() && !gpu.gv100_gr_static_info_loaded {
                     return status::INVALID_STATE;
                 }
-                match &gpu.gr_fs {
-                    Some(fs) => fill_gr_info(gpu.arch(), fs, gpu.gr_max_clips(), entries),
-                    None => status::NOT_SUPPORTED,
+                let kepler = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                    && gpu.arch()[1] == 7;
+                if kepler {
+                    fill_gr_info(
+                        gpu.arch(),
+                        &kepler_gk107_gr_fs(),
+                        gpu.gr_max_clips(),
+                        entries,
+                    )
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => fill_gr_info(gpu.arch(), fs, gpu.gr_max_clips(), entries),
+                        None if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                            && gpu.arch()[0] == 0x0e0 =>
+                        {
+                            for entry in entries.iter_mut() {
+                                put(entry, 4, 0);
+                            }
+                            status::OK
+                        }
+                        None => status::NOT_SUPPORTED,
+                    }
                 }
             }
-            CMD_GR_INFO => match &gpu.gr_fs {
-                Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
-                None => status::NOT_SUPPORTED,
-            },
+            CMD_GR_INFO => {
+                let kepler = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                    && gpu.arch()[1] == 7;
+                if kepler {
+                    let entries = match gr_info_list(params, self.nested) {
+                        Some(entries) => entries,
+                        None => return status::INVALID_ARGUMENT,
+                    };
+                    fill_gr_info(
+                        gpu.arch(),
+                        &kepler_gk107_gr_fs(),
+                        gpu.gr_max_clips(),
+                        entries,
+                    )
+                } else {
+                    match &gpu.gr_fs {
+                        Some(fs) => gr_info_for_arch(gpu.arch(), fs, params, self.nested),
+                        None => status::NOT_SUPPORTED,
+                    }
+                }
+            }
             // On GV100 the live engine is published after GR load and a successful golden save.
             // Attach-time GPC/TPC masks alone do not provide the KernelGraphics static info.
             ctrl_ext3::CMD_DEV_GR_1102 if gpu.is_gv100() => gr_caps_v1(
@@ -18579,6 +18780,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 } else {
                     gr_caps_v2(&pre_gsp_gr_caps(None, false), params)
                 }
+            }
+            // Kepler under 470: 23-byte caps table (470 shim/REA: base pre-GSP table, no chip bits).
+            ctrl_ext3::CMD_DEV_GR_1102
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                gr_caps_v1(params, self.nested, status::OK, &GR_CAPS_PRE_GSP)
+            }
+            ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                gr_caps_v2_pre_gsp(&GR_CAPS_PRE_GSP, params)
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
@@ -18606,6 +18820,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 Some(_) => gr_caps_v2(&pre_gsp_gr_caps(None, false), params),
                 None => status::NOT_SUPPORTED,
             },
+            CMD_GR_GLOBAL_SM_ORDER
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                if params.len() < 4120 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                match effective_gr_fs(gpu) {
+                    Some(fs) => gr_global_sm_order_for_arch(gpu.arch(), &fs, params),
+                    None => {
+                        clear(params);
+                        status::OK
+                    }
+                }
+            }
             CMD_GR_GLOBAL_SM_ORDER => match &gpu.gr_fs {
                 Some(fs) if gpu.is_gv100() => gr_global_sm_order_gv100(fs, params),
                 Some(fs) => gpu
@@ -18664,7 +18893,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // 0x2080182c `_nv057466rm` -> `_nv039109rm` [A]: unconditionally returns NOT_SUPPORTED (0x56).
             CMD_BUS_SET_KBIF_PCIE_GEN => status::NOT_SUPPORTED,
             // 0x2080122a `_nv058170rm` [D]: active GPC mask at +0x10.
-            CMD_GR_GPC_MASK => match &gpu.gr_fs {
+            CMD_GR_GPC_MASK => match effective_gr_fs(gpu) {
                 Some(fs) => {
                     put(params, 0x10, fs.gpc_mask);
                     status::OK
@@ -18672,7 +18901,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             // 0x20800137 `_nv057803rm` [A]: forwards to 0x2080122a and writes gpcMask at +0x0.
-            CMD_GPU_GET_FERMI_GPC_INFO => match &gpu.gr_fs {
+            CMD_GPU_GET_FERMI_GPC_INFO => match effective_gr_fs(gpu) {
                 Some(fs) => {
                     put(params, 0, fs.gpc_mask);
                     status::OK
@@ -18680,7 +18909,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 None => status::NOT_SUPPORTED,
             },
             // 0x20800138 `_nv057805rm` [A]: forwards gpcId (+0x0) to 0x2080122b and writes tpcMask at +0x4.
-            CMD_GPU_GET_FERMI_TPC_INFO => match &gpu.gr_fs {
+            CMD_GPU_GET_FERMI_TPC_INFO => match effective_gr_fs(gpu) {
                 Some(fs) => {
                     put(params, 4, fs.tpc_mask_of_physical_gpc(get(params, 0)));
                     status::OK
@@ -18722,15 +18951,15 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             // Non-MIG path: `_nv041177rm` reads the table by physical gpcId (0x6cec97) and gives 0
             // for an id at or above the GPC count (0x6cec8d); `_nv057937rm` fills that table by
             // physical index and leaves fused slots at 0 (0x61b7d3..0x61b7f7). Always NV_OK.
-            CMD_GR_TPC_MASK => match &gpu.gr_fs {
+            CMD_GR_TPC_MASK => match effective_gr_fs(gpu) {
                 Some(fs) => {
                     put(params, 0x14, fs.tpc_mask_of_physical_gpc(get(params, 0x10)));
                     status::OK
                 }
                 None => status::NOT_SUPPORTED,
             },
-            CMD_GRMGR_FS_INFO => match &gpu.gr_fs {
-                Some(fs) => grmgr_fs_info(fs, params),
+            CMD_GRMGR_FS_INFO => match effective_gr_fs(gpu) {
+                Some(fs) => grmgr_fs_info(&fs, params),
                 None => status::NOT_SUPPORTED,
             },
             // The handler clears the block and the GV100 bus object adds nothing.

@@ -2615,7 +2615,11 @@ static void nv_rs_proc_init(void)
     struct path existing;
     struct proc_dir_entry *dir;
 
-    if (!nv_rs_runtime_engines())
+    /* Stock exposes /proc/driver/nvidia with or without an engine.  Desktop
+     * userspace (the 470 libGLX_nvidia/libcuda device-file setup) reads
+     * params even when a pre-GSP Kepler runs with runtime_engines=0, so the
+     * compat major-195 nodes must publish the tree too. */
+    if (!nv_rs_runtime_engines() && !nv_rs_rmapi_owns_standard_nodes())
         return;
     if (kern_path("/proc/driver/nvidia", LOOKUP_FOLLOW, &existing) == 0) {
         path_put(&existing);
