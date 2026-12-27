@@ -14153,6 +14153,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 // reads the build version (0x101) before any 0xd2 negotiation and fails
                 // with 803 on 620.73.04.
                 prefer_pre_gsp_auto_version(gpu.boot0);
+                #[cfg(not(nv_rs_edu_guest))]
                 if node.gpus.facts(gpu_id).is_some_and(|f| f.arch()[0] == 0x0e0) {
                     // The node mutex serializes GPU registration; the enclosing block
                     // covers the global LIVE_ENGINES update.
@@ -14381,10 +14382,10 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                     reset_vbios_pwr_devices_slot_locked(gpu_id);
                     release_inforom_slots(gpu_id);
                     release_live_ecc_slot(gpu_id);
+                    // The node mutex serializes GPU removal; the global LIVE_ENGINES slot
+                    // is no longer used by any live RM object of this GPU.
+                    (*ptr::addr_of_mut!(LIVE_ENGINES)).disable_kepler_stub(gpu_id);
                 }
-                // The node mutex serializes GPU removal; the global LIVE_ENGINES slot
-                // is no longer used by any live RM object of this GPU.
-                (*ptr::addr_of_mut!(LIVE_ENGINES)).disable_kepler_stub(gpu_id);
                 0
             }
             Err(error) => error,

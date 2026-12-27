@@ -280,12 +280,15 @@ u64 nv_rs_clock_monotonic_ns(void)
 u64 nv_rs_clock_tick_resolution_ns(void) { return 4000000; }
 
 /* No live GPU node in the kernel-unit host harness: the Kepler PRAMIN scrub
- * provider fails closed with INVALID_STATE. */
+ * provider fails closed with INVALID_STATE. The fixtures run serially. */
 struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
 {
     (void)gpu_id;
     return NULL;
 }
+
+void nv_rs_rmapi_kepler_scrub_lock(void) {}
+void nv_rs_rmapi_kepler_scrub_unlock(void) {}
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {
