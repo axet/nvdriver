@@ -447,6 +447,12 @@ struct nv_rs_drm_crtc {
 	u32 head;
 	struct mutex cursor_lock;
 	u32 hw_cursor_fb_id;
+	/* Active hardware-cursor bytes saved before D3hot: VRAM contents do not
+	 * survive suspend, while the compositor keeps the cursor image cached. */
+	u8 *cursor_shadow;
+	size_t cursor_shadow_size;
+	u32 cursor_shadow_offset;
+	u32 cursor_shadow_fb_id;
 };
 
 struct nv_rs_drm_connector {
@@ -665,6 +671,21 @@ static inline struct nv_rs_drm_connector *to_nv_conn(struct drm_connector *conn)
 static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb)
 {
 	return container_of(fb, struct nv_rs_drm_fb, base);
+}
+
+static void nv_rs_drm_cursor_shadow_clear(struct nv_rs_drm_device *nv_dev)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(nv_dev->crtcs); i++) {
+		struct nv_rs_drm_crtc *nv_crtc = &nv_dev->crtcs[i];
+
+		kvfree(nv_crtc->cursor_shadow);
+		nv_crtc->cursor_shadow = NULL;
+		nv_crtc->cursor_shadow_size = 0;
+		nv_crtc->cursor_shadow_offset = 0;
+		nv_crtc->cursor_shadow_fb_id = 0;
+	}
 }
 
 /* Retained framebuffer slots: two slots per head (primary and cursor). */
@@ -6194,6 +6215,7 @@ static void nv_rs_drm_release(struct drm_device *dev)
 
 	if (!nv_dev)
 		return;
+	nv_rs_drm_cursor_shadow_clear(nv_dev);
 	nv_rs_drm_clear_master(nv_dev);
 	dev->dev_private = NULL;
 	if (nv_dev->mode_config_inited) {
@@ -6734,6 +6756,141 @@ static void nv_rs_drm_fbdev_set_suspend(struct drm_device *dev, bool suspend)
 #endif
 }
 
+static int nv_rs_drm_cursor_vmap(struct nv_rs_drm_device *nv_dev,
+				 struct drm_framebuffer *fb,
+				 u32 offset, size_t size,
+				 struct nv_rs_kms_device **out_kms,
+				 struct nv_rs_kms_memory **out_mem,
+				 void **out_addr, int *out_idx)
+{
+	struct nv_rs_drm_fb *nv_fb;
+	struct nv_rs_gem_object *nv_gem;
+	struct nv_rs_kms_memory *mem;
+	struct nv_rs_kms_device *kms;
+	u64 end;
+	void *addr = NULL;
+	int idx, ret;
+
+	if (!fb)
+		return -EINVAL;
+	nv_fb = to_nv_fb(fb);
+	nv_gem = nv_fb->nv_gem;
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS)
+		return -EINVAL;
+	kms = nv_rs_kms_enter(nv_dev, &idx);
+	mem = (kms && !nv_gem->kms_disowned) ?
+	      READ_ONCE(nv_gem->kms_mem) : NULL;
+	if (!kms || !mem || !mem->is_vidmem || !mem->bar1_phys ||
+	    !nv_kms.fbdev_vmap || !nv_kms.fbdev_vunmap ||
+	    check_add_overflow((u64)offset, (u64)size, &end) ||
+	    end > mem->size) {
+		nv_rs_kms_exit(idx);
+		return -EOPNOTSUPP;
+	}
+	ret = nv_kms.fbdev_vmap(kms, mem, &addr);
+	if (ret) {
+		nv_rs_kms_exit(idx);
+		return ret;
+	}
+	*out_kms = kms;
+	*out_mem = mem;
+	*out_addr = addr;
+	*out_idx = idx;
+	return 0;
+}
+
+static void nv_rs_drm_cursor_shadow_save(struct drm_device *dev)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_crtc *crtc;
+
+	nv_rs_drm_cursor_shadow_clear(nv_dev);
+	drm_for_each_crtc(crtc, dev) {
+		struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+		struct drm_plane_state *cs;
+		struct nv_rs_kms_device *kms;
+		struct nv_rs_kms_memory *mem;
+		struct iosys_map src;
+		u64 bytes;
+		void *addr = NULL, *shadow = NULL;
+		int idx, ret;
+
+		mutex_lock(&nv_crtc->cursor_lock);
+		cs = crtc->cursor ? crtc->cursor->state : NULL;
+		if (!cs || !cs->fb || !cs->fb->pitches[0] || !cs->fb->height ||
+		    check_mul_overflow((u64)cs->fb->height,
+				       (u64)cs->fb->pitches[0], &bytes) ||
+		    !bytes) {
+			mutex_unlock(&nv_crtc->cursor_lock);
+			continue;
+		}
+		ret = nv_rs_drm_cursor_vmap(nv_dev, cs->fb, cs->fb->offsets[0],
+					    (size_t)bytes, &kms, &mem, &addr, &idx);
+		if (!ret) {
+			shadow = kvzalloc((size_t)bytes, GFP_KERNEL);
+			if (shadow) {
+				iosys_map_set_vaddr_iomem(&src,
+					(void __iomem __force *)addr);
+				iosys_map_memcpy_from(shadow, &src,
+						      cs->fb->offsets[0],
+						      (size_t)bytes);
+				mb();
+				nv_crtc->cursor_shadow = shadow;
+				nv_crtc->cursor_shadow_size = (size_t)bytes;
+				nv_crtc->cursor_shadow_offset = cs->fb->offsets[0];
+				nv_crtc->cursor_shadow_fb_id = cs->fb->base.id;
+				shadow = NULL;
+			}
+			nv_kms.fbdev_vunmap(kms, mem, addr);
+			nv_rs_kms_exit(idx);
+		}
+		mutex_unlock(&nv_crtc->cursor_lock);
+		kvfree(shadow);
+	}
+}
+
+static void nv_rs_drm_cursor_shadow_restore(struct drm_device *dev)
+{
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, dev) {
+		struct nv_rs_drm_crtc *nv_crtc = to_nv_crtc(crtc);
+		struct drm_plane_state *cs;
+		struct nv_rs_kms_device *kms;
+		struct nv_rs_kms_memory *mem;
+		struct iosys_map dst;
+		void *addr = NULL;
+		int idx, ret;
+
+		if (!nv_crtc->cursor_shadow)
+			continue;
+		mutex_lock(&nv_crtc->cursor_lock);
+		cs = crtc->cursor ? crtc->cursor->state : NULL;
+		if (!cs || !cs->fb ||
+		    cs->fb->base.id != nv_crtc->cursor_shadow_fb_id ||
+		    cs->fb->offsets[0] != nv_crtc->cursor_shadow_offset)
+			goto next;
+		ret = nv_rs_drm_cursor_vmap(nv_dev, cs->fb,
+					    nv_crtc->cursor_shadow_offset,
+					    nv_crtc->cursor_shadow_size,
+					    &kms, &mem, &addr, &idx);
+		if (!ret) {
+			iosys_map_set_vaddr_iomem(&dst,
+				(void __iomem __force *)addr);
+			iosys_map_memcpy_to(&dst, nv_crtc->cursor_shadow_offset,
+					    nv_crtc->cursor_shadow,
+					    nv_crtc->cursor_shadow_size);
+			mb();
+			nv_kms.fbdev_vunmap(kms, mem, addr);
+			nv_rs_kms_exit(idx);
+		}
+next:
+		mutex_unlock(&nv_crtc->cursor_lock);
+	}
+	nv_rs_drm_cursor_shadow_clear(nv_dev);
+}
+
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
@@ -6742,6 +6899,7 @@ static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 	if (!dev)
 		return;
 	pr_info("nvidia_rs_drm: gpu suspend cb enter gpu=%u\n", gpu_id);
+	nv_rs_drm_cursor_shadow_save(dev);
 	drm_kms_helper_poll_disable(dev);
 	nv_rs_drm_fbdev_set_suspend(dev, true);
 	/* Stop every active CRTC's vblank before the GPU enters S3.  The synthetic
@@ -6779,6 +6937,7 @@ static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 		if (crtc->state && crtc->state->active)
 			drm_crtc_vblank_on(crtc);
 	}
+	nv_rs_drm_cursor_shadow_restore(dev);
 	nv_rs_drm_fbdev_set_suspend(dev, false);
 #if defined(NV_RS_DRM_FBDEV_FULL_DIRTY)
 	/* Re-copy the fbdev shadow into VRAM: the pre-suspend VRAM surface is
