@@ -153,6 +153,10 @@ pub struct PromoteEntry {
 pub const GROUP_PARAMS: usize = 20;
 pub const SHARE_PARAMS: usize = 12;
 pub const CHANNEL_PARAMS: usize = 368;
+/// 470.256.02 `NV_CHANNEL_ALLOC_PARAMS` is 0x138 bytes: it ends at
+/// `SubProcessID` (+0x12c) and has none of the 580 confidential-compute IV,
+/// nonce or `tpcConfigID` tail (+0x130..+0x170).
+pub const CHANNEL_PARAMS_R470: usize = 0x138;
 
 /// `NV0080_CTRL_FIFO_GET_CHANNELLIST_INVALID_CHANNEL`.
 pub const INVALID_CHANNEL: u32 = 0xffff_ffff;
@@ -243,6 +247,10 @@ pub const ENGDESC_GR0: u32 = 0xd334_df00;
 pub const ENGDESC_COPY: u32 = 0x793c_eb00;
 pub const ENGDESC_NVDEC: u32 = 0x8f99_e100;
 pub const ENGDESC_NVENC: u32 = 0xe97b_6c00;
+/// `ENG_SW`: a software channel child such as `GF100_DISP_SW` (0x9072).
+pub const ENGDESC_SW: u32 = 0x95a6_f500;
+/// `NV2080_ENGINE_TYPE_SW`, as `0x906f0101` reports for a software child.
+pub const ENGINE_SW: u32 = 0x22;
 /// `NV_CHANNELGPFIFO_NOTIFICATION_TYPE_WORK_SUBMIT_TOKEN`: the default of
 /// `KernelChannel+0x38c`.
 pub const NOTIFY_WORK_SUBMIT_TOKEN: u32 = 1;
@@ -2326,6 +2334,9 @@ pub struct Object {
     pub engine_descriptor: u32,
     /// The NV2080 engine type 0x906f0101 reports.
     pub engine: u32,
+    /// Unique 16-bit class id of an `ENG_SW` child within its channel
+    /// (`pObject->classID` / `KernelChannel+0x2f8 nextObjectClassID`); 0 otherwise.
+    pub class_id: u16,
     /// Names this object for as long as the driver is loaded: its handle can be used again.
     pub serial: u64,
 }
@@ -2492,10 +2503,20 @@ impl<A: RmAlloc> Default for Table<A> {
     }
 }
 
-/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS` (3 bytes): bEnable, bSkipSubmit, bSkipEnable.
+/// `NVA06F_CTRL_GPFIFO_SCHEDULE_PARAMS`: bEnable and bSkipSubmit, plus bSkipEnable in
+/// the 3-byte 580/620 layout. 470.256.02 sends only the 2-byte `{ bEnable, bSkipSubmit }`
+/// form (the 470 export table gives `param_size = 2` for `0xa06f0103`); its missing
+/// bSkipEnable is treated as false.
 fn schedule_param_values(params: &[u8]) -> Option<(bool, bool, bool)> {
-    let bytes = params.first_chunk::<3>()?;
-    Some((bytes[0] != 0, bytes[1] != 0, bytes[2] != 0))
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+    let min = if r470 { 2 } else { 3 };
+    if params.len() < min {
+        return None;
+    }
+    let enable = params[0] != 0;
+    let skip_submit = params[1] != 0;
+    let skip_enable = params.len() >= 3 && params[2] != 0;
+    Some((enable, skip_submit, skip_enable))
 }
 
 fn word(params: &[u8], offset: usize) -> u32 {
@@ -3301,7 +3322,12 @@ impl<A: RmAlloc> Table<A> {
         owner_of: &dyn Fn(u32) -> Option<u64>,
         request: &mut ChannelRequest,
     ) -> NvStatus {
-        if request.params.len() < CHANNEL_PARAMS {
+        let min_params = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            CHANNEL_PARAMS_R470
+        } else {
+            CHANNEL_PARAMS
+        };
+        if request.params.len() < min_params {
             return status::INVALID_ARGUMENT;
         }
         let flags = word(request.params, 0x14);
@@ -3345,7 +3371,8 @@ impl<A: RmAlloc> Table<A> {
             let mut group_params = [0u8; GROUP_PARAMS];
             put(&mut group_params, 0, error);
             put(&mut group_params, 8, space_handle);
-            put(&mut group_params, 12, word(request.params, 0x16c));
+            // `NV_CHANNEL_ALLOC_PARAMS::engineType` is at +0x80 in 470 and 580.
+            put(&mut group_params, 12, word(request.params, 0x80));
             let result = self.group_alloc(
                 engine,
                 resolver,
@@ -3833,8 +3860,14 @@ impl<A: RmAlloc> Table<A> {
         }
         put(request.params, 0x84, cid);
         // Reserved output fields: hPhysChannelGroup, internalFlags, the two notifier
-        // descriptors, ProcessID, SubProcessID and the confidential-compute words.
-        for byte in request.params[0xf0..0x168].iter_mut() {
+        // descriptors, ProcessID and SubProcessID. 470 ends at +0x138, so its tail
+        // stops before the 580 confidential-compute words.
+        let zero_end = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            0x130
+        } else {
+            0x168
+        };
+        for byte in request.params[0xf0..zero_end].iter_mut() {
             *byte = core::hint::black_box(0);
         }
         status::OK
@@ -4257,6 +4290,11 @@ impl<A: RmAlloc> Table<A> {
             // Without full parameters the class is looked up by its id alone
             // (gpuGetClassByClassId), which selects CE0.
             c if is_copy_class(c) => (ENGDESC_COPY, ENGINE_COPY0),
+            c if c == crate::rmapi::gpu::CLASS_GF100_DISP_SF_USER
+                && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 =>
+            {
+                (ENGDESC_SW, ENGINE_SW)
+            }
             c if is_gr_class(c) => (ENGDESC_GR0, ENGINE_GR0),
             CLASS_NVDEC_GM107 | CLASS_NVDEC_GP100 | CLASS_NVDEC_GP104 | CLASS_NVDEC => {
                 let instance = if request.params.len() >= 12 {
@@ -4297,24 +4335,47 @@ impl<A: RmAlloc> Table<A> {
         ) {
             return status::NOT_SUPPORTED;
         }
-        // kfifoRunlistSetIdByEngine.
-        let Some(runlist) = engine.engine_runlist(ch_gpu, engine_type) else {
-            return status::INVALID_ARGUMENT;
+        let sw_child = descriptor == ENGDESC_SW;
+        let class_id = if sw_child {
+            // kchannelRegisterChild: nextObjectClassID starts at 0 and is incremented for
+            // each ENG_SW child until a value unused by a live child of this channel is found.
+            let mut next = 1u16;
+            for object in self.objects.iter().flatten() {
+                if object.client == request.client
+                    && object.channel == request.parent
+                    && object.engine_descriptor == ENGDESC_SW
+                {
+                    next = next.max(object.class_id.saturating_add(1));
+                }
+            }
+            next
+        } else {
+            0
         };
-        // A group in subcontext mode (!legacy) only accepts engines on the graphics runlist.
-        if self
-            .group(request.client, ch_group)
-            .is_some_and(|group| !group.legacy)
-            && engine.engine_runlist(ch_gpu, ENGINE_GR0) != Some(runlist)
-        {
-            return status::INVALID_ARGUMENT;
+        let mut runlist = 0;
+        if !sw_child {
+            // kfifoRunlistSetIdByEngine.
+            let Some(found) = engine.engine_runlist(ch_gpu, engine_type) else {
+                return status::INVALID_ARGUMENT;
+            };
+            runlist = found;
+            // A group in subcontext mode (!legacy) only accepts engines on the graphics runlist.
+            if self
+                .group(request.client, ch_group)
+                .is_some_and(|group| !group.legacy)
+                && engine.engine_runlist(ch_gpu, ENGINE_GR0) != Some(runlist)
+            {
+                return status::INVALID_ARGUMENT;
+            }
         }
         let Some(slot_idx) = self.objects.alloc_slot() else {
             return status::INSUFFICIENT_RESOURCES;
         };
-        let result = self.set_runlist(request.client, request.parent, runlist);
-        if result != status::OK {
-            return result;
+        if !sw_child {
+            let result = self.set_runlist(request.client, request.parent, runlist);
+            if result != status::OK {
+                return result;
+            }
         }
         if is_gr_class(request.class) {
             let Some(group) = self.group(request.client, ch_group) else {
@@ -4349,7 +4410,7 @@ impl<A: RmAlloc> Table<A> {
             if result != status::OK {
                 return result;
             }
-        } else if request.class == CLASS_NVDEC || request.class == CLASS_NVENC {
+        } else if !sw_child && (request.class == CLASS_NVDEC || request.class == CLASS_NVENC) {
             let result =
                 engine.video_object_alloc(ch_gpu, ch_id, runlist, ch_instance, request.class);
             if result != status::OK {
@@ -4364,6 +4425,7 @@ impl<A: RmAlloc> Table<A> {
             class: request.class,
             engine_descriptor: descriptor,
             engine: engine_type,
+            class_id,
             serial: self.object_serial,
         });
         status::OK
@@ -5626,7 +5688,14 @@ impl<A: RmAlloc> Table<A> {
         else {
             return status::OBJECT_NOT_FOUND;
         };
-        put(params, 4, object.class);
+        // kchannelGetClassEngineID_GM107: for ENG_SW children the SET_OBJECT class field is
+        // the per-channel software class id, while classID stays the external class id.
+        let class_engine_id = if object.engine_descriptor == ENGDESC_SW {
+            u32::from(object.class_id)
+        } else {
+            object.class & 0xffff
+        };
+        put(params, 4, class_engine_id);
         put(params, 8, object.class);
         put(params, 12, object.engine);
         status::OK

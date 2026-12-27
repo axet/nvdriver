@@ -18420,7 +18420,7 @@ mod tests {
                 pad: [0; 6],
             };
             // SAFETY: as above
-            let st = unsafe { crate::rmapi_node::modeset_vram_alloc(1, 4 << 20, 0, 0, &mut out) };
+            let st = unsafe { crate::rmapi_node::modeset_vram_alloc(1, 4 << 20, 0, 0, &mut out, false) };
             assert_eq!((st, out.size), (0, 4 << 20));
             assert_eq!(pma(), (SEQ + 6, HEAP - (6 << 20)));
             // SAFETY: as above

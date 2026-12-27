@@ -5584,6 +5584,70 @@ pub fn gpu_info_v2_with_pdi_and_gemini(
     gpu_info_v2_for_gpu(Some(pdi), gemini_board, None, true, params)
 }
 
+/// The GPU PDI 0x2080_0102 exposes for a GPU: the fuse words when the chip has
+/// them and they were read, otherwise the UUID/default value used by GSP-RM and
+/// virtual GPUs (`SD-138`). `None` on pre-GSP physical chips without fuse words.
+pub(super) fn gpu_info_pdi(gpu: &GpuFacts) -> Option<u64> {
+    if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() {
+        return gpu.gp100_pdi;
+    }
+    let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
+        u64::from_le_bytes([
+            gpu.uuid[0],
+            gpu.uuid[1],
+            gpu.uuid[2],
+            gpu.uuid[3],
+            gpu.uuid[4],
+            gpu.uuid[5],
+            0,
+            0,
+        ])
+    } else {
+        0x0000_d2c3_d23f_25ce
+    };
+    (gpu.uses_gsp_rm() || gpu.props.is_virtual).then_some(pdi)
+}
+
+/// One `NV2080_CTRL_GPU_INFO_INDEX` answer shared by `GPU_GET_INFO` (V1) and
+/// `GPU_GET_INFO_V2`, so both validate the same index set for the active ABI.
+fn gpu_info_lookup(
+    idx: u32,
+    pdi: Option<u64>,
+    gemini_board: bool,
+    props: Option<&GpuProps>,
+    tesla_brand: bool,
+    max_count: usize,
+) -> Result<u32, NvStatus> {
+    match idx {
+        // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
+        // as the kernel-side RM answers when the OS supports them.
+        // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
+        // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
+        0x11 => Ok(u32::from(tesla_brand)),
+        0x31 | 0x37 | 0x3d => Ok(1),
+        0x22 => Ok(u32::from(gemini_board)),
+        // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
+        0x23 | 0x24 => match pdi {
+            Some(pdi) if idx == 0x23 => Ok(pdi as u32),
+            Some(pdi) => Ok((pdi >> 32) as u32),
+            None => Err(status::NOT_SUPPORTED),
+        },
+        0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => Ok(0),
+        // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
+        // always uses a virtual copy, otherwise the memory manager decides.
+        0x45 => match props {
+            Some(props) => Ok(u32::from(
+                props.is_virtual || props.use_virtual_copy_on_suspend,
+            )),
+            None => Err(status::INVALID_ARGUMENT),
+        },
+        // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
+        // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
+        0x48 if max_count >= 73 => Ok(0),
+        _ => Err(status::INVALID_ARGUMENT),
+    }
+}
+
 pub(super) fn gpu_info_v2_for_gpu(
     pdi: Option<u64>,
     gemini_board: bool,
@@ -5598,33 +5662,9 @@ pub(super) fn gpu_info_v2_for_gpu(
     }
     for i in 0..count {
         let idx = get(params, 4 + 8 * i) & 0x7fff_ffff;
-        let val = match idx {
-            // 0x3d DMABUF_CAPABILITY: nvdriver exports dma-bufs (NV_ESC_EXPORT_TO_DMABUF_FD),
-            // as the kernel-side RM answers when the OS supports them.
-            // 0x11 TESLA_GRID_VWS_CAPABILITY follows the board's Tesla brand flag;
-            // unconditionally answering 1 made libnvidia-ml report GeForce boards as Tesla.
-            0x11 => u32::from(tesla_brand),
-            0x31 | 0x37 | 0x3d => 1,
-            0x22 => u32::from(gemini_board),
-            // `_nv029324rm` ends the list with 0x56 when the chip has no PDI fuse words.
-            0x23 | 0x24 => match pdi {
-                Some(pdi) if idx == 0x23 => pdi as u32,
-                Some(pdi) => (pdi >> 32) as u32,
-                None => return status::NOT_SUPPORTED,
-            },
-            0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 => 0,
-            // _nv029324rm [D/E], COMPR_BIT_BACKING_COPY_TYPE. A virtual GPU
-            // always uses a virtual copy, otherwise the memory manager decides.
-            0x45 => {
-                let Some(props) = props else {
-                    return status::INVALID_ARGUMENT;
-                };
-                u32::from(props.is_virtual || props.use_virtual_copy_on_suspend)
-            }
-            // 0x48 GPU_CXL_DEVICE: added in R620 (588-byte / 73-entry layout); keep rejected on
-            // 564-byte (580) and 580-byte (615) layouts while supporting R620-on-R580 588-byte blocks.
-            0x48 if max_count >= 73 => 0,
-            _ => return status::INVALID_ARGUMENT,
+        let val = match gpu_info_lookup(idx, pdi, gemini_board, props, tesla_brand, max_count) {
+            Ok(val) => val,
+            Err(st) => return st,
         };
         put(params, 8 + 8 * i, val);
     }
@@ -5652,30 +5692,51 @@ fn gpu_info_v1_for_gpu(gpu: &GpuFacts, params: &[u8], nested: &mut [u8]) -> NvSt
         Ok(count) => count,
         Err(st) => return st,
     };
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+    let max_count = crate::rmapi::abi::gpu_info_max_list_size();
     let gemini = is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id);
+    let pdi = gpu_info_pdi(gpu);
     for i in 0..count {
         let entry = &mut nested[i * 8..i * 8 + 8];
         let idx = get(entry, 0);
-        let val = match idx {
-            0x11 => u32::from(gpu.is_tesla_brand()),
-            0x20 | 0x21 | 0x26 | 0x27 | 0x2a | 0x2d | 0x3a | 0x3b | 0x3c | 0x3e | 0x44 | 0x48 => 0,
-            0x22 => u32::from(gemini),
-            0x31 | 0x37 | 0x3d => 1,
-            0x45 => u32::from(gpu.props.is_virtual || gpu.props.use_virtual_copy_on_suspend),
-            _ => return status::INVALID_ARGUMENT,
+        let val = if r470 && matches!(idx, 0x20 | 0x21 | 0x26) {
+            // 470 userspace queries 0x21 and 0x26 on GK107, which 580's V2
+            // rejects; 470's own V1 answers them with zero.
+            0
+        } else {
+            match gpu_info_lookup(
+                idx,
+                pdi,
+                gemini,
+                Some(&gpu.props),
+                gpu.is_tesla_brand(),
+                max_count,
+            ) {
+                Ok(val) => val,
+                Err(st) => return st,
+            }
         };
         put(entry, 4, val);
     }
     status::OK
 }
 
+/// The fixed Kepler CE caps word returned by 470 `0x20802a01` and `0x20802a03` for
+/// COPY0/COPY1 and their decompression counterparts.
+///
+/// stock divergence SD-1951: the Kepler caps value is fixed here rather than queried
+/// from the chip's CE HAL.
+fn ce_caps_470(engine: u32) -> Option<u16> {
+    match engine {
+        9 | 10 | 0x40 | 0x41 => Some(0x0361),
+        _ => None,
+    }
+}
+
 /// 470 `0x208002a01` `NV2080_CTRL_CMD_CE_GET_CAPS` (16 bytes): `engineType` (+0),
 /// `capsTblSize` (+4, must be 2), and a user pointer (+8) to the two-byte caps word.
 /// The 470 handler fills the caps through that pointer (`_nv038650rm`); on Kepler the
 /// two copy engines report caps 0x0361.
-///
-/// stock divergence SD-1951: the GV100/Kepler caps value is fixed here rather than
-/// queried from the chip's CE HAL.
 fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
     if params.len() != 16 {
         return status::INVALID_PARAM_STRUCT;
@@ -5683,15 +5744,78 @@ fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
     if get(params, 4) != 2 {
         return status::INVALID_ARGUMENT;
     }
-    let engine = get(params, 0);
-    let cap: u16 = match engine {
-        9 | 10 | 0x40 | 0x41 => 0x0361,
-        _ => return status::NOT_SUPPORTED,
+    let Some(cap) = ce_caps_470(get(params, 0)) else {
+        return status::NOT_SUPPORTED;
     };
     if nested.len() < 2 || quad(params, 8) == 0 {
         return status::INVALID_ARGUMENT;
     }
     crate::le::idx::put_u16(nested, 0, cap);
+    status::OK
+}
+
+/// 470 `0x90720101` `NV9072_CTRL_CMD_NOTIFY_ON_VBLANK` (8 bytes: `data` +0,
+/// `bHeadDisabled` +4). The 470 fallback handler `_nv018987rm` validates `data` is 0 or 1,
+/// registers the vblank callback, and returns `bHeadDisabled` from the head state. On this
+/// no-engine Kepler path the head is reported active (`bHeadDisabled` = 0).
+///
+/// stock divergence SD-1951: no hardware vblank callback is registered; the head is
+/// reported not disabled.
+fn disp_sw_notify_on_vblank_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 0) & !1 != 0 {
+        return status::INVALID_ARGUMENT;
+    }
+    put(params, 4, 0);
+    status::OK
+}
+
+/// 470 `0x208002a03` `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (8 bytes): `ceEngineType` (+0)
+/// and the two-byte `capsTbl` (+4). The 470 handler (`_nv038649rm`) looks up the CE
+/// object and copies its caps table; on Kepler the present copy engines report the
+/// same 0x0361 word as `0x20802a01`.
+fn ce_get_caps_v2_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let Some(cap) = ce_caps_470(get(params, 0)) else {
+        return status::NOT_SUPPORTED;
+    };
+    crate::le::idx::put_u16(params, 4, cap);
+    status::OK
+}
+
+/// 470 `0x9096_0106` `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_SIZE` (12 bytes):
+/// `indexStart` (+0), `indexEnd` (+4), `tableType` (+8, unchanged). The 470 fallback
+/// handler (`_nv041313rm`, e39 == 0 on GK10x) writes indexStart 1 and indexEnd 15 for
+/// a non-colour table, and the colour table count - 1 for tableType 1; this Kepler
+/// colour table has 16 entries, so both answers are (1, 15). No tableType check is made
+/// on that path.
+///
+/// stock divergence SD-1951: the colour table end is fixed at 15 rather than read from
+/// the chip's ZBC table state.
+fn zbc_clear_table_size_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 0, 1);
+    put(params, 4, 15);
+    status::OK
+}
+
+/// 470 `0x9096_0107` `NV9096_CTRL_CMD_GET_ZBC_CLEAR_TABLE_ENTRY` (56 bytes): the
+/// GK10x fallback path of `_nv041312rm` (e39 == e3a == 0) returns OK without writing
+/// the entry, so the caller's zeroed `bIndexValid` (+0x30) stays false and value/format
+/// fields stay as sent.
+///
+/// stock divergence SD-1951: no ZBC clear-table entry is served; every index reports
+/// `bIndexValid` false instead of reading the chip's ZBC state.
+fn zbc_clear_table_entry_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 56 {
+        return status::INVALID_PARAM_STRUCT;
+    }
     status::OK
 }
 
@@ -15645,14 +15769,13 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                     return status::INVALID_STATE;
                 };
                 if aperture != Aperture::Video
-                    || !self
-                        .gpus
-                        .facts(gpu)
-                        .is_some_and(|facts| matches!(facts.arch()[0], 0x110 | 0x120 | 0x130))
+                    || !self.gpus.facts(gpu).is_some_and(|facts| {
+                        matches!(facts.arch()[0], 0x0e0 | 0x110 | 0x120 | 0x130)
+                    })
                 {
                     return status::NOT_SUPPORTED;
                 }
-                // A framebuffer-backed Maxwell/Pascal channel maps its USERD through BAR1.
+                // A framebuffer-backed Kepler/Maxwell/Pascal channel has its USERD in VRAM.
                 memory::ADDR_SPACE_FBMEM
             }
             // An object without a GPU behind it.
@@ -16145,15 +16268,21 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
         kernel: bool,
         params: &mut [u8],
     ) -> NvStatus {
-        let kernel_cb_ex = if kernel
-            && class == event::CLASS_KERNEL_CALLBACK_EX
-            && params.len() >= event::PARAMS
-        {
-            let ptr = u64::from_le_bytes(params[16..24].try_into().unwrap());
-            self.os.read_kernel_callback_ex(ptr)
+        let wide = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+            && params.len() >= event::PARAMS_R470;
+        let cb_min = if wide {
+            event::PARAMS_R470
         } else {
-            None
+            event::PARAMS
         };
+        let kernel_cb_ex =
+            if kernel && class == event::CLASS_KERNEL_CALLBACK_EX && params.len() >= cb_min {
+                let off = if wide { 0x18 } else { 16 };
+                let ptr = crate::le::idx::u64(params, off);
+                self.os.read_kernel_callback_ex(ptr)
+            } else {
+                None
+            };
         let classes = &mut *self.classes;
         let entries = &classes.entries;
         let client = object.client;
@@ -16250,6 +16379,12 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
                 }
                 (Kind::Channel, channel::CMD_CLASS_ENGINE_ID) => {
                     classes.channels.class_engine_id(client, handle, params)
+                }
+                (Kind::EngineObject, ctrl_ext10::CMD_CLS_9072_0101)
+                    if object.class == CLASS_GF100_DISP_SF_USER
+                        && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 =>
+                {
+                    disp_sw_notify_on_vblank_470(params)
                 }
                 (Kind::Channel, channel::CMD_CHANNEL_SCHEDULE) => classes
                     .channels
@@ -17001,6 +17136,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         params: &mut [u8],
         scope: &Scope,
     ) -> NvStatus {
+        // 470 Kepler: GF100_DISP_SW is a software channel descendant (`ENG_SW`), not a
+        // plain display BinaryApi placeholder.
+        if object.class == CLASS_GF100_DISP_SF_USER
+            && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+        {
+            return self.engine_object(object, params);
+        }
         // On a Turing–Rubin GPU run by GSP-RM these live in GSP-RM (the kernel's gsp_route.rs / gsp_bringup.rs
         // makes them there, or fails the allocation); nvdriver keeps a plain child for the handle: channel groups,
         // context shares, channels, compute/3D/2D/I2M/copy/media objects, display objects, sync/export objects,
@@ -18430,42 +18572,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             },
             CMD_GPU_INFO_V1 => gpu_info_v1_for_gpu(gpu, params, self.nested),
             CMD_GPU_BYTE_TABLE_470 => byte_table(&gpu.props, params),
-            // Pascal (GP100..GP108) and Volta (GV100): the fuse PDI stock prints, when the words were read.
-            CMD_GPU_INFO_V2 if pdi_fuse_offsets(gpu).is_some() && gpu.gp100_pdi.is_some() => {
-                gpu_info_v2_for_gpu(
-                    gpu.gp100_pdi,
-                    is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
-                    params,
-                )
-            }
-            CMD_GPU_INFO_V2 => {
-                let pdi = if gpu.uuid.iter().any(|&b| b != 0) {
-                    u64::from_le_bytes([
-                        gpu.uuid[0],
-                        gpu.uuid[1],
-                        gpu.uuid[2],
-                        gpu.uuid[3],
-                        gpu.uuid[4],
-                        gpu.uuid[5],
-                        0,
-                        0,
-                    ])
-                } else {
-                    0x0000_d2c3_d23f_25ce
-                };
-                // Without fuse words there is no PDI (stock divergence SD-138). Not compared with
-                // stock: GSP-RM and virtual GPUs keep the bytes of the UUID.
-                let pdi = (gpu.uses_gsp_rm() || gpu.props.is_virtual).then_some(pdi);
-                gpu_info_v2_for_gpu(
-                    pdi,
-                    is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
-                    Some(&gpu.props),
-                    gpu.is_tesla_brand(),
-                    params,
-                )
-            }
+            CMD_GPU_INFO_V2 => gpu_info_v2_for_gpu(
+                gpu_info_pdi(gpu),
+                is_multi_gpu_board(gpu.pci_device_id, gpu.pci_subsystem_id),
+                Some(&gpu.props),
+                gpu.is_tesla_brand(),
+                params,
+            ),
             // `_nv057450rm` (`0x20801816`, 18 B, subdevice): the PEX lane error status and
             // the four lane error counters. The register reader is established for the
             // GM107..GV100 bindings only, so Kepler and unknown chips keep NOT_SUPPORTED.
@@ -19832,6 +19945,24 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_CE_GET_CAPS_470 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
                 ce_get_caps_470(params, self.nested)
+            }
+            ctrl_ext6::CMD_CE_2A03
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                ce_get_caps_v2_470(params)
+            }
+            ctrl_ext10::CMD_CLS_9096_0106
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                zbc_clear_table_size_470(params)
+            }
+            ctrl_ext10::CMD_CLS_9096_0107
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0 =>
+            {
+                zbc_clear_table_entry_470(params)
             }
             CMD_CE_ALL_CAPS if let Some(topology) = gpu.gp104_topology => {
                 let Some(reply) = params.get_mut(..136) else {

@@ -15241,6 +15241,11 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 // reads the build version (0x101) before any 0xd2 negotiation and fails
                 // with 803 on 620.73.04.
                 prefer_pre_gsp_auto_version(gpu.boot0);
+                if node.gpus.facts(gpu_id).is_some_and(|f| f.arch()[0] == 0x0e0) {
+                    // The node mutex serializes GPU registration; the enclosing block
+                    // covers the global LIVE_ENGINES update.
+                    (*ptr::addr_of_mut!(LIVE_ENGINES)).enable_kepler_stub(gpu_id);
+                }
                 minor as i32
             }
             Err(error) => error,
@@ -15468,6 +15473,9 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
                     release_inforom_slots(gpu_id);
                     release_live_ecc_slot(gpu_id);
                 }
+                // The node mutex serializes GPU removal; the global LIVE_ENGINES slot
+                // is no longer used by any live RM object of this GPU.
+                (*ptr::addr_of_mut!(LIVE_ENGINES)).disable_kepler_stub(gpu_id);
                 0
             }
             Err(error) => error,
@@ -17434,6 +17442,32 @@ pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Resul
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_rmapi_kepler_pci_get(gpu_id: u32) -> *mut core::ffi::c_void;
+    fn nv_rs_rmapi_kepler_scrub_lock();
+    fn nv_rs_rmapi_kepler_scrub_unlock();
+}
+
+/// Reads a Kepler GPU's PTIMER through the live node's refcounted PCI lease.
+/// Kepler has no pre-GSP engine activation (`LiveEnginePool::by_gpu_mut` is empty), so
+/// this is the fallback behind `Engine::read_ptimer_checked` for `0x20800403`.
+/// `NOT_SUPPORTED` when the node is absent or not a Kepler GPU; a failed BAR0 read or
+/// a bad PTIMER word is the status `tmr::time_ns` gives it.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn kepler_read_ptimer(gpu_id: u32) -> Result<u64, NvStatus> {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; the lease is released once through `raw_put`, and
+    // `pci_read32_checked` only issues bounded BAR0 register accesses.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        if pci.is_null() {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let res = nv_rs_core::rmapi::providers::tmr::time_ns(|reg| {
+            crate::rmapi_engine::pci_read32_checked(pci, u64::from(reg)).ok()
+        });
+        crate::pci::raw_put(pci);
+        res
+    }
 }
 
 /// CPU-zeroes `[offset, offset + bytes)` of a Kepler GPU's VRAM through the
@@ -17449,13 +17483,21 @@ pub(crate) fn scrub_kepler_video_memory(gpu_id: u32, offset: u64, bytes: u64) ->
     // refcounted PCI lease; the lease is released once through `raw_put`, and
     // `pramin_zero_checked` only issues bounded BAR0 register accesses.
     unsafe {
+        // The node and RM API locks are held by the caller for the synchronous
+        // path, while modeset_vram_alloc() runs this outside both locks. The
+        // PRAMIN window selector needs one scrubber at a time on the chip.
+        nv_rs_rmapi_kepler_scrub_lock();
         let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
-        if pci.is_null() {
-            return nv_rs_core::rmapi::status::INVALID_STATE;
+        let res = if pci.is_null() {
+            Err(nv_rs_core::rmapi::status::INVALID_STATE)
+        } else {
+            crate::rmapi_engine::pramin_zero_checked(pci, offset, bytes)
+                .and_then(|()| crate::rmapi_engine::flush_bus_mask_checked_pci(pci, 1))
+        };
+        if !pci.is_null() {
+            crate::pci::raw_put(pci);
         }
-        let res = crate::rmapi_engine::pramin_zero_checked(pci, offset, bytes)
-            .and_then(|()| crate::rmapi_engine::flush_bus_mask_checked_pci(pci, 1));
-        crate::pci::raw_put(pci);
+        nv_rs_rmapi_kepler_scrub_unlock();
         match res {
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
@@ -17570,6 +17612,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
     align: u64,
     flags: u32,
     out: &mut crate::modeset_ffi::NvRsModesetVramAlloc,
+    defer_scrub: bool,
 ) -> i32 {
     unsafe {
         if size == 0 || (align != 0 && !align.is_power_of_two()) {
@@ -17578,6 +17621,13 @@ pub(crate) unsafe fn modeset_vram_alloc(
         let Some(node) = live_rmapi_node_mut() else {
             return -19; // -ENODEV
         };
+        // Only Kepler's no-engine fallback does a synchronous CPU PRAMIN zero,
+        // which modeset_ffi runs after dropping both shared RM locks.
+        let defer_kepler_scrub = defer_scrub
+            && node
+                .gpus
+                .facts(gpu_id)
+                .is_some_and(|facts| facts.arch()[0] == 0x0e0);
         let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus, page_geom)) =
             modeset_vram_window(node, gpu_id)
         else {
@@ -17612,7 +17662,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             0x00
         };
-        let (granted, handle, gpu_gen) = match kernel_vram_alloc(
+        let (granted, handle, gpu_gen, zero_pending) = match kernel_vram_alloc(
             node,
             gpu_id,
             MODESET_VRAM_CLIENT,
@@ -17624,6 +17674,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             pte_kind,
             is_turing_plus,
             page_geom,
+            defer_kepler_scrub,
         ) {
             Ok(v) => v,
             Err(e) => return e,
@@ -17641,7 +17692,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
             pte_kind,
             bar1_mappable: u8::from(is_bar1),
-            pad: [0; 6],
+            pad: [u8::from(zero_pending), 0, 0, 0, 0, 0],
         };
         0
     }
@@ -17671,7 +17722,8 @@ unsafe fn kernel_vram_alloc(
     pte_kind: u8,
     is_turing_plus: bool,
     page_geom: nv_rs_core::rmapi::memory::PageGeometry,
-) -> Result<(nv_rs_core::rmapi::memory::Video, u32, u32), i32> {
+    defer_scrub: bool,
+) -> Result<(nv_rs_core::rmapi::memory::Video, u32, u32, bool), i32> {
     unsafe {
         let block = &mut *ptr::addr_of_mut!(MODESET_VRAM_BLOCK);
         let eff_align = align.max(nv_rs_core::rmapi::memory::FRAME);
@@ -17684,7 +17736,7 @@ unsafe fn kernel_vram_alloc(
         // neither skips a live SCRUBBING span nor sees an unclean CE retire.
         // `Fallback` is not a finished scrub: zero it before scanout can map it,
         // the way a client 0x40 alloc does.
-        let granted = {
+        let (granted, zero_pending) = {
             let engine = &mut *ptr::addr_of_mut!(LIVE_ENGINES);
             match gpu::grant_client_video_for_geom(
                 &mut node.classes.memory,
@@ -17695,22 +17747,26 @@ unsafe fn kernel_vram_alloc(
                 is_turing_plus,
                 page_geom,
             ) {
-                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => video,
+                Ok(nv_rs_core::rmapi::memory::ScrubGrant::Clean(video)) => (video, false),
                 Ok(nv_rs_core::rmapi::memory::ScrubGrant::Fallback(video)) => {
-                    if nv_rs_core::rmapi::channel::zero_granted_video(
-                        &node.classes.memory,
-                        engine,
-                        &node.classes.channels,
-                        gpu_id,
-                        &video,
-                        pte_kind,
-                    )
-                    .is_err()
-                    {
-                        node.classes.memory.free_scatter_id(video.scatter_id);
-                        return Err(-12); // -ENOMEM
+                    if defer_scrub {
+                        (video, true)
+                    } else {
+                        if nv_rs_core::rmapi::channel::zero_granted_video(
+                            &node.classes.memory,
+                            engine,
+                            &node.classes.channels,
+                            gpu_id,
+                            &video,
+                            pte_kind,
+                        )
+                        .is_err()
+                        {
+                            node.classes.memory.free_scatter_id(video.scatter_id);
+                            return Err(-12); // -ENOMEM
+                        }
+                        (video, false)
                     }
-                    video
                 }
                 Err(st) if st == nv_rs_core::rmapi::status::INVALID_ARGUMENT => return Err(EINVAL),
                 Err(_) => return Err(-12), // -ENOMEM
@@ -17766,7 +17822,7 @@ unsafe fn kernel_vram_alloc(
         // stock's PMA runs `_memmgrPmaStatsUpdateCb` at the end of every `pmaAllocatePages`, whoever allocates; the
         // modeset and HMM callers are outside any escape, so RUSD's `pmaMemoryInfo` is written here
         crate::gsp_route::rusd_mem_refresh(node);
-        Ok((granted, handle, gpu_gen))
+        Ok((granted, handle, gpu_gen, zero_pending))
     }
 }
 
@@ -18156,7 +18212,7 @@ pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32>
             base: heap_base,
             last: client_last,
         };
-        let (granted, handle, _) = kernel_vram_alloc(
+        let (granted, handle, _, _) = kernel_vram_alloc(
             node,
             gpu_id,
             HMM_VRAM_CLIENT,
@@ -18168,6 +18224,7 @@ pub(crate) unsafe fn hmm_vram_root_alloc(gpu_id: u32) -> Result<(u64, u32), i32>
             0,
             is_turing_plus,
             page_geom,
+            false,
         )?;
         Ok((granted.offset, handle))
     }

@@ -63,6 +63,8 @@ struct nv_rs_kms_device {
     bool kep_lut_loaded;
     bool kep_lut_active;
     u8 kep_lut_buffer;
+    u8 kep_lut_active_buffer;
+    bool kep_lut_pending;
     const void *kep_lut_cur;
     u32 kep_lut_size;
     u32 kep_lut_lo;
@@ -74,6 +76,7 @@ static void writew(u16 v, void *p) { memcpy(p, &v, sizeof(v)); }
 __include_constants__
 __include_extract__
 __include_prepare__
+__include_commit__
 
 static u8 va[NV_KEP_LUT_TOTAL_BYTES];
 
@@ -111,6 +114,8 @@ int main(void)
     assert(kms_kepler_lut_prepare(&dev, lut, 256U, true) == 0);
     assert(dev.kep_lut_active && dev.kep_lut_loaded && dev.kep_lut_size == 256U);
     assert(dev.kep_lut_buffer == 1U);
+    assert(dev.kep_lut_active_buffer == 0U);
+    assert(dev.kep_lut_pending);
     assert(dev.kep_lut_origin == (u32)((0x00400000ULL + NV_KEP_LUT_BUFFER_STRIDE) >> 8));
     assert(dev.kep_lut_lo == (NV_KEP_LUT_LO_ENABLE | NV_KEP_LUT_MODE_257));
     assert(rd16(&va[NV_KEP_LUT_BUFFER_STRIDE + 0U]) == 0x6000U + kep_lut_extract14(lut[0].red));
@@ -132,17 +137,37 @@ int main(void)
     assert(dev.kep_lut_buffer == 1U);
     assert(va[NV_KEP_LUT_BUFFER_STRIDE] == 0xaaU);
 
-    /* A property change always uploads, flipping to the other buffer. */
+    /* A confirmed submission makes buffer 1 the active table. */
+    kms_kepler_lut_commit(&dev);
+    assert(!dev.kep_lut_pending);
+    assert(dev.kep_lut_active_buffer == 1U);
+
+    /* A property change uploads the spare buffer 0; a pre-submit retry reuses
+     * the already-prepared buffer 0 instead of rotating into active buffer 1. */
     assert(kms_kepler_lut_prepare(&dev, lut, 256U, true) == 0);
     assert(dev.kep_lut_buffer == 0U);
+    assert(dev.kep_lut_active_buffer == 1U);
+    assert(dev.kep_lut_pending);
     assert(dev.kep_lut_origin == (u32)(0x00400000ULL >> 8));
     assert(rd16(&va[0U]) == 0x6000U + kep_lut_extract14(lut[0].red));
+    memset(va + NV_KEP_LUT_BUFFER_STRIDE, 0xaa, NV_KEP_LUT_BUFFER_STRIDE);
+    assert(kms_kepler_lut_prepare(&dev, lut, 256U, true) == 0);
+    assert(dev.kep_lut_buffer == 0U);
+    assert(dev.kep_lut_active_buffer == 1U);
+    assert(dev.kep_lut_pending);
+    assert(va[NV_KEP_LUT_BUFFER_STRIDE] == 0xaaU);
+    kms_kepler_lut_commit(&dev);
+    assert(!dev.kep_lut_pending);
+    assert(dev.kep_lut_active_buffer == 0U);
 
     /* 1024 entries select the 1025-entry interpolate mode and upload into the
      * other buffer. */
     assert(kms_kepler_lut_prepare(&dev, lut, 1024U, false) == 0);
     assert(dev.kep_lut_size == 1024U);
     assert(dev.kep_lut_buffer == 1U);
+    kms_kepler_lut_commit(&dev);
+    assert(!dev.kep_lut_pending);
+    assert(dev.kep_lut_active_buffer == 1U);
     assert(dev.kep_lut_lo == (NV_KEP_LUT_LO_ENABLE | NV_KEP_LUT_MODE_1025));
     assert(rd16(&va[NV_KEP_LUT_BUFFER_STRIDE + 1024U * 8U + 4U]) ==
            0x6000U + kep_lut_extract14(lut[1023U].blue));
@@ -189,6 +214,7 @@ class TestModesetGammaLut(unittest.TestCase):
             .replace("__include_constants__", consts)
             .replace("__include_extract__", extract_function(source, "static u16 kep_lut_extract14("))
             .replace("__include_prepare__", extract_function(source, "static int kms_kepler_lut_prepare("))
+            .replace("__include_commit__", extract_function(source, "static void kms_kepler_lut_commit("))
         )
         with tempfile.TemporaryDirectory() as tmp:
             cfile = Path(tmp) / "test.c"

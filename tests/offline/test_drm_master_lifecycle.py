@@ -223,6 +223,7 @@ static inline struct nv_rs_drm_device *to_nv_drm_dev(struct drm_device *d) {
 }
 static inline u64 nv_rs_drm_issuer_id(struct drm_file *fp) { (void)fp; return 0; }
 static void nv_rs_drm_retained_clear(struct nv_rs_drm_device *d) { (void)d; }
+static void nv_rs_drm_cursor_shadow_clear(struct nv_rs_drm_device *d) { (void)d; }
 static void nv_rs_drm_retain_unconfirmed(struct nv_rs_drm_device *d) { d->kms_close_unconfirmed = true; }
 
 /* Event log to verify exact ordering of set_drm_master and unplug calls. */
