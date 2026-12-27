@@ -4244,6 +4244,23 @@ impl<A: RmAlloc> Table<A> {
         status::OK
     }
 
+    /// The lowest nonzero class id unused by an `ENG_SW` child of `channel`.
+    fn next_sw_class_id(&self, client: u32, channel: u32) -> Option<u16> {
+        let mut candidate = 1u16;
+        loop {
+            let used = self.objects.iter().flatten().any(|object| {
+                object.client == client
+                    && object.channel == channel
+                    && object.engine_descriptor == ENGDESC_SW
+                    && object.class_id == candidate
+            });
+            if !used {
+                return Some(candidate);
+            }
+            candidate = candidate.checked_add(1)?;
+        }
+    }
+
     /// 0xc3c0 and 0xc3b5: `chandesConstruct_IMPL`, then the class constructor.
     #[inline(never)]
     pub fn object_alloc(
@@ -4339,16 +4356,10 @@ impl<A: RmAlloc> Table<A> {
         let class_id = if sw_child {
             // kchannelRegisterChild: nextObjectClassID starts at 0 and is incremented for
             // each ENG_SW child until a value unused by a live child of this channel is found.
-            let mut next = 1u16;
-            for object in self.objects.iter().flatten() {
-                if object.client == request.client
-                    && object.channel == request.parent
-                    && object.engine_descriptor == ENGDESC_SW
-                {
-                    next = next.max(object.class_id.saturating_add(1));
-                }
-            }
-            next
+            let Some(class_id) = self.next_sw_class_id(request.client, request.parent) else {
+                return status::INSUFFICIENT_RESOURCES;
+            };
+            class_id
         } else {
             0
         };
@@ -7565,6 +7576,30 @@ mod unit_tests {
         fn evict_ctx(&mut self, _: u32, _: u32, _: u32, _: Instance) -> NvStatus {
             status::OK
         }
+    }
+
+    #[test]
+    fn software_child_class_ids_skip_occupied_ids_and_wrap_past_65535() {
+        let mut table = Table::new();
+        let insert = |table: &mut Table, handle: u32, class_id: u16| {
+            let slot = table.objects.alloc_slot().expect("object slot");
+            table.objects[slot] = Some(Object {
+                client: 1,
+                handle,
+                channel: 2,
+                class: crate::rmapi::gpu::CLASS_GF100_DISP_SF_USER,
+                engine_descriptor: ENGDESC_SW,
+                engine: ENGINE_SW,
+                class_id,
+                serial: u64::from(handle),
+            });
+        };
+        insert(&mut table, 3, u16::MAX);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(1));
+        insert(&mut table, 4, 1);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(2));
+        insert(&mut table, 5, 2);
+        assert_eq!(table.next_sw_class_id(1, 2), Some(3));
     }
 
     #[test]
