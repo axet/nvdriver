@@ -625,7 +625,7 @@ MODULE_PARM_DESC(kep_go,
 		 "powered the whole block down) (default 0; bit 13/8192, the run-50 "
 		 "clksor bit-16 RMW, is refuted -- it powers the block down and is removed)");
 
-static bool kep_restore_globals;
+static bool kep_restore_globals = true;
 module_param(kep_restore_globals, bool, 0444);
 MODULE_PARM_DESC(kep_restore_globals,
 		 "Kepler B1: restore the three display-engine global words that only the VBIOS "
@@ -1147,6 +1147,7 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_ERR_CODE(chid)          (0x000101f8U + (chid) * 12U)  /* 0x6101f8 */
 #define NV_KEP_ERR_INTR                0x0001009cU   /* 0x61009c */
 #define NV_KEP_INTR_STATUS             0x00010088U   /* 0x610088 */
+#define NV_KEP_DISP_ACCESS             0x00010488U   /* 0x610488, bit0 cleared by 470 _nv017043rm */
 #define NV_KEP_UEVENT_STATUS           0x0001008cU   /* 0x61008c */
 #define NV_KEP_SUPER_INTR              0x000100acU   /* 0x6100ac */
 #define NV_KEP_INTR_1                  0x00010024U   /* 0x610024, NV50_PDISPLAY_INTR_1 */
@@ -1767,6 +1768,9 @@ struct nv_rs_kms_device {
 	/* Set only after every submitted Kepler head has a confirmed disable. Scanout
 	 * VRAM and DRM framebuffer ownership stay retained until this is true. */
 	bool kep_quiesce_confirmed;
+	/* B1 was torn down for system sleep; the resume callback re-runs B1 init
+	 * before DRM's hotplug commit can program the head. */
+	bool kep_suspend_restore;
 	bool kep_bus_master_on; /* B1 turned on PCI bus master; fini must turn it back off. */
 	void __iomem *kep_bar0;
 	u64 kep_inst_vram;
@@ -1789,6 +1793,11 @@ struct nv_rs_kms_device {
 	u32 kep_dp_ch;
 	bool kep_dp_trained;
 	u32 kep_sor;
+	u32 kep_resume_sor;
+	u32 kep_resume_sor_head;
+	u32 kep_resume_sor_proto;
+	u32 kep_resume_sor_clock;
+	bool kep_resume_sor_valid;
 	u32 kep_sor_head;
 	u32 kep_sor_proto;
 	u32 kep_sor_clock;
@@ -2568,33 +2577,47 @@ static void kms_vblank_work_fn(struct work_struct *work)
 		up_read(&nv_rs_drm_cbs_rwsem);
 	}
 
-	if (dev->gpu_id && nv_rs_kms_wq &&
-	    (atomic_read(&hs->vblank_enabled) || sem_active || need_virtual_rearm)) {
-		unsigned long delay = kms_vblank_delay_jiffies(hs);
+	if (dev->gpu_id && nv_rs_kms_wq) {
+		unsigned long flags;
 
-		/* Consume hw_vblank_seen on each work pass: while real HW vblank IRQs keep
-		 * arriving, back off the synthetic timer to a watchdog interval; if HW IRQs
-		 * stop and the watchdog expires, resume mode-rate cadence immediately. */
-		if (!need_virtual_rearm && atomic_xchg(&hs->hw_vblank_seen, 0))
-			delay = max_t(unsigned long, delay * 4UL, msecs_to_jiffies(100));
-		queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, delay);
+		/* Re-check under vblank_work_lock before requeueing: kms_disable_vblank()
+		 * clears vblank_enabled and cancels the work under that lock, so a work
+		 * pass that already decided to run on must not queue itself again after
+		 * the disable and leave a delayed work pending across system suspend. */
+		spin_lock_irqsave(&hs->vblank_work_lock, flags);
+		if (atomic_read(&hs->vblank_enabled) ||
+		    kms_vblank_sem_active(hs) || need_virtual_rearm) {
+			unsigned long delay = kms_vblank_delay_jiffies(hs);
+
+			/* Consume hw_vblank_seen on each work pass: while real HW vblank IRQs keep
+			 * arriving, back off the synthetic timer to a watchdog interval; if HW IRQs
+			 * stop and the watchdog expires, resume mode-rate cadence immediately. */
+			if (!need_virtual_rearm && atomic_xchg(&hs->hw_vblank_seen, 0))
+				delay = max_t(unsigned long, delay * 4UL, msecs_to_jiffies(100));
+			queue_delayed_work(nv_rs_kms_wq, &hs->vblank_work, delay);
+		}
+		spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 	}
 }
 
 static void kms_vblank_irq_trampoline(unsigned long user_data, u32 head)
 {
 	struct nv_rs_kms_device *dev = (struct nv_rs_kms_device *)user_data;
+	struct nv_rs_kms_head_state *hs;
+	unsigned long flags;
 
 	if (!dev || head >= NV_RS_KMS_MAX_HEADS)
 		return;
-	atomic_set(&dev->heads[head].hw_vblank_seen, 1);
-	atomic64_inc(&dev->heads[head].hw_vblank_seq);
+	hs = &dev->heads[head];
+	atomic_set(&hs->hw_vblank_seen, 1);
+	atomic64_inc(&hs->hw_vblank_seq);
 	smp_mb__after_atomic();
-	if ((atomic_read(&dev->heads[head].vblank_enabled) ||
-	     atomic_read(&dev->heads[head].vblank_waiters_count) > 0 ||
-	     kms_vblank_sem_active(&dev->heads[head])) &&
-	    nv_rs_kms_wq)
-		mod_delayed_work(nv_rs_kms_wq, &dev->heads[head].vblank_work, 0);
+	spin_lock_irqsave(&hs->vblank_work_lock, flags);
+	if ((atomic_read(&hs->vblank_enabled) ||
+	     atomic_read(&hs->vblank_waiters_count) > 0 ||
+	     kms_vblank_sem_active(hs)) && nv_rs_kms_wq)
+		mod_delayed_work(nv_rs_kms_wq, &hs->vblank_work, 0);
+	spin_unlock_irqrestore(&hs->vblank_work_lock, flags);
 }
 
 static void nv_rs_modeset_broadcast_hotplug_event(u32 gpu_id, u32 dpy_mask);
@@ -2700,9 +2723,55 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask)
 	queue_work(system_freezable_wq, &dev->hotplug_work);
 }
 
+/* stock divergence SD-109: restore the low BAR/PRAMIN window state (region 0)
+ * and the display block (region 3).  The FBPA/MC/LTC/clock regions
+ * (1/2/4/5/6) must be left as the VBIOS replay initialized them: restoring
+ * their boot snapshots over the replay clobbers the trained memory system and
+ * loses a quarter of VRAM writebacks. */
+static bool kep_restore_state = true;
+module_param(kep_restore_state, bool, 0644);
+static unsigned int kep_restore_mask = 0x9;
+module_param(kep_restore_mask, uint, 0644);
+/* Replay the VBIOS POST scripts after D3hot: script 0 (bit 8) brings up the
+ * memory/display controller and script 1 (bit 16) reinitializes VRAM. */
+static unsigned int kep_resume_vbios_post = 24U;
+module_param(kep_resume_vbios_post, uint, 0644);
+
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
 static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
+static int kms_kepler_b1_init(struct nv_rs_kms_device *dev);
+static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev);
+static bool kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev);
+
+/* The open KMS device of `gpu_id`, with a temporary reference for the caller,
+ * or NULL when none is open. */
+static struct nv_rs_kms_device *kms_get_open_device_by_gpu(u32 gpu_id)
+{
+	struct nv_rs_kms_device *dev, *found = NULL;
+
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(dev, &nv_rs_kms_devices, link) {
+		if (dev->gpu_id == gpu_id && dev->refcount > 0 &&
+		    !kms_dev_removing_locked(dev)) {
+			dev->refcount++;
+			found = dev;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return found;
+}
+
+static void kms_put_open_device_ref(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+	mutex_lock(&nv_rs_kms_lock);
+	if (dev->refcount > 0)
+		dev->refcount--;
+	mutex_unlock(&nv_rs_kms_lock);
+}
 
 static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
 {
@@ -2740,20 +2809,667 @@ static void nv_rs_ms_cb_remove(u32 gpu_id)
 	nv_rs_modeset_revoke_gpu_devices(gpu_id);
 }
 
+struct kep_gpu_reg_region {
+	u32 offset;
+	u32 bytes;
+	void *buf;
+};
+
+static bool kep_gpu_state_have_boot;
+static struct nv_rs_modeset_dma_buf kep_sysmem_flush_buf;
+
+static void kep_program_sysmem_flush(struct nv_rs_kms_device *dev)
+{
+	void __iomem *map;
+	u32 val, rb;
+
+	if (!dev || !dev->caps.bar0_phys)
+		return;
+	if (!kep_sysmem_flush_buf.os_handle) {
+		int rc = nv_rs_modeset_dma_alloc(dev->gpu_id, 4096,
+						 &kep_sysmem_flush_buf);
+		if (rc != 0) {
+			pr_warn("nvidia_rs_modeset: sysmem flush DMA alloc failed (%d)\n", rc);
+			return;
+		}
+	}
+	val = (u32)(kep_sysmem_flush_buf.dma_addr >> 8);
+	map = ioremap(dev->caps.bar0_phys + 0x00100000U, 0x1000U);
+	if (!map)
+		return;
+	writel(val, map + 0x0c10U);
+	rb = readl(map + 0x0c10U);
+	iounmap(map);
+	pr_info("nvidia_rs_modeset: sysmem flush page dma %#llx programmed %#x readback %#x\n",
+		(unsigned long long)kep_sysmem_flush_buf.dma_addr, val, rb);
+}
+
+
+#include "kepler_vbios_rom.h"
+
+#define KEP_VBIOS_SCRIPT0 0x8d26U
+#define KEP_VBIOS_SCRIPT1 0x9592U
+#define KEP_VBIOS_COND_TBL 0x5113U
+#define KEP_VBIOS_IO_COND_TBL 0x530bU
+
+struct kep_vbios_ctx {
+	void __iomem *bar;
+	u8 execute;
+	u32 off;
+	u32 stack_off[16];
+	u8 stack_kind[16]; /* 0 sub return, 1 repeat */
+	u16 stack_rep_start[16];
+	u8 stack_rep_left[16];
+	int depth;
+};
+
+static u32 kvb_rd32(const struct kep_vbios_ctx *c, u32 off)
+{
+	u32 v = 0;
+	if (off + 4U <= sizeof(kep_vbios_rom))
+		v = (u32)kep_vbios_rom[off] |
+		    ((u32)kep_vbios_rom[off + 1] << 8) |
+		    ((u32)kep_vbios_rom[off + 2] << 16) |
+		    ((u32)kep_vbios_rom[off + 3] << 24);
+	return v;
+}
+static u16 kvb_rd16(const struct kep_vbios_ctx *c, u32 off)
+{
+	return (u16)(kvb_rd32(c, off) & 0xffffU);
+}
+static u8 kvb_rd8(const struct kep_vbios_ctx *c, u32 off)
+{
+	return off < sizeof(kep_vbios_rom) ? kep_vbios_rom[off] : 0;
+}
+static bool kvb_exec_(const struct kep_vbios_ctx *c)
+{
+	return c->execute == 1U || (c->execute & 5U) == 5U;
+}
+static void kvb_set_exec(struct kep_vbios_ctx *c, bool en)
+{
+	if (en) c->execute &= ~2U; else c->execute |= 2U;
+}
+static u32 kvb_reg(u32 r)
+{
+	r &= ~3U;
+	if (r & 0x80000000U) r &= ~0x80000000U;
+	if (r & 0x40000000U) {
+		r &= ~0x40000000U;
+		if (r & 0x20000000U) r += 0x80U;
+		r &= ~0x20000000U;
+	}
+	return r;
+}
+static u32 kvb_virt(struct kep_vbios_ctx *c, u32 r)
+{
+	return kvb_reg(r);
+}
+static u32 kvb_read(struct kep_vbios_ctx *c, u32 r)
+{
+	u32 a;
+	if (!kvb_exec_(c)) return 0;
+	a = kvb_virt(c, r);
+	return (a + 4U <= 0x700000U) ? readl(c->bar + a) : 0;
+}
+static void kvb_write(struct kep_vbios_ctx *c, u32 r, u32 v)
+{
+	u32 a;
+	if (!kvb_exec_(c)) return;
+	a = kvb_virt(c, r);
+	if (a == 0x200U) v |= 1U;
+	if (a + 4U <= 0x700000U) writel(v, c->bar + a);
+}
+static void kvb_mask(struct kep_vbios_ctx *c, u32 r, u32 mask_keep, u32 v)
+{
+	u32 t = kvb_read(c, r);
+	kvb_write(c, r, (t & mask_keep) | v);
+}
+
+/* Nouveau init_mask() clears `mask` bits and ORs `val` (callers that invert
+ * do it explicitly). */
+static void kvb_clrmask(struct kep_vbios_ctx *c, u32 r, u32 mask, u32 v)
+{
+	u32 t = kvb_read(c, r);
+	kvb_write(c, r, (t & ~mask) | v);
+}
+static void kvb_vga_wr(struct kep_vbios_ctx *c, u16 port, u8 idx, u8 val)
+{
+	if (!kvb_exec_(c)) return;
+	if (port == 0x03d4U) {
+		writeb(idx, c->bar + 0x6013d4U);
+		writeb(val, c->bar + 0x6013d5U);
+	} else if (port == 0x03c4U) {
+		writeb(idx, c->bar + 0x6013c4U);
+		writeb(val, c->bar + 0x6013c5U);
+	} else if (port == 0x03ceU) {
+		writeb(idx, c->bar + 0x6013ceU);
+		writeb(val, c->bar + 0x6013cfU);
+	}
+}
+static u8 kvb_vga_rd(struct kep_vbios_ctx *c, u16 port, u8 idx)
+{
+	u8 v = 0;
+	if (!kvb_exec_(c)) return 0;
+	if (port == 0x03d4U) {
+		writeb(idx, c->bar + 0x6013d4U);
+		v = readb(c->bar + 0x6013d5U);
+	} else if (port == 0x03c4U) {
+		writeb(idx, c->bar + 0x6013c4U);
+		v = readb(c->bar + 0x6013c5U);
+	} else if (port == 0x03ceU) {
+		writeb(idx, c->bar + 0x6013ceU);
+		v = readb(c->bar + 0x6013cfU);
+	}
+	return v;
+}
+static bool kvb_cond_met(struct kep_vbios_ctx *c, u8 cond)
+{
+	u32 ent = KEP_VBIOS_COND_TBL + (u32)cond * 12U;
+	u32 r = kvb_rd32(c, ent), mask = kvb_rd32(c, ent + 4U), val = kvb_rd32(c, ent + 8U);
+	u32 a = kvb_virt(c, r);
+	if (a + 4U > 0x700000U) return false;
+	return (readl(c->bar + a) & mask) == val;
+}
+static bool kvb_io_cond_met(struct kep_vbios_ctx *c, u8 cond)
+{
+	u32 ent = KEP_VBIOS_IO_COND_TBL + (u32)cond * 5U;
+	u16 port = kvb_rd16(c, ent);
+	u8 idx = kvb_rd8(c, ent + 2U), mask = kvb_rd8(c, ent + 3U), val = kvb_rd8(c, ent + 4U);
+	return (kvb_vga_rd(c, port, idx) & mask) == val;
+}
+static u32 kvb_shift(u32 data, u8 sh)
+{
+	return sh < 0x80U ? (data >> sh) : (data << (0x100U - sh));
+}
+static void kvb_io_op(struct kep_vbios_ctx *c, u32 off)
+{
+	u16 port = kvb_rd16(c, off + 1U);
+	u8 mask = kvb_rd16(c, off + 3U);
+	u8 data = kvb_rd16(c, off + 4U);
+	u8 val;
+	if (!kvb_exec_(c)) return;
+	if (port == 0x03c3U && data == 0x01U) {
+		kvb_clrmask(c, 0x614100U, 0xf0800000U, 0x00800000U);
+		kvb_clrmask(c, 0x00e18cU, 0x00020000U, 0x00020000U);
+		kvb_clrmask(c, 0x614900U, 0xf0800000U, 0x00800000U);
+		kvb_clrmask(c, 0x000200U, 0x40000000U, 0U);
+		mdelay(10);
+		kvb_clrmask(c, 0x00e18cU, 0x00020000U, 0U);
+		kvb_clrmask(c, 0x000200U, 0x40000000U, 0x40000000U);
+		kvb_write(c, 0x614100U, 0x00800018U);
+		kvb_write(c, 0x614900U, 0x00800018U);
+		mdelay(10);
+		kvb_write(c, 0x614100U, 0x10000018U);
+		kvb_write(c, 0x614900U, 0x10000018U);
+	}
+	val = readb(c->bar + 0x601000U + port) & mask;
+	writeb((u8)(data | val), c->bar + 0x601000U + port);
+}
+
+static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
+{
+	u32 steps = 0;
+	c->execute = 1;
+	c->off = start;
+	c->depth = 0;
+	while (c->off && steps++ < 100000U) {
+		u32 o = c->off;
+		u8 op;
+
+		op = kvb_rd8(c, o);
+		u32 n = 0;
+		switch (op) {
+		case 0x8c: case 0x8d: n = 1; break;
+		case 0x8e: n = 1; break; /* GPIO reset skipped */
+		case 0x71: /* DONE */
+			if (c->depth > 0 && c->stack_kind[c->depth - 1] == 0) {
+				c->off = c->stack_off[--c->depth];
+			} else {
+				c->off = 0;
+			}
+			continue;
+		case 0x72: kvb_set_exec(c, true); n = 1; break;
+		case 0x38: c->execute ^= 2U; n = 1; break;
+		case 0x33: {
+			u8 cnt = kvb_rd8(c, o + 1U);
+			if (cnt > 1 && c->depth < 16) {
+				c->stack_kind[c->depth] = 1;
+				c->stack_rep_start[c->depth] = (u16)(o + 2U);
+				c->stack_rep_left[c->depth] = cnt - 1;
+				c->stack_off[c->depth] = 0;
+				c->depth++;
+			}
+			c->off = o + 2U;
+			continue;
+		}
+		case 0x36:
+			if (c->depth > 0 && c->stack_kind[c->depth - 1] == 1) {
+				int d = c->depth - 1;
+				if (c->stack_rep_left[d]) {
+					c->stack_rep_left[d]--;
+					c->off = c->stack_rep_start[d];
+				} else {
+					c->depth--;
+					c->off = o + 1U;
+				}
+			} else {
+				c->off = o + 1U;
+			}
+			continue;
+		case 0x58: {
+			u32 base = kvb_rd32(c, o + 1U);
+			u8 cnt = kvb_rd8(c, o + 5U);
+			u32 i;
+			for (i = 0; i < cnt; i++)
+				kvb_write(c, base + 4U * i, kvb_rd32(c, o + 6U + 4U * i));
+			n = 6U + 4U * cnt;
+			break;
+		}
+		case 0x7a:
+			kvb_write(c, kvb_rd32(c, o + 1U), kvb_rd32(c, o + 5U));
+			n = 9; break;
+		case 0x6e:
+			kvb_mask(c, kvb_rd32(c, o + 1U), kvb_rd32(c, o + 5U),
+				 kvb_rd32(c, o + 9U));
+			n = 13; break;
+		case 0x97: {
+			u32 addr = kvb_rd32(c, o + 1U);
+			u32 mask = kvb_rd32(c, o + 5U);
+			u32 add = kvb_rd32(c, o + 9U);
+			u32 data = kvb_read(c, addr);
+			data = (data & mask) | ((data + add) & ~mask);
+			kvb_write(c, addr, data);
+			n = 13; break;
+		}
+		case 0x96: {
+			u32 saddr = kvb_rd32(c, o + 1U);
+			u8 sshift = kvb_rd8(c, o + 5U);
+			u8 smask = kvb_rd8(c, o + 6U);
+			u8 index = kvb_rd8(c, o + 7U);
+			u32 daddr = kvb_rd32(c, o + 8U);
+			u32 dmask = kvb_rd32(c, o + 12U);
+			u8 shift = kvb_rd8(c, o + 16U);
+			u16 xtbl = (u16)kvb_rd32(c, 0x2c2U + 0x10U); /* BIT I word8 */
+			u16 xptr = xtbl ? kvb_rd16(c, xtbl + 2U * index) : 0;
+			u8 dv = xptr ? kvb_rd8(c, xptr + (kvb_shift(kvb_read(c, saddr), sshift) & smask)) : 0;
+			u32 data = (u32)dv << shift;
+			/* init_mask(daddr, ~dmask, data) keeps dmask bits. */
+			kvb_mask(c, daddr, dmask, data);
+			n = 17; break;
+		}
+		case 0x90:
+			kvb_write(c, kvb_rd32(c, o + 5U), kvb_read(c, kvb_rd32(c, o + 1U)));
+			n = 9; break;
+		case 0x5f: {
+			u32 sreg = kvb_rd32(c, o + 1U);
+			u8 shift = kvb_rd8(c, o + 5U);
+			u32 smask = kvb_rd32(c, o + 6U);
+			u32 sxor = kvb_rd32(c, o + 10U);
+			u32 dreg = kvb_rd32(c, o + 14U);
+			u32 dmask = kvb_rd32(c, o + 18U);
+			u32 data = (kvb_shift(kvb_read(c, sreg), shift) & smask) ^ sxor;
+			kvb_mask(c, dreg, dmask, data);
+			n = 22; break;
+		}
+		case 0x5b: {
+			u16 tgt = kvb_rd16(c, o + 1U);
+			if (kvb_exec_(c) && tgt && c->depth < 16) {
+				c->stack_kind[c->depth] = 0;
+				c->stack_off[c->depth] = o + 3U;
+				c->depth++;
+				c->off = tgt;
+			} else {
+				c->off = o + 3U;
+			}
+			continue;
+		}
+		case 0x5c: c->off = kvb_rd16(c, o + 1U); continue;
+		case 0x53:
+			kvb_vga_wr(c, 0x03d4U, kvb_rd8(c, o + 1U), kvb_rd8(c, o + 2U));
+			n = 3; break;
+		case 0x52: {
+			u8 idx = kvb_rd8(c, o + 1U), mask = kvb_rd8(c, o + 2U), data = kvb_rd8(c, o + 3U);
+			u8 val = kvb_vga_rd(c, 0x03d4U, idx) & mask;
+			kvb_vga_wr(c, 0x03d4U, idx, (u8)(val | data));
+			n = 4; break;
+		}
+		case 0x69:
+			kvb_io_op(c, o);
+			n = 5; break;
+		case 0x4c: n = 4U + 3U * kvb_rd8(c, o + 3U); break;
+		case 0x4d: n = 4U + 2U * kvb_rd8(c, o + 3U); break;
+		case 0x4e: n = 4U + kvb_rd8(c, o + 3U); break;
+		case 0x75:
+			if (!kvb_cond_met(c, kvb_rd8(c, o + 1U)))
+				kvb_set_exec(c, false);
+			n = 2; break;
+		case 0x76:
+			if (!kvb_io_cond_met(c, kvb_rd8(c, o + 1U)))
+				kvb_set_exec(c, false);
+			n = 2; break;
+		case 0x56: {
+			u8 cond = kvb_rd8(c, o + 1U);
+			u8 retry = kvb_rd8(c, o + 2U);
+			u16 wait = retry * 50U;
+			bool met = false;
+			if (wait > 100U) wait = 100U;
+			if (kvb_exec_(c)) {
+				while (wait--) {
+					if (kvb_cond_met(c, cond)) {
+						met = true;
+						break;
+					}
+					mdelay(20);
+				}
+				if (!met)
+					kvb_set_exec(c, false);
+				pr_info("nvidia_rs_modeset: VBIOS script0 wait cond %#x at %#x met=%u\n",
+					cond, o, met);
+			}
+			n = 3; break;
+		}
+		case 0x6f: {
+			u8 macro = kvb_rd8(c, o + 1U);
+			u16 table = kvb_rd16(c, 0x2c2U + 4U);
+			if (table) {
+				u32 addr = kvb_rd32(c, table + macro * 8U);
+				u32 data = kvb_rd32(c, table + macro * 8U + 4U);
+				kvb_write(c, addr, data);
+			}
+			n = 2; break;
+		}
+		case 0x8f: {
+			u32 addr = kvb_rd32(c, o + 1U);
+			u8 incr = kvb_rd8(c, o + 5U);
+			u8 num = kvb_rd8(c, o + 6U);
+			u8 count = kvb_rd8(c, 0x2d6U); /* BIT M ramcfg count */
+			u8 strap = (c->bar != NULL)
+				? (u8)((readl(c->bar + 0x101000U) & 0x3cU) >> 2) : 0U;
+			u8 idx = kvb_rd8(c, 0x4f42U + strap);
+			u32 p = o + 7U, i, j;
+
+			for (i = 0; i < num; i++) {
+				for (j = 0; j < count; j++) {
+					u32 data = kvb_rd32(c, p);
+					p += 4U;
+					if (j == idx)
+						kvb_write(c, addr + incr * i, data);
+				}
+			}
+			n = 7U + (u32)num * count * 4U;
+			break;
+		}
+		case 0x74:
+			if (kvb_exec_(c)) {
+				u16 us = kvb_rd16(c, o + 1U);
+				if (us < 1000U) udelay(us); else mdelay((us + 900U) / 1000U);
+			}
+			n = 3; break;
+		case 0x91: {
+			u32 addr = kvb_rd32(c, o + 1U);
+			u8 cnt = kvb_rd8(c, o + 5U);
+			u32 i;
+			for (i = 0; i < cnt; i++)
+				kvb_write(c, addr, kvb_rd32(c, o + 6U + 4U * i));
+			n = 6U + 4U * cnt; break;
+		}
+		default:
+			pr_warn("nvidia_rs_modeset: VBIOS script0 unknown op %#x at %#x\n",
+				op, o);
+			c->off = 0;
+			continue;
+		}
+		c->off = o + n;
+	}
+}
+
+static void kep_vbios_display_init(u32 gpu_id, u64 bar0_phys, u32 mode)
+{
+	void __iomem *bar = ioremap(bar0_phys, 0x700000U);
+
+	if (!bar)
+		return;
+	pr_info("nvidia_rs_modeset: VBIOS post replay mode=%#x\n", mode);
+	if (mode & 8U) {
+		struct kep_vbios_ctx c;
+
+		memset(&c, 0, sizeof(c));
+		c.bar = bar;
+		pr_info("nvidia_rs_modeset: VBIOS post script0 begin 200=%#x 208=%#x 1000c=%#x 10034=%#x\n",
+			readl(bar + 0x200U), readl(bar + 0x208U),
+			readl(bar + 0x61000cU), readl(bar + 0x610034U));
+		kvb_run_script(&c, KEP_VBIOS_SCRIPT0);
+		pr_info("nvidia_rs_modeset: VBIOS post script0 end off=%#x exec=%#x 200=%#x 208=%#x 1000c=%#x 10034=%#x\n",
+			c.off, c.execute,
+			readl(bar + 0x200U), readl(bar + 0x208U),
+			readl(bar + 0x61000cU), readl(bar + 0x610034U));
+	}
+	if (mode & 0x10U) {
+		struct kep_vbios_ctx c1;
+
+		memset(&c1, 0, sizeof(c1));
+		c1.bar = bar;
+		pr_info("nvidia_rs_modeset: VBIOS post script1 begin 0xc800=%#x 131c20=%#x 137330=%#x\n",
+			readl(bar + 0xc800U), readl(bar + 0x131c20U),
+			readl(bar + 0x137330U));
+		kvb_run_script(&c1, KEP_VBIOS_SCRIPT1);
+		pr_info("nvidia_rs_modeset: VBIOS post script1 end off=%#x exec=%#x 0xc800=%#x c804=%#x 131c20=%#x 137330=%#x\n",
+			c1.off, c1.execute,
+			readl(bar + 0xc800U), readl(bar + 0xc804U),
+			readl(bar + 0x131c20U), readl(bar + 0x137330U));
+	}
+	iounmap(bar);
+}
+
+static void kep_ltc_cache_flush(u64 bar0_phys, const char *tag);
+
+static struct kep_gpu_reg_region kep_gpu_reg_regions[] = {
+	{ 0x000000U, 0x024000U, NULL },
+	{ 0x100000U, 0x020000U, NULL },
+	{ 0x130000U, 0x010000U, NULL },
+	{ 0x600000U, 0x044000U, NULL },
+	/* MC/TOP window between the FB and MC blocks, LTC slices
+	 * (0x140000 + c*0x2000 + s*0x400) and LTC common (0x17e000):
+	 * L2 is not usable without its tag/LTC configuration, and all
+	 * are reset by D3hot. */
+	{ 0x120000U, 0x010000U, NULL },
+	{ 0x140000U, 0x010000U, NULL },
+	{ 0x17e000U, 0x002000U, NULL },
+};
+
+static void kep_gpu_state_save(u64 bar0_phys)
+{
+	unsigned int i;
+
+	kep_gpu_state_have_boot = true;
+
+	for (i = 0; i < ARRAY_SIZE(kep_gpu_reg_regions); i++) {
+		struct kep_gpu_reg_region *r = &kep_gpu_reg_regions[i];
+		void __iomem *map;
+
+		if (r->buf) {
+			vfree(r->buf);
+			r->buf = NULL;
+		}
+		r->buf = vmalloc(r->bytes);
+		if (!r->buf)
+			continue;
+		map = ioremap(bar0_phys + r->offset, r->bytes);
+		if (!map) {
+			vfree(r->buf);
+			r->buf = NULL;
+			continue;
+		}
+		{
+			u32 off;
+
+			for (off = 0; off < r->bytes; off += 4U) {
+				u32 v = readl(map + off);
+
+				memcpy((u8 *)r->buf + off, &v, 4U);
+			}
+		}
+		iounmap(map);
+	}
+}
+
+static void kep_gpu_state_restore(u64 bar0_phys, u32 restore_mask)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(kep_gpu_reg_regions); i++) {
+		struct kep_gpu_reg_region *r = &kep_gpu_reg_regions[i];
+		void __iomem *map;
+
+		if (!r->buf || !(restore_mask & (1U << i)))
+			continue;
+		map = ioremap(bar0_phys + r->offset, r->bytes);
+		if (map) {
+			u32 off;
+
+			for (off = 0; off < r->bytes; off += 4U) {
+				u32 v;
+
+				if (i == 3 &&
+				    ((off >= 0x10490U && off < 0x104b0U) ||
+				     (off >= 0x10560U && off < 0x10570U) ||
+				     (off >= 0x40000U && off < 0x40010U) ||
+				     (off >= 0x41000U && off < 0x41010U) ||
+				     (off == 0x10010U)))
+					continue;
+				memcpy(&v, (const u8 *)r->buf + off, 4U);
+				/* Unimplemented offsets read back the PRI error sentinel
+				 * (0xbadxxxxx on Kepler); writing it back can disturb the
+				 * block, so restore only real words. */
+				if ((v >> 20) == 0xbadU)
+					continue;
+				writel(v, map + off);
+			}
+			iounmap(map);
+		}
+	}
+}
+
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
 {
+	struct nv_rs_kms_device *dev = kms_get_open_device_by_gpu(gpu_id);
+
+	pr_info("nvidia_rs_modeset: pm suspend cb enter gpu=%u dev=%px\n",
+		gpu_id, dev);
+	/* Kepler B1 drives the display engine through its own VRAM instance,
+	 * pushbuffers and completion notifier, and neither the GPU state nor
+	 * that instance survives the D3hot power transition.  Stop the B1
+	 * channels and release their resources while the GPU is still alive, so
+	 * the resume callback can rebuild them before DRM's hotplug commit. */
+	if (dev) {
+		if (dev->caps.disp_class == 0x9170U &&
+		    dev->rm_open && dev->kep_b1_ready) {
+			dev->kep_resume_sor = dev->kep_sor;
+			dev->kep_resume_sor_head = dev->kep_sor_head;
+			dev->kep_resume_sor_proto = dev->kep_sor_proto;
+			dev->kep_resume_sor_clock = dev->kep_sor_clock;
+			dev->kep_resume_sor_valid = true;
+			(void)kms_kepler_b1_quiesce(dev);
+			kms_kepler_b1_fini(dev);
+			dev->kep_suspend_restore = true;
+		}
+		kms_put_open_device_ref(dev);
+	}
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_suspend)
 		nv_rs_drm_cbs.gpu_suspend(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
+	pr_info("nvidia_rs_modeset: pm suspend cb done gpu=%u\n", gpu_id);
+}
+
+static void kep_ltc_cache_flush(u64 bar0_phys, const char *tag)
+{
+	static const u32 regs[] = { 0x00070000U, 0x00070010U, 0x00070004U, 0x00070008U, 0x0007000cU };
+	void __iomem *bar = ioremap(bar0_phys, 0x00080000U);
+	u32 r;
+
+	if (!bar)
+		return;
+	for (r = 0; r < ARRAY_SIZE(regs); r++) {
+		u32 reg = regs[r];
+		u32 i, val = 0;
+
+		writel(1U, bar + reg);
+		for (i = 0; i < 1000U; i++) {
+			val = readl(bar + reg);
+			if (!(val & 3U))
+				break;
+			usleep_range(500, 1000);
+		}
+		pr_info("nvidia_rs_modeset: LTC flush %s reg %#x status %#x tries %u\n",
+			tag, reg, val, i);
+	}
+	iounmap(bar);
 }
 
 static void nv_rs_ms_cb_resume(u32 gpu_id)
 {
+	struct nv_rs_kms_device *dev = kms_get_open_device_by_gpu(gpu_id);
+
+	pr_info("nvidia_rs_modeset: pm resume cb enter gpu=%u dev=%px\n",
+		gpu_id, dev);
+	/* stock divergence SD-109: replay the VBIOS POST scripts from the D3hot
+	 * reset state before any snapshot restore, then restore only the low and
+	 * display snapshots (memory regions stay as the replay leaves them). */
+	if (dev && kep_resume_vbios_post && dev->caps.bar0_phys) {
+		kep_vbios_display_init(gpu_id, dev->caps.bar0_phys,
+				      kep_resume_vbios_post);
+		/* Let the VBIOS script's memory-controller bring-up settle
+		 * before the display instance is allocated and written. */
+		if (kep_resume_vbios_post & 8U)
+			msleep(100);
+	}
+	/* The VBIOS init script resets some low words to cold-POST values
+	 * (e.g. PMC_ENABLE bit 6), which differ from the healthy running state
+	 * captured at first open.  Re-apply the low snapshot after the script;
+	 * the memory/LTC regions stay as the replay left them, and the display
+	 * snapshot is restored after B1 init (the display block is not clocked
+	 * yet at this point). */
+	if (dev && kep_restore_state && dev->kep_suspend_restore &&
+	    dev->caps.bar0_phys) {
+		kep_gpu_state_restore(dev->caps.bar0_phys,
+				      kep_restore_mask & ~8U);
+	}
+	if (dev)
+		kep_program_sysmem_flush(dev);
+	if (dev && kep_restore_state && dev->kep_suspend_restore &&
+	    dev->caps.bar0_phys)
+		kep_ltc_cache_flush(dev->caps.bar0_phys, "resume");
+	/* Rebuild B1 before nv_rs_drm_cbs.gpu_resume sends its hotplug: that
+	 * event synchronously triggers the fbdev hotplug commit, and the head
+	 * commit only completes once B1's channels and notifier are live again. */
+	if (dev) {
+		if (dev->kep_suspend_restore) {
+			int rc = 0;
+
+			if (dev->caps.disp_class == 0x9170U && dev->rm_open)
+				rc = kms_kepler_b1_init(dev);
+			if (rc != 0) {
+				pr_warn("nvidia_rs_modeset: Kepler B1 suspend restore failed (%d)\n",
+					rc);
+			} else {
+				dev->kep_suspend_restore = false;
+				pr_info("nvidia_rs_modeset: Kepler B1 restored after resume\n");
+			}
+			/* Restore the display block only after B1 has rebuilt the
+			 * instance and channels, so its panel/SOR/backlight state is
+			 * available to the supervisor chain on the first commit. */
+			if (kep_restore_state && dev->caps.bar0_phys &&
+			    (kep_restore_mask & 8U))
+				kep_gpu_state_restore(dev->caps.bar0_phys, 8U);
+		}
+		kms_put_open_device_ref(dev);
+	}
 	down_read(&nv_rs_drm_lifecycle_rwsem);
 	if (nv_rs_drm_cbs_set && nv_rs_drm_cbs.gpu_resume)
 		nv_rs_drm_cbs.gpu_resume(gpu_id);
 	up_read(&nv_rs_drm_lifecycle_rwsem);
+	pr_info("nvidia_rs_modeset: pm resume cb done gpu=%u\n", gpu_id);
 }
 
 static const struct nv_rs_modeset_callbacks nv_rs_ms_rm_callbacks = {
@@ -3828,6 +4544,7 @@ static void kep_ctxdma_write(void __iomem *inst, u32 off, u32 flags0,
 	writel(0U, inst + off + 0x0cU);
 	writel(0U, inst + off + 0x10U);
 	writel(0U, inst + off + 0x14U);
+	wmb();
 }
 
 /* Bind one VRAM-backed notifier/context-DMA object into the fresh display
@@ -5701,8 +6418,10 @@ static int kms_kepler_chan_init(struct nv_rs_kms_device *dev, u32 ctrl,
 		udelay(1000);
 	}
 	if (readl(ch_ctrl) & 0x80000000U) {
-		pr_warn("nvidia_rs_modeset: Kepler B1 ch%u init: still busy %08x\n",
-			ctrl, readl(ch_ctrl));
+		pr_warn("nvidia_rs_modeset: Kepler B1 ch%u init: still busy %08x push %#x dma %#llx ctl2 %#x pct1 %#x\n",
+			ctrl, readl(ch_ctrl), readl(ch_ctrl + 0x04U),
+			(unsigned long long)pb_dma,
+			readl(ch_ctrl + 0x08U), readl(ch_ctrl + 0x0cU));
 		return -EBUSY;
 	}
 
@@ -5996,6 +6715,12 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
 		q.base_pb[h] = dev->kep_base_pb[h];
 
+	/* gf119_disp_fini: disable all display interrupts before the GPU loses
+	 * context.  Otherwise the inherited supervisor/display IRQ can fire
+	 * before the GPU resumes from S3 and storm the boot CPU. */
+	if (dev->kep_bar0)
+		writel(0U, dev->kep_bar0 + NV_KEP_INTR_ENABLE);
+
 	dev->kep_q_slot = NULL;
 	dev->kep_b1_ready = false;
 	dev->kep_chan_touched = 0;
@@ -6080,6 +6805,17 @@ static int kms_kepler_bar0_read32(void *cookie, u32 offset, u32 *value)
  * sizing arm -- the same read_kepler_fb_bytes() read_vram_bytes_for_family() uses --
  * through a read-only BAR0 map, and publish the legacy_vram_window() region exactly
  * as activate_legacy_runtime() does for Maxwell/Pascal. No register is written. */
+static void kep_io_zero32(void __iomem *base, u32 bytes)
+{
+	u32 i;
+
+	for (i = 0; i < bytes; i += 4U)
+		writel(0U, base + i);
+	/* Flush posted writes before any hardware pointer publishes this RAM. */
+	wmb();
+	(void)readl(base + bytes - 4U);
+}
+
 static void kms_kepler_publish_vram(struct nv_rs_kms_device *dev)
 {
 	void __iomem *bar0;
@@ -6153,6 +6889,15 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 		rc = -ENOMEM;
 		goto fail;
 	}
+	{
+		u32 acc = readl(dev->kep_bar0 + NV_KEP_DISP_ACCESS);
+
+		if (acc & 1U) {
+			writel(acc & ~1U, dev->kep_bar0 + NV_KEP_DISP_ACCESS);
+			pr_info("nvidia_rs_modeset: Kepler B1 cleared display access bit0 %#x -> %#x\n",
+				acc, readl(dev->kep_bar0 + NV_KEP_DISP_ACCESS));
+		}
+	}
 
 	/* The AUX block (0xe4c0..0xe5ff), the GPIO block (0xd600..0xd800) and the
 	 * VBIOS script's SPLL/spread words (0xe800/0xe820/0xea80) are well below
@@ -6195,7 +6940,14 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	 * proto << 8 | BIT(head), so only sor/clock are load-bearing here. */
 	sor_head = 0;
 	sor_proto = 0;
-	{
+	if (dev->kep_suspend_restore && dev->kep_resume_sor_valid) {
+		sor = dev->kep_resume_sor;
+		sor_head = dev->kep_resume_sor_head;
+		sor_proto = dev->kep_resume_sor_proto;
+		clk = dev->kep_resume_sor_clock;
+		pr_info("nvidia_rs_modeset: Kepler B1 resume SOR%u head%u proto %u clock %#x (saved)\n",
+			sor, sor_head, sor_proto, clk);
+	} else {
 		u32 rank = 0, rank_clksor = 0;
 
 		for (i = 0; i < 4U; i++) {
@@ -6281,7 +7033,7 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	}
 
 	/* Fresh instance: RAMHT at 0, then the 24-byte ctxdma gpuobjs. */
-	memset_io(dev->kep_inst, 0, NV_KEP_INST_SIZE);
+	kep_io_zero32(dev->kep_inst, 0x00002000U);
 	memset(used, 0, sizeof(used));
 
 	/* facts.video.last is already the inclusive last byte, i.e. exactly
@@ -6350,8 +7102,8 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 					rc);
 				rc = 0;
 			} else {
-				memset_io(dev->kep_crc_va, 0,
-					  NV_KEP_CRC_NOTIFIER_SIZE);
+				kep_io_zero32(dev->kep_crc_va,
+					      NV_KEP_CRC_NOTIFIER_SIZE);
 				dev->kep_crc_ready = true;
 				pr_info("nvidia_rs_modeset: Kepler B1 crc notifier vram %#llx bar1 %#llx handle %#x\n",
 					(unsigned long long)dev->kep_crc_vram,
@@ -6386,7 +7138,7 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier map failed\n");
 			goto fail;
 		}
-		memset_io(dev->kep_sync_va, 0, NV_KEP_SYNC_NOTIFIER_SIZE);
+		kep_io_zero32(dev->kep_sync_va, NV_KEP_SYNC_NOTIFIER_SIZE);
 		rc = kep_bind_vram_ctxdma(dev->kep_inst, used, &nused, 0U,
 					  NV_KEP_HANDLE_SYNC,
 					  NV_KEP_SYNC_CTXDMA_OFF,
@@ -6398,14 +7150,32 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 			goto fail;
 		}
 		dev->kep_sync_ready = true;
-		pr_info("nvidia_rs_modeset: Kepler B1 sync notifier vram %#llx bar1 %#llx handle %#x\n",
+		pr_info("nvidia_rs_modeset: Kepler B1 sync notifier vram %#llx bar1 %#llx handle %#x ctxrb %#x/%#x/%#x/%#x/%#x/%#x ch %#x/%#x\n",
 			(unsigned long long)sync.vram_offset,
 			(unsigned long long)sync.bar1_phys,
-			NV_KEP_HANDLE_SYNC);
+			NV_KEP_HANDLE_SYNC,
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF),
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF + 4U),
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF + 8U),
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF + 12U),
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF + 16U),
+			readl(dev->kep_inst + NV_KEP_SYNC_CTXDMA_OFF + 20U),
+			readl(dev->kep_bar0 + NV_KEP_CH_CTRL),
+			readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U));
 	} else {
 		rc = -EOPNOTSUPP;
 		pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier unavailable without BAR1\n");
 		goto fail;
+	}
+
+	if (kep_restore_globals) {
+		writel(0x01000000U, dev->kep_bar0 + NV_KEP_GLOBAL_610058);
+		writel(0x00000002U, dev->kep_bar0 + NV_KEP_GLOBAL_610074);
+		writel(0x00000200U, dev->kep_bar0 + NV_KEP_GLOBAL_6101e0);
+		pr_info("nvidia_rs_modeset: Kepler B1 b1-init: display globals restored %#x/%#x/%#x\n",
+			readl(dev->kep_bar0 + NV_KEP_GLOBAL_610058),
+			readl(dev->kep_bar0 + NV_KEP_GLOBAL_610074),
+			readl(dev->kep_bar0 + NV_KEP_GLOBAL_6101e0));
 	}
 
 	/* gf119_disp_init parity (REA B9.1): the EVO capability copy, the vbios
@@ -6519,6 +7289,10 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 		rc = rc ? rc : -EINVAL;
 		goto fail;
 	}
+	/* Fresh pushbuffers start empty: reset write cursors that a torn-down
+	 * prior B1 instance left near the end of its old ring. */
+	dev->kep_core_put = 0;
+	memset(dev->kep_base_put, 0, sizeof(dev->kep_base_put));
 
 	/* Core channel ctrl 0, base head0 channel ctrl 1. */
 	rc = kms_kepler_chan_init(dev, 0U, dev->kep_core_pb.dma_addr, true);
@@ -6566,15 +7340,6 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	 * None of the three is written by nouveau or by 470 at runtime; their
 	 * healthy values come from the VBIOS display init, so this is a data-only
 	 * hypothesis recorded in evidence/kepler-470/display-state/healthy-run14.txt. */
-	if (kep_restore_globals) {
-		writel(0x01000000U, dev->kep_bar0 + NV_KEP_GLOBAL_610058);
-		writel(0x00000002U, dev->kep_bar0 + NV_KEP_GLOBAL_610074);
-		writel(0x00000200U, dev->kep_bar0 + NV_KEP_GLOBAL_6101e0);
-		pr_info("nvidia_rs_modeset: Kepler B1 b1-init: display globals restored %#x/%#x/%#x\n",
-			readl(dev->kep_bar0 + NV_KEP_GLOBAL_610058),
-			readl(dev->kep_bar0 + NV_KEP_GLOBAL_610074),
-			readl(dev->kep_bar0 + NV_KEP_GLOBAL_6101e0));
-	}
 	/* D2 baseline: is head0's timing generator already running from the
 	 * pre-unbind nouveau session, or did the unbind leave it stopped? This
 	 * separates "B1 must restart the generator" from "B1 breaks a running
@@ -6587,6 +7352,8 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	 * from an idle supervisor instead of inheriting a half-driven handshake. */
 	if (kep_super_ack && kep_super_service(dev))
 		pr_info("nvidia_rs_modeset: Kepler B1 b1-init: completed a pending super request\n");
+	if (!kep_gpu_state_have_boot && dev->caps.bar0_phys)
+		kep_gpu_state_save(dev->caps.bar0_phys);
 	return 0;
 
 fail:
@@ -10052,15 +10819,28 @@ static bool kep_b1_wait_apply(struct nv_rs_kms_device *dev, u32 head, u32 or_val
 	}
 	if (kep_b1_sync_done(dev, sync_off))
 		kep_b1_sync_release(dev, sync_off);
-	pr_warn("nvidia_rs_modeset: Kepler B1 %s: apply timeout (serviced %u, notifier %u, arm or %#x ctrl %#x base off %#x size %#x storage %#x params %#x want %#x/%#x %#x/%#x/%#x/%#x)\n",
-		label, serviced, kep_b1_sync_done(dev, sync_off),
+	pr_warn("nvidia_rs_modeset: Kepler B1 %s: apply timeout (serviced %u, applied %u, notifier %u, sync off %#x val %#x, arm or %#x ctrl %#x base off %#x size %#x storage %#x params %#x want %#x/%#x %#x/%#x/%#x/%#x, sw put core %#x base %#x, hw core ctl %#x put %#x get %#x base ctl %#x put %#x get %#x flags %u/%u/%u)\n",
+		label, serviced,
+		kep_b1_head_applied(dev, head, or_val, ctrl_val, surf_off, surf_size,
+				    surf_storage, surf_param),
+		kep_b1_sync_done(dev, sync_off), sync_off,
+		readl(dev->kep_sync_va + sync_off),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head) + NV_KEP_HEAD_OR),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + NV_KEP_CORE_HEAD_BASE(head) + NV_KEP_HEAD_CONTROL),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U + NV_KEP_BASE_SURF_OFFSET0),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U + NV_KEP_BASE_SURF_SIZE),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U + NV_KEP_BASE_SURF_STORAGE),
 		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U + NV_KEP_BASE_SURF_PARAMS),
-		or_val, ctrl_val, surf_off, surf_size, surf_storage, surf_param);
+		or_val, ctrl_val, surf_off, surf_size, surf_storage, surf_param,
+		dev->kep_core_put, dev->kep_base_put[0],
+		readl(dev->kep_bar0 + NV_KEP_CH_CTRL),
+		readl(dev->kep_bar0 + NV_KEP_CH_USER),
+		readl(dev->kep_bar0 + NV_KEP_CH_USER + 4U),
+		readl(dev->kep_bar0 + NV_KEP_CH_CTRL + 0x10U),
+		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1000U),
+		readl(dev->kep_bar0 + NV_KEP_CH_USER + 0x1004U),
+		dev->kep_head_submitted[head], dev->kep_head_done[head],
+		dev->kep_head_disable_pending[head]);
 	return false;
 }
 
@@ -10166,6 +10946,19 @@ static void kep_b1_stall_dump(struct nv_rs_kms_device *dev, const char *site)
 		readl(dev->kep_bar0 + NV_KEP_SUP_MASK(1)),
 		readl(dev->kep_bar0 + NV_KEP_SUP_MASK(2)),
 		readl(dev->kep_bar0 + NV_KEP_SUP_MASK(3)));
+	pr_warn("nvidia_rs_modeset: Kepler B1 %s: ch_err 0x9c=%#x uev 0x8c=%#x e0=%#x/%#x/%#x e1=%#x/%#x/%#x e13=%#x/%#x/%#x\n",
+		site,
+		readl(dev->kep_bar0 + 0x0001009cU),
+		readl(dev->kep_bar0 + 0x0001008cU),
+		readl(dev->kep_bar0 + 0x000101f0U),
+		readl(dev->kep_bar0 + 0x000101f4U),
+		readl(dev->kep_bar0 + 0x000101f8U),
+		readl(dev->kep_bar0 + 0x000101fcU),
+		readl(dev->kep_bar0 + 0x00010200U),
+		readl(dev->kep_bar0 + 0x00010204U),
+		readl(dev->kep_bar0 + 0x00010288U),
+		readl(dev->kep_bar0 + 0x0001028cU),
+		readl(dev->kep_bar0 + 0x00010290U));
 	kep_b1_dump_head_win(dev, site, "arm", hm);
 	kep_b1_dump_head_win(dev, site, "asy", pm);
 	pr_warn("nvidia_rs_modeset: Kepler B1 %s: base0 arm off0 %#x off1 %#x sz %#x st %#x par %#x | asy off0 %#x off1 %#x sz %#x st %#x par %#x\n",

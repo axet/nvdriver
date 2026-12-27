@@ -6272,6 +6272,7 @@ static int nv_rs_drm_fbdev_fb_dirty(struct drm_fb_helper *helper,
 						(void __iomem __force *)addr);
 					iosys_map_memcpy_to(&dst, 0,
 							    info->screen_buffer, size);
+					mb();
 					nv_kms.fbdev_vunmap(kms, mem, addr);
 				}
 			}
@@ -6722,14 +6723,36 @@ static struct drm_device *nv_rs_drm_get_modeset_dev(u32 gpu_id)
 	return dev;
 }
 
+static void nv_rs_drm_fbdev_set_suspend(struct drm_device *dev, bool suspend)
+{
+#if defined(NV_RS_HAVE_DRM_FBDEV_TTM_H) || defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
+	if (dev->fb_helper)
+		drm_fb_helper_set_suspend_unlocked(dev->fb_helper, suspend);
+#else
+	(void)dev;
+	(void)suspend;
+#endif
+}
+
 static void nv_rs_drm_cb_gpu_suspend(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+	struct drm_crtc *crtc;
 
 	if (!dev)
 		return;
+	pr_info("nvidia_rs_drm: gpu suspend cb enter gpu=%u\n", gpu_id);
 	drm_kms_helper_poll_disable(dev);
+	nv_rs_drm_fbdev_set_suspend(dev, true);
+	/* Stop every active CRTC's vblank before the GPU enters S3.  The synthetic
+	 * vblank work in nvidia_rs_modeset is a delayed work item on an unbound
+	 * high-priority queue; leaving it queued across suspend hangs resume. */
+	drm_for_each_crtc(crtc, dev) {
+		if (crtc->state && crtc->state->active)
+			drm_crtc_vblank_off(crtc);
+	}
 	drm_dev_put(dev);
+	pr_info("nvidia_rs_drm: gpu suspend cb done gpu=%u\n", gpu_id);
 }
 
 /* With fbdev the event lights heads itself. drm_dev_unplug() waits for the section, so the device is still registered
@@ -6747,12 +6770,35 @@ static void nv_rs_drm_send_hotplug(struct drm_device *dev)
 static void nv_rs_drm_cb_gpu_resume(u32 gpu_id)
 {
 	struct drm_device *dev = nv_rs_drm_get_modeset_dev(gpu_id);
+	struct drm_crtc *crtc;
 
 	if (!dev)
 		return;
+	pr_info("nvidia_rs_drm: gpu resume cb enter gpu=%u\n", gpu_id);
+	drm_for_each_crtc(crtc, dev) {
+		if (crtc->state && crtc->state->active)
+			drm_crtc_vblank_on(crtc);
+	}
+	nv_rs_drm_fbdev_set_suspend(dev, false);
+#if defined(NV_RS_DRM_FBDEV_FULL_DIRTY)
+	/* Re-copy the fbdev shadow into VRAM: the pre-suspend VRAM surface is
+	 * not preserved across D3hot, so scanning out the old surface without a
+	 * full dirty pass shows stale pixels. */
+	if (dev->fb_helper && dev->fb_helper->info) {
+		struct drm_clip_rect clip = {
+			.x1 = 0, .y1 = 0,
+			.x2 = dev->fb_helper->info->var.xres,
+			.y2 = dev->fb_helper->info->var.yres,
+		};
+
+		if (clip.x2 > clip.x1 && clip.y2 > clip.y1)
+			(void)nv_rs_drm_fbdev_fb_dirty(dev->fb_helper, &clip);
+	}
+#endif
 	drm_kms_helper_poll_enable(dev);
 	nv_rs_drm_send_hotplug(dev);
 	drm_dev_put(dev);
+	pr_info("nvidia_rs_drm: gpu resume cb done gpu=%u\n", gpu_id);
 }
 
 static void nv_rs_drm_cb_hotplug(u32 gpu_id, u32 dpy_mask)

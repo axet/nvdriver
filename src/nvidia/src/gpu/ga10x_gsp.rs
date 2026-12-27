@@ -10255,12 +10255,14 @@ mod tests {
         assert_glue_order(
             &enter,
             [
+                "if (nv_rs_pci_core_pm && !runtime)",
+                "return 0;",
                 "if (runtime) {",
                 "pdev->state_saved = false;",
-                "return 0;",
+                "return 0;\n    }\n    error = pci_set_power_state(pdev, PCI_D3hot);",
                 "pci_set_power_state(pdev, PCI_D3hot);",
             ],
-            1,
+            3,
         );
         let suspend = c_code(glue_fn(
             pci_driver,
