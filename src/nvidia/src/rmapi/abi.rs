@@ -220,7 +220,8 @@ pub const fn control_list_refused(
 /// and `bIsInternalDpTunnelingSupported` plus 2 B alignment padding before `DSC`).
 pub const fn dp_get_caps_param_size(abi: Abi) -> u32 {
     match abi {
-        Abi::R580 | Abi::R470 => 60,
+        Abi::R580 => 60,
+        Abi::R470 => 52,
         Abi::Gmc => 64,
     }
 }

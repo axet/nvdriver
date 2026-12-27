@@ -1789,9 +1789,39 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
         }
         #[cfg(not(nv_rs_edu_guest))]
         {
-            let _guard = LockGuard::acquire();
-            let _node_guard = RmapiNodeLockGuard::acquire();
-            crate::rmapi_node::modeset_vram_alloc(gpu_id, size, align, flags, &mut *out)
+            let result = {
+                let _guard = LockGuard::acquire();
+                let _node_guard = RmapiNodeLockGuard::acquire();
+                crate::rmapi_node::modeset_vram_alloc(
+                    gpu_id,
+                    size,
+                    align,
+                    flags,
+                    &mut *out,
+                    true,
+                )
+            };
+            if result != 0 {
+                return result;
+            }
+            // pad[0] is the deferred Kepler PRAMIN-scrub flag (the C ABI ignores
+            // the output padding). Run the size-dependent zero with both shared
+            // RM locks dropped, before returning the allocation to modeset.
+            if (*out).pad[0] != 0 {
+                let scrubbed = crate::rmapi_node::scrub_kepler_video_memory(
+                    gpu_id,
+                    (*out).vram_offset,
+                    (*out).size,
+                );
+                (*out).pad[0] = 0;
+                if scrubbed != nv_rs_core::rmapi::status::OK {
+                    let _guard = LockGuard::acquire();
+                    let _node_guard = RmapiNodeLockGuard::acquire();
+                    let _ = crate::rmapi_node::modeset_vram_free(gpu_id, (*out).token);
+                    return -12; // -ENOMEM, as the synchronous fallback scrub did
+                }
+            }
+            0
         }
         #[cfg(nv_rs_edu_guest)]
         {
@@ -1814,7 +1844,8 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
 }
 
 /// Frees a VRAM scanout buffer previously allocated via [`nv_rs_modeset_vram_alloc`].
-/// Returns `0` only when the modeset VRAM token was handed back to the RM node.
+/// Returns nonzero (`1`) when the modeset VRAM token was handed back to the RM node
+/// and `0` when the release failed; C callers treat nonzero as success.
 ///
 /// Strict lock order: `nv_rs_rm_api_lock` -> `nv_rs_rmapi_lock`.
 #[unsafe(no_mangle)]

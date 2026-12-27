@@ -3,8 +3,10 @@
 //! allowed parents and flags). Generated from
 //! `analysis/closed-driver-470/evidence/Kepler470RmControlCatalogue.json`;
 //! allocation parameter sizes and class flags of external classes shared with
-//! 580.178.04 come from `resources.rs`, and 470-only classes keep 0 until
-//! their constructor parameters are ported.
+//! 580.178.04 come from `resources.rs`, except where 470 userspace differs
+//! (`NV_CHANNEL_ALLOC_PARAMS` 0x138 bytes and the 32-byte 470
+//! `NV0005_ALLOC_PARAMETERS` for event classes 0x5 and 0x79); 470-only classes
+//! keep 0 until their constructor parameters are ported.
 use crate::resources::ResourceDescriptor;
 
 pub static RESOURCES: [ResourceDescriptor; 216] = [
@@ -63,7 +65,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0x5,
         internal_class: 0xa4ecfc,
-        parameter_size: 24,
+        parameter_size: 32,
         required: true,
         multi_instance: true,
         any_parent: true,
@@ -245,7 +247,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0x79,
         internal_class: 0xa4ecfc,
-        parameter_size: 24,
+        parameter_size: 32,
         required: true,
         multi_instance: true,
         any_parent: true,
@@ -778,7 +780,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0x906f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -1350,7 +1352,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xa06f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -1532,7 +1534,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xa16f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -1584,7 +1586,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xb06f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -1753,7 +1755,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xc06f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -2013,7 +2015,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xc36f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -2247,7 +2249,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xc46f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,
@@ -2312,7 +2314,7 @@ pub static RESOURCES: [ResourceDescriptor; 216] = [
     ResourceDescriptor {
         class: 0xc56f,
         internal_class: 0x5d8d70,
-        parameter_size: 368,
+        parameter_size: 312,
         required: true,
         multi_instance: true,
         any_parent: false,

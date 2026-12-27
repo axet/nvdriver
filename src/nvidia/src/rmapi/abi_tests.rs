@@ -139,6 +139,7 @@ fn resized_controls_differ_between_the_tables() {
     }
     // Display ABI size helpers agree with both 580 and every compiled-in GMCAPI profile.
     assert_eq!(abi::dp_get_caps_param_size(Abi::R580), 60);
+    assert_eq!(abi::dp_get_caps_param_size(Abi::R470), 52);
     assert_eq!(abi::dp_get_caps_param_size(Abi::Gmc), 64);
     assert_eq!(abi::system_get_active_param_size(Abi::R580), 16);
     assert_eq!(abi::system_get_active_param_size(Abi::Gmc), 20);

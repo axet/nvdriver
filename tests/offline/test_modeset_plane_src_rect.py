@@ -479,6 +479,52 @@ int main(void) {
      * The object has room for the hardware's 256-byte rows. */
     check_fb_create_case(32U, 32U, 128U, 0U, 0ULL, 0U, 0, 0, 0);
 
+    /* Kepler pitch-linear primary scanout needs a 256-byte pitch; a 32x32
+     * cursor FB with pitch 128 must register and validate as a cursor. */
+    {
+        struct drm_device kdev = {
+            .nv = {
+                .kms_dev = &kms_dummy,
+                .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
+                .caps = {
+                    .display_present = 1,
+                    .window_channel_class = 0x917cU,
+                    .disp_class = 0x9170U,
+                },
+            },
+        };
+        struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+        struct nv_rs_kms_memory kmem = { .block_linear = 0U, .is_vidmem = 1U };
+        struct nv_rs_gem_object gem = {
+            .base = { .size = 64ULL * 1024ULL * 1024ULL },
+            .kind = NV_RS_GEM_NVKMS,
+            .kms_mem = &kmem,
+        };
+        struct drm_file file = { .objects = { &gem, NULL } };
+        struct drm_mode_fb_cmd2 cmd = {
+            .width = 32U, .height = 32U,
+            .handles = { 1U }, .pitches = { 128U },
+        };
+        struct drm_framebuffer *kfb = nv_rs_fb_create(&kdev, &file, &format, &cmd);
+        assert(!IS_ERR(kfb));
+        struct drm_crtc crtc = { 0 };
+        struct drm_crtc_state cs = { 0 };
+        struct drm_plane kp = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &kdev };
+        struct drm_plane kc = { .type = DRM_PLANE_TYPE_CURSOR, .dev = &kdev };
+        struct drm_plane_state kps = {
+            .crtc = &crtc, .fb = kfb,
+            .src_x = 0U, .src_y = 0U,
+            .src_w = 32U << 16, .src_h = 32U << 16,
+            .crtc_w = 32U, .crtc_h = 32U,
+        };
+        nv_rs_drm_atomic_state_t kst = { .ps = &kps, .cs = &cs };
+        assert(nv_rs_plane_atomic_check(&kp, &kst) == -EINVAL);
+        assert(nv_rs_plane_atomic_check(&kc, &kst) == 0);
+        drm_gem_object_put(kfb->obj[0]);
+        free(kfb);
+        assert(gem.base.refs == 0);
+    }
+
     /* Unscannable imported multi-segment dma-buf FB: fb_create succeeds even with
      * non-64B or <64B pitch and explicit BL modifier; primary returns -EINVAL. */
     check_unscannable_import_fb(8U, 8U, 32U, DRM_MODE_FB_MODIFIERS, 0ULL);

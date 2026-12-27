@@ -3475,6 +3475,13 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             && request.params_size == 64
         {
             &SYNTH_CMD_0B06
+        } else if request.cmd == crate::rmapi::gpu::CMD_GPU_INFO_V1
+            && object.class == crate::rmapi::gpu::CLASS_SUBDEVICE
+            && request.params_size == 16
+        {
+            // 580.178.04 removed GPU_GET_INFO (V1) from the subdevice export table but
+            // still serves the 16-byte converter form; the synthetic entry sizes it.
+            &SYNTH_CMD_2080_0101
         } else if ((request.cmd == crate::rmapi::gpu::CMD_BUS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_BIOS_INFO
             || request.cmd == crate::rmapi::gpu::CMD_FB_INFO_V1)

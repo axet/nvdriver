@@ -244,7 +244,11 @@ pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route 
         Node::Device => !control_node,
         Node::Any => true,
     };
-    if size != rule.size as usize || !node_ok {
+    // 470.256.02 still uses the pre-`kindOverride` NVOS46 (`0x57`, 56 B) and the
+    // pre-`size` NVOS47 (`0x58`, 40 B) layouts. Both differ from the 580 blocks.
+    let r470_dma_legacy = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+        && matches!((escape, size), (0x57, 0x38) | (0x58, 0x28));
+    if (size != rule.size as usize && !r470_dma_legacy) || !node_ok {
         return Route::Fail(status::INVALID_ARGUMENT);
     }
     Route::Accept {

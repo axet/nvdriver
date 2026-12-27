@@ -2367,7 +2367,9 @@ impl DisplayEngineState {
                 (n, nvdisp_user_area(cls, n))
             } else {
                 let n = match self.family {
-                    ArchFamily::Maxwell1 => evo_v0201_channel_num(cls, instance)?,
+                    ArchFamily::Kepler | ArchFamily::Maxwell1 => {
+                        evo_v0201_channel_num(cls, instance)?
+                    }
                     _ => evo_v0205_channel_num(cls, instance)?,
                 };
                 (n, evo_user_area(n))
@@ -3868,8 +3870,8 @@ mod tests {
         );
 
         // GK107 (Kepler) is pre-NVDisplay: its Core/Base/WindowImm/Cursor/Overlay
-        // channels must take EVO v02_05 numbering and the EVO user areas, not
-        // the NvDisplay ones (`_nv028822rm` + `_nv028825rm`/`_nv028831rm`).
+        // channels take EVO v02_01 numbering and the EVO user areas, not the
+        // NvDisplay ones (`_nv028822rm` + `_nv028825rm`/`_nv028831rm`).
         let mut kepler = DisplayEngineState::new_headless();
         kepler.configure_display(ArchFamily::Kepler, 4, 0xff, 0, &[]);
         let core = kepler.alloc_object_for(1, 0x3001, 0x917d, 0, 0).unwrap();
@@ -3881,9 +3883,13 @@ mod tests {
         let base = kepler.alloc_object_for(1, 0x3002, 0x917c, 0, 0).unwrap();
         assert_eq!(base.channel_num, 1);
         let win_imm = kepler.alloc_object_for(1, 0x3003, 0x917b, 0, 0).unwrap();
-        assert_eq!(win_imm.channel_num, 0x0d);
+        assert_eq!(win_imm.channel_num, 9);
         let cursor = kepler.alloc_object_for(1, 0x3004, 0x917a, 0, 0).unwrap();
-        assert_eq!(cursor.channel_num, 0x11);
+        assert_eq!(cursor.channel_num, 13);
+        assert_eq!(
+            (cursor.user_area_offset, cursor.user_area_size),
+            (0x64d000, 0x1000)
+        );
         let overlay = kepler.alloc_object_for(1, 0x3005, 0x917e, 0, 0).unwrap();
         assert_eq!(overlay.channel_num, 5);
         let sf_user = kepler.alloc_object_for(1, 0x3006, 0x9171, 0, 0).unwrap();

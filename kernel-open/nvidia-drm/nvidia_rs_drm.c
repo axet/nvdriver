@@ -25,6 +25,7 @@
 #ifdef NV_RS_HAVE_LINUX_IOSYS_MAP_H
 #include <linux/iosys-map.h>
 #endif
+#include <linux/io.h>
 #include <linux/limits.h>
 #include <linux/list.h>
 #include <linux/mm.h>
@@ -88,7 +89,6 @@
 #include <drm/drm_fb_helper.h>
 #endif
 #include <drm/drm_fbdev_ttm.h>
-#include <drm/drm_fb_helper.h>
 #if defined(CONFIG_DRM_FBDEV_EMULATION) && \
     defined(NV_RS_HAVE_DRM_CLIENTS_CLIENT_SETUP_H) && \
     defined(NV_RS_HAVE_DRM_IOSYS_MAP) && \
@@ -4214,9 +4214,6 @@ static int nv_rs_fb_plane_size(struct nv_rs_drm_device *nv_dev,
 		    check_mul_overflow(blocks, 512ULL, &footprint))
 			return -EINVAL;
 	} else {
-		if (nv_dev->caps.disp_class == 0x9170U &&
-		    ((pitch & 0xffULL) || (pitch >> 8) > 0x1fffU))
-			return -EINVAL;
 		if (check_mul_overflow((u64)(height - 1U), pitch, &footprint) ||
 		    check_add_overflow(footprint, min_pitch, &footprint))
 			return -EINVAL;
@@ -4514,12 +4511,20 @@ static int nv_rs_dumb_create(struct drm_file *file_priv, struct drm_device *dev,
 				    PTR_ERR(nv_gem));
 		return PTR_ERR(nv_gem);
 	}
-	if (!nv_dev->caps.is_gsp_rm && (!file_priv || !file_priv->filp) &&
-	    nv_gem->kms_mem && !nv_gem->kms_mem->is_vidmem) {
-		pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u: Kepler fbdev requires VRAM scanout backing\n",
-				    args->width, args->height, args->bpp);
-		drm_gem_object_put(&nv_gem->base);
-		return -EOPNOTSUPP;
+	if (!nv_dev->caps.is_gsp_rm && (!file_priv || !file_priv->filp)) {
+		struct nv_rs_kms_device *kms;
+		bool vidmem;
+		int idx;
+
+		kms = nv_rs_kms_enter(nv_dev, &idx);
+		vidmem = kms && nv_gem->kms_mem && nv_gem->kms_mem->is_vidmem;
+		nv_rs_kms_exit(idx);
+		if (!vidmem) {
+			pr_info_ratelimited("nvidia_rs_drm: dumb_create %ux%u bpp %u: Kepler fbdev requires VRAM scanout backing\n",
+					    args->width, args->height, args->bpp);
+			drm_gem_object_put(&nv_gem->base);
+			return -EOPNOTSUPP;
+		}
 	}
 	pr_debug("nvidia_rs_drm: dumb_create %ux%u bpp %u pitch %llu size %llu gem %zu\n",
 		 args->width, args->height, args->bpp, pitch, size, nv_gem->base.size);
@@ -4839,13 +4844,34 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 	}
 	if (plane->type == DRM_PLANE_TYPE_PRIMARY) {
 		u32 pitch = new_state->fb->pitches[0];
+		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(plane->dev);
+		const struct nv_rs_drm_fb *nv_fb = to_nv_fb(new_state->fb);
 
 		/* R580 ValidateSurfaceSize checks the byte pitch against
 		 * maxWidthInBytes. SET_PLANAR_STORAGE.PITCH has 13 bits
 		 * in units of 64 bytes, including block-linear GOBs. */
 		if (!nv_rs_pitch_aligned_64b(pitch) ||
-		    (nv_rs_has_window(to_nv_drm_dev(plane->dev)) && pitch > (0x1fffU << 6)))
+		    (nv_rs_has_window(nv_dev) && pitch > (0x1fffU << 6)))
 			return -EINVAL;
+		/* Kepler pitch-linear primary scanout encodes the pitch in
+		 * 256-byte units; a cursor FB may still use a 128-byte pitch. */
+		if (nv_dev->caps.disp_class == 0x9170U) {
+			bool block_linear = false;
+
+			if (nv_fb->has_modifier) {
+				block_linear = (nv_fb->plane_modifiers[0] >> 56) == 0x03ULL;
+			} else if (new_state->fb->obj[0]) {
+				struct nv_rs_gem_object *gem = to_nv_gem(new_state->fb->obj[0]);
+				int idx;
+				struct nv_rs_kms_device *kms = nv_rs_kms_enter(nv_dev, &idx);
+
+				if (kms && !gem->kms_disowned && gem->kms_mem)
+					block_linear = gem->kms_mem->block_linear != 0;
+				nv_rs_kms_exit(idx);
+			}
+			if (!block_linear && ((pitch & 0xffU) || (pitch >> 8) > 0x1fffU))
+				return -EINVAL;
+		}
 		if (((new_state->src_x | new_state->src_y |
 		      new_state->src_w | new_state->src_h) & 0xffffU) != 0U)
 			return -EINVAL;
@@ -6883,7 +6909,6 @@ static void nv_rs_drm_cursor_shadow_save(struct drm_device *dev)
 		struct drm_plane_state *cs;
 		struct nv_rs_kms_device *kms;
 		struct nv_rs_kms_memory *mem;
-		struct iosys_map src;
 		u64 bytes;
 		void *addr = NULL, *shadow = NULL;
 		int idx, ret;
@@ -6902,11 +6927,10 @@ static void nv_rs_drm_cursor_shadow_save(struct drm_device *dev)
 		if (!ret) {
 			shadow = kvzalloc((size_t)bytes, GFP_KERNEL);
 			if (shadow) {
-				iosys_map_set_vaddr_iomem(&src,
-					(void __iomem __force *)addr);
-				iosys_map_memcpy_from(shadow, &src,
-						      cs->fb->offsets[0],
-						      (size_t)bytes);
+				u8 __iomem *io = (u8 __iomem __force *)addr;
+
+				memcpy_fromio(shadow, io + cs->fb->offsets[0],
+					      (size_t)bytes);
 				mb();
 				nv_crtc->cursor_shadow = shadow;
 				nv_crtc->cursor_shadow_size = (size_t)bytes;
@@ -6932,7 +6956,6 @@ static void nv_rs_drm_cursor_shadow_restore(struct drm_device *dev)
 		struct drm_plane_state *cs;
 		struct nv_rs_kms_device *kms;
 		struct nv_rs_kms_memory *mem;
-		struct iosys_map dst;
 		void *addr = NULL;
 		int idx, ret;
 
@@ -6949,11 +6972,11 @@ static void nv_rs_drm_cursor_shadow_restore(struct drm_device *dev)
 					    nv_crtc->cursor_shadow_size,
 					    &kms, &mem, &addr, &idx);
 		if (!ret) {
-			iosys_map_set_vaddr_iomem(&dst,
-				(void __iomem __force *)addr);
-			iosys_map_memcpy_to(&dst, nv_crtc->cursor_shadow_offset,
-					    nv_crtc->cursor_shadow,
-					    nv_crtc->cursor_shadow_size);
+			u8 __iomem *io = (u8 __iomem __force *)addr;
+
+			memcpy_toio(io + nv_crtc->cursor_shadow_offset,
+				    nv_crtc->cursor_shadow,
+				    nv_crtc->cursor_shadow_size);
 			mb();
 			nv_kms.fbdev_vunmap(kms, mem, addr);
 			nv_rs_kms_exit(idx);

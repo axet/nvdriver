@@ -12793,13 +12793,7 @@ impl Engine for LiveEngine {
     }
 
     fn timeslice_fields(&mut self, _gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
-        let mut timeout = microseconds.max(1);
-        let mut scale = 0u8;
-        while timeout > 0xff && scale < 15 {
-            timeout >>= 1;
-            scale += 1;
-        }
-        Ok((timeout.min(0xff) as u8, scale))
+        Ok(timeslice_timeout_scale(microseconds))
     }
 
     fn set_timeslice(
@@ -13291,6 +13285,28 @@ pub(crate) fn pramin_zero_checked(pci: *mut c_void, phys: u64, bytes: u64) -> Re
 pub struct LiveEnginePool {
     engines: [LiveEngine; MAX_LIVE_GPUS],
     replayable_cancel_cursor: usize,
+    /// GPUs whose RM-API channel objects are served without a live engine
+    /// (`SD-1951f`: pre-GSP Kepler runs with `runtime_engines=0`).
+    kepler_stubs: [u32; MAX_LIVE_GPUS],
+}
+
+/// Fixed synthetic values of the pre-GSP Kepler no-engine RM-API channel path.
+/// They are plausible, aligned GPU addresses within the 2 GiB GK107 VRAM window;
+/// no hardware access uses them (`SD-1951f`).
+const KEPLER_STUB_DEFAULT_PDIR: u64 = 0x0100_0000;
+const KEPLER_STUB_INSTANCE_BASE: u64 = 0x0100_1000;
+const KEPLER_STUB_METHOD_BUFFERS: [u64; RUNQUEUES] = [0x0101_0000, 0x0102_0000];
+/// GK107 channel ids (the 470 `max_channels` range; 0 in the 580 chip profile).
+const KEPLER_STUB_CHANNELS: u32 = 0x800;
+
+fn timeslice_timeout_scale(microseconds: u64) -> (u8, u8) {
+    let mut timeout = microseconds.max(1);
+    let mut scale = 0u8;
+    while timeout > 0xff && scale < 15 {
+        timeout >>= 1;
+        scale += 1;
+    }
+    (timeout.min(0xff) as u8, scale)
 }
 
 impl LiveEnginePool {
@@ -13304,6 +13320,45 @@ impl LiveEnginePool {
         Self {
             engines,
             replayable_cancel_cursor: 0,
+            kepler_stubs: [u32::MAX; MAX_LIVE_GPUS],
+        }
+    }
+
+    fn kepler_stub(&self, gpu_id: u32) -> bool {
+        let mut i = 0;
+        while i < MAX_LIVE_GPUS {
+            if self.kepler_stubs[i] == gpu_id {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Registers `gpu_id` as a Kepler GPU whose RM API has no live engine; caller
+    /// holds the RM node lock. (`SD-1951f`)
+    pub fn enable_kepler_stub(&mut self, gpu_id: u32) {
+        if self.kepler_stub(gpu_id) {
+            return;
+        }
+        let mut i = 0;
+        while i < MAX_LIVE_GPUS {
+            if self.kepler_stubs[i] == u32::MAX {
+                self.kepler_stubs[i] = gpu_id;
+                return;
+            }
+            i += 1;
+        }
+    }
+
+    /// Removes the Kepler RM-API stub registration of `gpu_id`.
+    pub fn disable_kepler_stub(&mut self, gpu_id: u32) {
+        let mut i = 0;
+        while i < MAX_LIVE_GPUS {
+            if self.kepler_stubs[i] == gpu_id {
+                self.kepler_stubs[i] = u32::MAX;
+            }
+            i += 1;
         }
     }
 
@@ -15473,12 +15528,18 @@ impl Engine for LiveEnginePool {
     }
 
     fn present(&self, gpu: u32) -> bool {
-        self.by_gpu(gpu).is_some()
+        self.by_gpu(gpu).is_some() || self.kepler_stub(gpu)
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.kernel_ids(gpu),
+            None if stub => KernelIds {
+                channel_blocks: 0,
+                groups: 0,
+                channels: KEPLER_STUB_CHANNELS,
+            },
             None => KernelIds {
                 channel_blocks: 0,
                 groups: 0,
@@ -15488,7 +15549,23 @@ impl Engine for LiveEnginePool {
     }
 
     fn engine_runlist(&mut self, gpu: u32, engine: u32) -> Option<u32> {
-        self.by_gpu_mut(gpu)?.engine_runlist(gpu, engine)
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.engine_runlist(gpu, engine);
+        }
+        if !self.kepler_stub(gpu) {
+            return None;
+        }
+        // GK107 PTOP engine list: GR0 and CE2 share runlist 0; CE0 is runlist 4,
+        // CE1 runlist 5; the media engines use 1, 2, 3 and 6 (`SD-1951f`).
+        match engine {
+            1 | 11 => Some(0),
+            9 => Some(4),
+            10 => Some(5),
+            0x13 => Some(1),
+            0x1b | 0x1c => Some(2),
+            0x1d => Some(3),
+            _ => None,
+        }
     }
 
     fn ramfc_policy(&mut self, gpu: u32) -> RamfcPolicy {
@@ -15512,6 +15589,9 @@ impl Engine for LiveEnginePool {
     fn read_ptimer_checked(&mut self, gpu: u32) -> Result<u64, NvStatus> {
         match self.by_gpu_mut(gpu) {
             Some(e) => e.read_ptimer_checked(gpu),
+            #[cfg(not(nv_rs_edu_guest))]
+            None => crate::rmapi_node::kepler_read_ptimer(gpu),
+            #[cfg(nv_rs_edu_guest)]
             None => Err(status::NOT_SUPPORTED),
         }
     }
@@ -15532,7 +15612,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn dummy_page(&mut self, gpu: u32) -> Option<u64> {
-        self.by_gpu_mut(gpu)?.dummy_page(gpu)
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.dummy_page(gpu);
+        }
+        self.kepler_stub(gpu).then_some(KEPLER_STUB_DEFAULT_PDIR)
     }
 
     fn irq_line(&mut self, gpu: u32) -> Option<u32> {
@@ -15576,8 +15659,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn method_buffers_alloc(&mut self, gpu: u32, group: u32) -> Result<[u64; RUNQUEUES], NvStatus> {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.method_buffers_alloc(gpu, group),
+            None if stub => Ok(KEPLER_STUB_METHOD_BUFFERS),
             None => Err(status::INVALID_STATE),
         }
     }
@@ -15595,8 +15680,13 @@ impl Engine for LiveEnginePool {
     }
 
     fn instance_alloc(&mut self, gpu: u32, channel: u32) -> Result<Instance, NvStatus> {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_alloc(gpu, channel),
+            None if stub => Ok(Instance {
+                address: KEPLER_STUB_INSTANCE_BASE + u64::from(channel) * 0x1000,
+                aperture: nv_rs_core::mmu::ramin::Aperture::Video,
+            }),
             None => Err(status::INVALID_STATE),
         }
     }
@@ -15613,8 +15703,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn instance_begin(&mut self, gpu: u32, instance: Instance, phase: Phase) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_begin(gpu, instance, phase),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15626,15 +15718,19 @@ impl Engine for LiveEnginePool {
     }
 
     fn instance_zero(&mut self, gpu: u32, instance: Instance, offset: u32, bytes: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_zero(gpu, instance, offset, bytes),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn instance_write(&mut self, gpu: u32, instance: Instance, words: &[(u32, u32)]) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_write(gpu, instance, words),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15646,8 +15742,10 @@ impl Engine for LiveEnginePool {
         offset: u32,
         value: u32,
     ) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_write_checked(gpu, instance, offset, value),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15659,8 +15757,10 @@ impl Engine for LiveEnginePool {
         offset: u32,
         value: u64,
     ) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_write64(gpu, instance, offset, value),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15679,8 +15779,10 @@ impl Engine for LiveEnginePool {
         clear: u32,
         set: u32,
     ) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.instance_modify(gpu, instance, offset, clear, set),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15706,22 +15808,28 @@ impl Engine for LiveEnginePool {
     }
 
     fn userd_clear(&mut self, gpu: u32, address: u64, bytes: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.userd_clear(gpu, address, bytes),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.bind(gpu, channel, word),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn enable(&mut self, gpu: u32, channel: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.enable(gpu, channel),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15733,8 +15841,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn disable(&mut self, gpu: u32, channel: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.disable(gpu, channel),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15746,8 +15856,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn unbind(&mut self, gpu: u32, channel: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.unbind(gpu, channel),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15772,15 +15884,19 @@ impl Engine for LiveEnginePool {
     }
 
     fn runlist_begin(&mut self, gpu: u32, runlist: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_begin(gpu, runlist),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn runlist_wait(&mut self, gpu: u32, runlist: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_wait(gpu, runlist),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15791,34 +15907,48 @@ impl Engine for LiveEnginePool {
     }
 
     fn runlist_max_entries(&self, gpu: u32) -> usize {
-        self.by_gpu(gpu)
-            .map_or(0x2_0000 / 16, |e| e.runlist_max_entries(gpu))
+        if let Some(e) = self.by_gpu(gpu) {
+            return e.runlist_max_entries(gpu);
+        }
+        if self.kepler_stub(gpu) {
+            0x2_0000 / 8
+        } else {
+            0x2_0000 / 16
+        }
     }
 
     fn runlist_group(&mut self, gpu: u32, header: [u32; 4]) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn runlist_channel(&mut self, gpu: u32, entry: [u32; 4]) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_channel(gpu, entry),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn runlist_submit(&mut self, gpu: u32, runlist: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_submit(gpu, runlist),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn timeslice_fields(&mut self, gpu: u32, microseconds: u64) -> Result<(u8, u8), NvStatus> {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.timeslice_fields(gpu, microseconds),
+            None if stub => Ok(timeslice_timeout_scale(microseconds)),
             None => Err(status::INVALID_STATE),
         }
     }
@@ -15830,8 +15960,10 @@ impl Engine for LiveEnginePool {
         group: u32,
         microseconds: u64,
     ) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.set_timeslice(gpu, runlist, group, microseconds),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15843,25 +15975,35 @@ impl Engine for LiveEnginePool {
         wait: bool,
         timeout_us: Option<u32>,
     ) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_group(gpu, group, wait, timeout_us),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn preempt_faulted_group(&mut self, gpu: u32, group: u32) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.preempt_faulted_group(gpu, group),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
 
     fn confirms_preempt(&mut self, gpu: u32, runlist: u32) -> bool {
-        self.by_gpu_mut(gpu).is_some_and(|e| e.confirms_preempt(gpu, runlist))
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.confirms_preempt(gpu, runlist);
+        }
+        self.kepler_stub(gpu)
     }
 
     fn group_on_gpu(&mut self, gpu: u32, group: u32) -> bool {
-        self.by_gpu_mut(gpu).is_none_or(|e| e.group_on_gpu(gpu, group))
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.group_on_gpu(gpu, group);
+        }
+        !self.kepler_stub(gpu)
     }
 
     fn rc_recover_preempt_timeout(
@@ -15962,8 +16104,10 @@ impl Engine for LiveEnginePool {
         }
     }
     fn gr_object_alloc(&mut self, gpu: u32, object: &GrObject) -> NvStatus {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.gr_object_alloc(gpu, object),
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -15980,8 +16124,10 @@ impl Engine for LiveEnginePool {
         group: u32,
         buffers: &mut [ContextBuffer; CONTEXT_BUFFERS],
     ) -> Result<usize, NvStatus> {
+        let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.gr_context_buffers(gpu, group, buffers),
+            None if stub => Err(status::NOT_SUPPORTED),
             None => Err(status::INVALID_STATE),
         }
     }
@@ -16287,7 +16433,10 @@ impl Engine for LiveEnginePool {
     }
 
     fn default_page_dir(&mut self, gpu: u32) -> Option<u64> {
-        self.by_gpu_mut(gpu).and_then(|e| e.default_page_dir(gpu))
+        if let Some(e) = self.by_gpu_mut(gpu) {
+            return e.default_page_dir(gpu);
+        }
+        self.kepler_stub(gpu).then_some(KEPLER_STUB_DEFAULT_PDIR)
     }
 
     fn native_space_pdb(&mut self, gpu: u32, space_id: u64) -> Result<Option<u64>, NvStatus> {

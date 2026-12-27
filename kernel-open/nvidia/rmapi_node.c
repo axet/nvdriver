@@ -15127,6 +15127,18 @@ static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_live_gpu_node_locked(u32 gpu_id)
  * no pre-GSP engine activation, so it has no LiveEngine; the RM API uses
  * this lease to reach the GPU's BAR0 PRAMIN window for CPU zeroing. The
  * caller must call nv_rs_pci_put(). */
+static DEFINE_MUTEX(nv_rs_rmapi_kepler_scrub_mutex);
+
+void nv_rs_rmapi_kepler_scrub_lock(void)
+{
+    mutex_lock(&nv_rs_rmapi_kepler_scrub_mutex);
+}
+
+void nv_rs_rmapi_kepler_scrub_unlock(void)
+{
+    mutex_unlock(&nv_rs_rmapi_kepler_scrub_mutex);
+}
+
 struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
 {
     struct nv_rs_rmapi_gpu_node *node;

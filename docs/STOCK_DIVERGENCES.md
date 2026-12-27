@@ -5327,3 +5327,12 @@ Existing entries keep their original numbers.
 - **Suspect it when:** a GK107 reports `580.178.04`/uses R580 tables, a 470 userspace query returns `INVALID_CLASS` or an allocation size mismatch, or a Maxwell+ GPU unexpectedly reports 470 after booting with `driver_version=auto`.
 - **Code:** `src/nvidia/src/rmapi/client.rs` (`KEPLER_AUTO_DRIVER_VERSION`, `prefer_auto_default`, `prefer_kepler_auto_default`, `active_driver_is_r470`), `src/nvidia/kernel/rmapi_node.rs` (`prefer_pre_gsp_auto_version`), `src/nvidia/src/rmapi/abi.rs` (`Abi::R470`, `IDENTITY_470`), `src/nvidia/src/rmapi/server.rs` (`allocation_descriptor`), comments `stock divergence SD-1951c`.
 - **Status:** open. Validated `[T]` on mbp113 (GK107M) with the deployed R470 build and 470 userspace (`rustmark --list-gpus`); gamma LUT programmed and retained across S3 on the same build.
+
+### SD-1951f — Kepler RM-API channel objects are served without a live engine
+- **Stock:** 470.256.02 on GK107 creates the FIFO channels and GR/copy/display objects through its live engine HAL and the GPU's instance/method buffers.
+- **nvdriver:** With `runtime_engines=0`, `LiveEnginePool` registers the Kepler GPU as a channel stub. Channel and engine-object allocations return synthetic channel ids, runlist ids, instance/notifier/method-buffer addresses and `gr_object_alloc` success without programming hardware; `GF100_DISP_SW` remains a per-channel `ENG_SW` child with a sequential class id, and its `0x90720101` vblank request reports the head active without registering a callback. No GPU command or fence is executed.
+- **Why:** Kepler has no live pre-GSP engine activation in this bring-up; 470 userspace still allocates and binds RM channels/objects before device creation, and without the stub those allocations fail.
+- **Stock's likely reason:** stock has the complete pre-GSP FIFO/GR HAL and firmware, so these objects are real hardware objects.
+- **Suspect it when:** a Kepler job waits for GPU completion/fence progress, a query reports synthetic addresses, or a display-software object only works because the vblank stub answered active.
+- **Code:** `src/nvidia/kernel/rmapi_engine.rs` (`LiveEnginePool::kepler_stubs`, `KEPLER_STUB_*`), `src/nvidia/src/rmapi/channel.rs` (`ENGDESC_SW`, `object_alloc`, `class_engine_id`), `src/nvidia/src/rmapi/gpu.rs` (`disp_sw_notify_on_vblank_470`), `src/nvidia/src/rmapi/event.rs`; comments `stock divergence SD-1951f` / `SD-1951`.
+- **Status:** open.

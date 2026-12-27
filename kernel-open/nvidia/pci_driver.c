@@ -788,6 +788,8 @@ static int nv_rs_pm_power_on_and_verify(struct device *dev,
     if (!nv_rs_pci_core_pm) {
         pci_set_power_state(pdev, PCI_D0);
         pci_restore_state(pdev);
+    }
+    if (!pci_is_enabled(pdev)) {
         error = pci_enable_device_mem(pdev);
         if (error) {
             dev_err(dev, "pci_enable_device_mem failed on PM resume (%d)\n", error);

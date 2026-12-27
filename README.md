@@ -86,7 +86,7 @@ rollback) is [docs/INSTALL.md](docs/INSTALL.md). This section shows which pieces
 | Your GPU | Driver path | Firmware | Desktop |
 |---|---|---|---|
 | Maxwell, Pascal | pre-GSP (native Rust) | pre-GSP firmware packs, extracted by `./install.sh` from the installed stock `580.178.04` package | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
-| Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md); display requires the RM-node path with `runtime_engines=0` |
+| Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md); display requires the RM-node path with `hardware_inventory=1 runtime_engines=0` |
 | Kepler (GK104/GK106/GK107) | pre-GSP display only (native Rust) | none for display; pre-GSP compute firmware not ported | see the [matrix](docs/GPU_SUPPORT_MATRIX.md) |
 | Volta (GV100) | pre-GSP (native Rust) | `gv100.fw`, extracted by `./install.sh` from the same package, or by hand ([steps](docs/INSTALL.md#volta-gv100-on-bare-metal)) | Tesla V100: datacenter card, no display; Quadro GV100 / TITAN V: display scaffolding, scanout pending ([matrix](docs/GPU_SUPPORT_MATRIX.md)) |
 | Turing, Ampere, Ada, Hopper, Blackwell | GSP-RM | stock `580.178.04` `gsp_*.bin`, copied by `./install.sh` from the installed stock package. Ada also needs four R580 boot files, see below | [Stage 1 or Stage 2](docs/DESKTOP.md) |
