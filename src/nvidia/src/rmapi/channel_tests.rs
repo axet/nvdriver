@@ -2624,6 +2624,34 @@ fn engine_objects_fix_the_runlist() {
 }
 
 #[test]
+fn r470_class_engine_id_alias_matches_906f0101() {
+    let mut world = World::new();
+    world.compute_group(TSG, SHARE);
+    assert_eq!(
+        world
+            .channel(TSG, CH0, &ChannelParams::workload(0, 0, SHARE))
+            .0,
+        0
+    );
+    let compute = hex("000000000000000070c8d168fd7f0000");
+    assert_eq!(
+        world
+            .alloc(CH0, 0x5c00_0050, channel::CLASS_COMPUTE, &compute)
+            .0,
+        0
+    );
+    let mut params = vec![0u8; 16];
+    put(&mut params, 0, 0x5c00_0050);
+    let (rc, reply580) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID, &params);
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let (rc470, reply470) = world.control(CH0, channel::CMD_CLASS_ENGINE_ID_R470, &params);
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!((rc, rc470), (0, 0));
+    assert_eq!(reply470, reply580);
+    assert_eq!(word(&reply470, 12), channel::ENGINE_GR0);
+}
+
+#[test]
 fn schedule_needs_bound_graphics_channels() {
     let mut world = World::new();
     world.compute_group(TSG, SHARE);

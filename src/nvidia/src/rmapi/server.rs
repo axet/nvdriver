@@ -2406,7 +2406,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
             // are never read as R580 fields.
             let r620_channel = expected == r620_translate::SIZE_580_CHANNEL_ALLOC
                 && params.len() == r620_translate::SIZE_620_CHANNEL_ALLOC;
-            if !r620_channel {
+            // 470's class table gives events 32 bytes, but nvidia_rs_modeset.ko still
+            // sends its 580-shaped 24-byte NV0005 block from the kernel (stock divergence
+            // SD-1951g). Its fields decode with the legacy layout (`event::fixup`/
+            // `event::construct`).
+            let r470_kernel_event = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                && caller.is_kernel()
+                && expected == 32
+                && params.len() == 24
+                && matches!(request.class, 0x05 | 0x78 | 0x79 | 0x7e);
+            if !r620_channel && !r470_kernel_event {
                 return status::INVALID_ARGUMENT;
             }
         }

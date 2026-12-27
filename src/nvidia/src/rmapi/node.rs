@@ -424,13 +424,16 @@ fn parse_version_major(bytes: &[u8]) -> Option<u32> {
 
 /// Offset of the NV status in the escape block, by escape and block size.
 pub fn status_offset(escape: u32, size: usize) -> Option<usize> {
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
     match (escape, size) {
         (escape::RM_ALLOC_MEMORY, 0x38) => Some(40),
         (escape::RM_ALLOC_OBJECT, 0x14) => Some(0x10),
         (escape::RM_FREE, 0x10) => Some(12),
         (escape::RM_CONTROL, 0x20) => Some(28),
-        (escape::RM_ALLOC, 0x20) => Some(28),
-        (escape::RM_ALLOC, 0x28) => Some(28),
+        // 470.256.02 32-byte NVOS21: status at +24 (no paramsSize); 40-byte NVOS64:
+        // pRightsRequested at +24, status at +32. 580 keeps +28 for both legacy sizes.
+        (escape::RM_ALLOC, 0x20) => Some(if r470 { 24 } else { 28 }),
+        (escape::RM_ALLOC, 0x28) => Some(if r470 { 32 } else { 28 }),
         (escape::RM_ALLOC, 0x30) => Some(40),
         (escape::RM_CONFIG_GET, 0x14) => Some(0x10),
         (escape::RM_CONFIG_SET, 0x18) => Some(0x14),
