@@ -2706,7 +2706,6 @@ static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext(
 
 	ret = drm_gem_object_init(nv_dev->dev, &nv_gem->base, mem->size);
 	if (ret) {
-		if (ret) {
 		pr_info_ratelimited("nvidia_rs_drm: drm_gem_object_init(%llu) failed %d\n",
 				    mem->size, ret);
 		if (is_fbdev_client)
