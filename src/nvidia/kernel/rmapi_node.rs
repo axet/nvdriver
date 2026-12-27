@@ -16224,7 +16224,10 @@ pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Resul
             crate::pci::raw_put(pci);
         }
         let total_vram = nv_rs_core::mmu::vram::clamp_vram_bytes(vram_bytes, limit_mb);
-        let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(total_vram);
+        let (_, _, last) = nv_rs_core::mmu::vram::legacy_vram_window(
+            nv_rs_core::gpu::legacy_hal::chip::ChipId::Gk107,
+            total_vram,
+        );
         let Some(facts) = (*node).gpus.facts_mut(gpu_id) else {
             return Err(-19);
         };
