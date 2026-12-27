@@ -294,13 +294,11 @@ impl VersionStore {
         self.copy_slot(&self.override_buf, &self.override_len, out)
     }
 
-    /// `driver_version=auto` with a pre-GSP GPU (Maxwell..Volta) present: R590+ userspace
-    /// dropped those GPUs, so the only userspace that can drive one is R580. Reports
-    /// [`PRE_GSP_AUTO_DRIVER_VERSION`] instead of the `gsp_abi`-derived default, but only
-    /// while nothing has been negotiated (the reported version still equals the configured
-    /// one and no auto-mode negotiation has run). The configured version is left alone because it also selects GSP-RM firmware.
-    /// Returns whether the reported version changed.
-    pub fn prefer_pre_gsp_auto_default(&self) -> bool {
+    /// `driver_version=auto` with a pre-GSP GPU present: report `version` instead of the
+    /// `gsp_abi`-derived default, but only while nothing has been negotiated (the reported
+    /// version still equals the configured one and no auto-mode negotiation has run). The
+    /// configured version is left alone because it also selects GSP-RM firmware.
+    pub fn prefer_auto_default(&self, version: &[u8]) -> bool {
         if !self.is_auto_mode() {
             return false;
         }
@@ -309,12 +307,63 @@ impl VersionStore {
         let mut cfg = [0u8; 64];
         let cfg_len = self.copy_configured(&mut cfg);
         if !crate::le::idx::eq(&cur[..cur_len], &cfg[..cfg_len])
-            || crate::le::idx::eq(&cur[..cur_len], PRE_GSP_AUTO_DRIVER_VERSION)
+            || crate::le::idx::eq(&cur[..cur_len], version)
         {
             return false;
         }
-        self.set_override(PRE_GSP_AUTO_DRIVER_VERSION);
+        self.set_override(version);
         true
+    }
+
+    /// Reports [`PRE_GSP_AUTO_DRIVER_VERSION`] on a pre-GSP GPU.
+    pub fn prefer_pre_gsp_auto_default(&self) -> bool {
+        self.prefer_auto_default(PRE_GSP_AUTO_DRIVER_VERSION)
+    }
+
+    /// Reports [`KEPLER_AUTO_DRIVER_VERSION`] on a Kepler GPU (stock divergence SD-1951c).
+    pub fn prefer_kepler_auto_default(&self) -> bool {
+        self.prefer_auto_default(KEPLER_AUTO_DRIVER_VERSION)
+    }
+
+    /// Whether the raw override or configured string names the 470 interface; does not call
+    /// [`Self::copy_version`], whose default fallback consults `abi::current()`.
+    fn slot_names_470(&self, buf: &[AtomicU8; 64], len_atom: &AtomicUsize) -> bool {
+        loop {
+            let s1 = self.seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let len = len_atom.load(Ordering::Relaxed).min(MAX_DRIVER_VERSION_LEN);
+            let b0 = buf[0].load(Ordering::Relaxed);
+            let b1 = buf[1].load(Ordering::Relaxed);
+            let b2 = buf[2].load(Ordering::Relaxed);
+            let b3 = if len > 3 {
+                buf[3].load(Ordering::Relaxed)
+            } else {
+                0
+            };
+            core::sync::atomic::fence(Ordering::SeqCst);
+            let s2 = self.seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                return len >= 3
+                    && b0 == b'4'
+                    && b1 == b'7'
+                    && b2 == b'0'
+                    && (len == 3 || b3 == b'.');
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    pub fn active_is_470(&self) -> bool {
+        if self.override_len.load(Ordering::Relaxed) != 0 {
+            return self.slot_names_470(&self.override_buf, &self.override_len);
+        }
+        if self.configured_len.load(Ordering::Relaxed) != 0 {
+            return self.slot_names_470(&self.configured_buf, &self.configured_len);
+        }
+        false
     }
 
     pub fn sync_auto_booted(&self, version: &[u8]) {
@@ -500,14 +549,29 @@ impl VersionStore {
     }
 }
 
-/// The userspace release that still supports pre-GSP GPUs (R590+ dropped Maxwell..Volta).
+/// The userspace release that still supports Maxwell, Pascal and Volta (R590+ dropped them).
 pub const PRE_GSP_AUTO_DRIVER_VERSION: &[u8] = b"580.178.04";
+/// The userspace release for Kepler: the last NVIDIA release supporting GK10x (470.256.02).
+///
+/// stock divergence SD-1951c: stock 580.178.04's auto default is the 580 interface; Kepler
+/// has no 580 driver, so auto reports the matching 470.256.02 interface instead.
+pub const KEPLER_AUTO_DRIVER_VERSION: &[u8] = b"470.256.02";
 
 static GLOBAL_VERSION_STORE: VersionStore = VersionStore::new();
 
 /// See [`VersionStore::prefer_pre_gsp_auto_default`].
 pub fn prefer_pre_gsp_auto_driver_version() -> bool {
     GLOBAL_VERSION_STORE.prefer_pre_gsp_auto_default()
+}
+
+/// See [`VersionStore::prefer_kepler_auto_default`].
+pub fn prefer_kepler_auto_driver_version() -> bool {
+    GLOBAL_VERSION_STORE.prefer_kepler_auto_default()
+}
+
+/// Whether the active reported/configured version selects the 470 interface.
+pub fn active_driver_is_r470() -> bool {
+    GLOBAL_VERSION_STORE.active_is_470()
 }
 
 pub fn global_version_store() -> &'static VersionStore {
@@ -547,7 +611,8 @@ pub fn driver_version_major_supported(version: &[u8]) -> bool {
     if v.is_empty() || crate::le::idx::eq(v, b"auto") {
         return true;
     }
-    version_matches_major(v, b"580")
+    version_matches_major(v, b"470")
+        || version_matches_major(v, b"580")
         || version_matches_major(v, b"615")
         || version_matches_major(v, b"620")
         || version_matches_major(v, b"621")
@@ -768,6 +833,14 @@ pub trait SystemView {
     /// when host CPU facts were not probed (0x102 returns `NOT_SUPPORTED`).
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         None
+    }
+    /// PCI IDs `(vendor, device, subsystem vendor, subsystem device)` of an attached GPU.
+    fn gpu_pci_ids(&self, _gpu_id: u32) -> Option<(u16, u16, u16, u16)> {
+        None
+    }
+    /// `(vendor, device)` IDs of the first host bridge, for 0x104.
+    fn host_bridge_ids(&self) -> (u16, u16) {
+        (0xffff, 0xffff)
     }
     /// System property +0x7e (RM test-only code enabled).
     fn test_only_code(&self) -> bool {
@@ -1041,9 +1114,11 @@ pub fn features<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
 /// 0x214 `NV0000_CTRL_CMD_GPU_GET_PROBED_IDS` (384 bytes): `gpuIds[32]`, `excludedGpuIds[32]`
 /// and a third array at 0x100 that is written only for the listed GPUs.
 pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 384 {
+    // 470's block is 256 bytes (two 32-entry arrays); 580 appends a third array at 0x100.
+    if params.len() < 256 || (params.len() < 384 && params.len() != 256) {
         return status::INVALID_PARAM_STRUCT;
     }
+    let has_extra = params.len() >= 384;
     let (mut listed, mut excluded) = (0, 0);
     for index in 0..MAX_GPUS {
         let Some(gpu) = system.probed(index) else {
@@ -1054,7 +1129,9 @@ pub fn probed_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
             excluded += 1;
         } else {
             put(params, 4 * listed, gpu.gpu_id);
-            put(params, 0x100 + 4 * listed, gpu.extra);
+            if has_extra {
+                put(params, 0x100 + 4 * listed, gpu.extra);
+            }
             listed += 1;
         }
     }
@@ -1383,13 +1460,15 @@ pub fn active_device_ids<S: SystemView>(system: &S, params: &mut [u8]) -> NvStat
 /// reports host CPU type, cache geometry, and core topology probed from the host OS.
 /// Returns `NOT_SUPPORTED` when host CPU facts are unavailable rather than fabricating data.
 pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
-    if params.len() < 108 {
+    let r470 = crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470;
+    let len = if r470 { 88 } else { 108 };
+    if params.len() < len {
         return status::INVALID_PARAM_STRUCT;
     }
     let Some(info) = system.cpu_info() else {
         return status::NOT_SUPPORTED;
     };
-    crate::le::idx::zero(&mut params[..108]);
+    crate::le::idx::zero(&mut params[..len]);
     put(params, 0x00, info.cpu_type);
     put(params, 0x04, info.capabilities);
     put(params, 0x08, info.clock_mhz);
@@ -1398,11 +1477,43 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     put(params, 0x14, info.data_cache_line_bytes);
     put(params, 0x18, info.num_logical_cpus);
     put(params, 0x1c, info.num_physical_cpus);
-    crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
-    put(params, 0x54, info.family);
-    put(params, 0x58, info.model);
-    params[0x5c] = info.stepping;
-    put(params, 0x60, info.cores_on_die);
+    if r470 {
+        // `_nv014818rm` zeroes the 52-byte name field and stops at `family`.
+        put(params, 0x54, info.family);
+    } else {
+        crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
+        put(params, 0x54, info.family);
+        put(params, 0x58, info.model);
+        params[0x5c] = info.stepping;
+        put(params, 0x60, info.cores_on_die);
+    }
+    status::OK
+}
+
+/// 470 `0x104` `NV0000_CTRL_SYSTEM_GET_CHIPSET_INFO` (148 bytes, `_nv014815rm`):
+/// the GPU PCI IDs, the host-bridge IDs, `sliBondId` and four name strings.
+pub fn chipset_info_r470<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
+    if params.len() < 148 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let gpu_id = system.attached(0).map(|gpu| gpu.gpu_id);
+    let (vendor, device, subvendor, subdevice) = gpu_id
+        .and_then(|id| system.gpu_pci_ids(id))
+        .unwrap_or((0xffff, 0xffff, 0xffff, 0xffff));
+    let (hb_vendor, hb_device) = system.host_bridge_ids();
+    crate::le::idx::put_u16(params, 0, vendor);
+    crate::le::idx::put_u16(params, 2, device);
+    crate::le::idx::put_u16(params, 4, subvendor);
+    crate::le::idx::put_u16(params, 6, subdevice);
+    crate::le::idx::put_u16(params, 8, hb_vendor);
+    crate::le::idx::put_u16(params, 10, hb_device);
+    crate::le::idx::put_u16(params, 12, 0xffff);
+    crate::le::idx::put_u16(params, 14, 0xffff);
+    put(params, 16, 0);
+    let unk = b"Unknown\0";
+    for base in [20usize, 52, 84, 116] {
+        crate::le::idx::copy(&mut params[base..base + unk.len()], unk);
+    }
     status::OK
 }
 

@@ -1287,7 +1287,19 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_CURSOR_IMM_FREE_MIN     4U       /* curs507a_space: FREE_COUNT >= 4 */
 #define NV_KEP_HEAD_DPCTRL(head)       (0x0016600U + (head) * 0x800U)  /* 0x616600 */
 #define NV_KEP_HEAD_LUT_LO             0x048U   /* HEAD_SET_OUTPUT_LUT_LO (0x448) */
+#define NV_KEP_HEAD_LUT_HI             0x04cU   /* HEAD_SET_OUTPUT_LUT_HI (0x44c) */
 #define NV_KEP_HEAD_LUT_DMA            0x05cU   /* HEAD_SET_CONTEXT_DMA_LUT (0x45c) */
+/* head907d_olut: two 1025-entry output LUT buffers in VRAM (8 bytes per entry:
+ * 16-bit R/G/B at +0/+2/+4, 2 bytes pad).  Each entry is 14-bit RGB plus the
+ * 0x6000 unity-range bias, and one extra replicated entry terminates the
+ * INTERPOLATE range.  The buffers are 256-byte aligned so ORIGIN=addr>>8. */
+#define NV_KEP_LUT_BUFFER_STRIDE       0x2100U
+#define NV_KEP_LUT_TOTAL_BYTES         (2U * NV_KEP_LUT_BUFFER_STRIDE)
+#define NV_KEP_LUT_ENTRY_BYTES         8U
+#define NV_KEP_LUT_UNITY_BIAS          0x6000U
+#define NV_KEP_LUT_LO_ENABLE           (1U << 31)
+#define NV_KEP_LUT_MODE_1025           (4U << 24) /* INTERPOLATE_1025_UNITY_RANGE */
+#define NV_KEP_LUT_MODE_257            (7U << 24) /* INTERPOLATE_257_UNITY_RANGE */
 /* head917d CRC notifier: cl907d.h has SET_CRC_CONTROL(a) = 0x430 + a*0x300 and
  * SET_CONTEXT_DMA_CRC(a) = 0x438 + a*0x300, i.e. plain head-window offsets
  * (core917d.c binds .crc = &crc907d, and cl917d.h carries no CRC map, so the
@@ -1327,6 +1339,8 @@ static u32 kep_super_verbose = 8U;
 #define NV_KEP_BASE_UPDATE             0x080U
 #define NV_KEP_BASE_PRESENT_CONTROL    0x084U
 #define NV_KEP_BASE_CTX_DMAS           0x0c0U   /* SET_CONTEXT_DMAS_ISO(0) */
+#define NV_KEP_BASE_OUTPUT_LUT_LO      0x0e8U   /* SET_OUTPUT_LUT_LO */
+#define NV_KEP_BASE_OUTPUT_LUT_CORE    0x40000000U /* ENABLE_USE_CORE_LUT */
 #define NV_KEP_BASE_SURF_OFFSET0       0x400U
 #define NV_KEP_BASE_SURF_OFFSET1       0x404U
 #define NV_KEP_BASE_SURF_SIZE          0x408U
@@ -1738,6 +1752,8 @@ struct nv_rs_kms_kepler_quarantine {
 	void __iomem *crc_va;
 	u64 sync_token;
 	void __iomem *sync_va;
+	u64 lut_token;
+	void __iomem *lut_va;
 	struct nv_rs_modeset_dma_buf core_pb;
 	struct nv_rs_modeset_dma_buf base_pb[NV_RS_KMS_MAX_HEADS];
 };
@@ -1840,6 +1856,18 @@ struct nv_rs_kms_device {
 	void __iomem *kep_sync_va;
 	bool kep_sync_ready;
 	u32 kep_sync_busy;
+	/* Kepler output LUT VRAM (two buffers) and the last programmed table. */
+	u64 kep_lut_token;
+	u64 kep_lut_vram;
+	void __iomem *kep_lut_va;
+	bool kep_lut_ready;
+	bool kep_lut_loaded;
+	bool kep_lut_active;
+	u8 kep_lut_buffer;
+	const void *kep_lut_cur;
+	u32 kep_lut_size;
+	u32 kep_lut_lo;
+	u32 kep_lut_origin;
 	void __iomem *kep_aux;
 	bool kep_dpcd_done;
 	bool kep_dp_ch_valid;
@@ -2810,7 +2838,7 @@ static void kms_hotplug_irq_trampoline(unsigned long user_data, u32 dpy_mask,
 	queue_work(system_freezable_wq, &dev->hotplug_work);
 }
 
-/* stock divergence SD-109: restore the low BAR/PRAMIN window state (region 0)
+/* stock divergence SD-1951e: restore the low BAR/PRAMIN window state (region 0)
  * and the display block (region 3).  The FBPA/MC/LTC/clock regions
  * (1/2/4/5/6) must be left as the VBIOS replay initialized them: restoring
  * their boot snapshots over the replay clobbers the trained memory system and
@@ -3528,7 +3556,7 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 
 	pr_info("nvidia_rs_modeset: pm resume cb enter gpu=%u dev=%px\n",
 		gpu_id, dev);
-	/* stock divergence SD-109: replay the VBIOS POST scripts from the D3hot
+	/* stock divergence SD-1951e: replay the VBIOS POST scripts from the D3hot
 	 * reset state before any snapshot restore, then restore only the low and
 	 * display snapshots (memory regions stay as the replay leaves them). */
 	if (dev && kep_resume_vbios_post && dev->caps.bar0_phys) {
@@ -6790,6 +6818,13 @@ static int kms_kepler_quarantine_release(struct nv_rs_kms_kepler_quarantine *q)
 	rc = kms_kepler_quarantine_token_free(q->gpu_id, &q->sync_token);
 	if (rc != 0)
 		return rc;
+	if (q->lut_va) {
+		iounmap(q->lut_va);
+		q->lut_va = NULL;
+	}
+	rc = kms_kepler_quarantine_token_free(q->gpu_id, &q->lut_token);
+	if (rc != 0)
+		return rc;
 	if (q->core_pb.os_handle)
 		nv_rs_modeset_dma_free(&q->core_pb);
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
@@ -6890,6 +6925,8 @@ static void kms_kepler_quarantine_exit(void)
 			iounmap(q->crc_va);
 		if (q->sync_va)
 			iounmap(q->sync_va);
+		if (q->lut_va)
+			iounmap(q->lut_va);
 		if (q->bar0)
 			iounmap(q->bar0);
 		kfree(q);
@@ -6915,6 +6952,8 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 	q.crc_va = dev->kep_crc_va;
 	q.sync_token = dev->kep_sync_token;
 	q.sync_va = dev->kep_sync_va;
+	q.lut_token = dev->kep_lut_token;
+	q.lut_va = dev->kep_lut_va;
 	q.core_pb = dev->kep_core_pb;
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++)
 		q.base_pb[h] = dev->kep_base_pb[h];
@@ -6944,6 +6983,17 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 	dev->kep_sync_va = NULL;
 	dev->kep_sync_ready = false;
 	dev->kep_sync_busy = 0;
+	dev->kep_lut_token = 0;
+	dev->kep_lut_vram = 0;
+	dev->kep_lut_va = NULL;
+	dev->kep_lut_ready = false;
+	dev->kep_lut_loaded = false;
+	dev->kep_lut_active = false;
+	dev->kep_lut_buffer = 0;
+	dev->kep_lut_cur = NULL;
+	dev->kep_lut_size = 0;
+	dev->kep_lut_lo = 0;
+	dev->kep_lut_origin = 0;
 	memset(&dev->kep_core_pb, 0, sizeof(dev->kep_core_pb));
 	for (h = 0; h < NV_RS_KMS_MAX_HEADS; h++) {
 		memset(&dev->kep_base_pb[h], 0, sizeof(dev->kep_base_pb[h]));
@@ -6956,7 +7006,7 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 
 	if (!q.chan_touched && !q.bus_master_on && !q.bar0 && !q.aux &&
 	    !q.inst && !q.inst_token && !q.crc_va && !q.crc_token &&
-	    !q.sync_va && !q.sync_token &&
+	    !q.sync_va && !q.sync_token && !q.lut_va && !q.lut_token &&
 	    !q.core_pb.os_handle) {
 		bool any_base = false;
 
@@ -7370,6 +7420,44 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 		rc = -EOPNOTSUPP;
 		pr_warn("nvidia_rs_modeset: Kepler B1 sync notifier unavailable without BAR1\n");
 		goto fail;
+	}
+
+	/* Output gamma LUT memory: two 1025-entry buffers behind the same whole-VRAM
+	 * ctxdma the head/cursor use.  Kept BAR1-mappable so the CPU writes the
+	 * table directly before the Core commit switches ORIGIN to the new buffer. */
+	{
+		struct nv_rs_modeset_vram_alloc lut;
+
+		memset(&lut, 0, sizeof(lut));
+		rc = nv_rs_modeset_vram_alloc(dev->gpu_id, NV_KEP_LUT_TOTAL_BYTES,
+					      4096ULL, 1U | 4U, &lut);
+		if (rc != 0 || lut.size < NV_KEP_LUT_TOTAL_BYTES ||
+		    !lut.bar1_mappable) {
+			rc = rc ? rc : -ENOMEM;
+			pr_warn("nvidia_rs_modeset: Kepler B1 output LUT alloc failed (%d)\n",
+				rc);
+			goto fail;
+		}
+		dev->kep_lut_token = lut.token;
+		dev->kep_lut_vram = lut.vram_offset;
+		dev->kep_lut_va = ioremap(lut.bar1_phys, NV_KEP_LUT_TOTAL_BYTES);
+		if (!dev->kep_lut_va) {
+			rc = -ENOMEM;
+			pr_warn("nvidia_rs_modeset: Kepler B1 output LUT map failed\n");
+			goto fail;
+		}
+		kep_io_zero32(dev->kep_lut_va, NV_KEP_LUT_TOTAL_BYTES);
+		dev->kep_lut_ready = true;
+		dev->kep_lut_loaded = false;
+		dev->kep_lut_active = false;
+		dev->kep_lut_buffer = 0;
+		dev->kep_lut_cur = NULL;
+		dev->kep_lut_size = 0;
+		dev->kep_lut_lo = 0;
+		dev->kep_lut_origin = 0;
+		pr_info("nvidia_rs_modeset: Kepler B1 output LUT vram %#llx bar1 %#llx\n",
+			(unsigned long long)dev->kep_lut_vram,
+			(unsigned long long)lut.bar1_phys);
 	}
 
 	if (kep_restore_globals) {
@@ -15843,7 +15931,7 @@ static bool kms_kepler_cursor_imm_wait_free(void __iomem *cur_ctrl,
  * Kepler (cl917a): kep_bar0 + 0x4d000 + head*0x1000 (user 13 + head),
  * Free>=4 before point +0x84 and again before update +0x80 (curs507a).
  * Pre-Kepler (cl507a/c37a/etc): disp_bar0 + 0x58000 + head*stride, Free>=2, point +0x208,
- * update +0x200.  Stock divergence SD-108: the Kepler CursorImm window lives at a different
+ * update +0x200.  Stock divergence SD-1951d: the Kepler CursorImm window lives at a different
  * BAR0 offset and uses different register offsets than the pre-Kepler path. */
 static void kms_hw_cursor_imm_move(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 {
@@ -15980,7 +16068,7 @@ static u32 kms_kepler_base_format(u32 fourcc)
 	}
 }
 
-/* Shared Kepler B1 surface checks (SD-108): the VRAM-allocation predicate
+/* Shared Kepler B1 surface checks (SD-1951d): the VRAM-allocation predicate
  * (scannable, sized, with a token or RM handle) and the 256-aligned
  * base+offset -> 32-bit address>>8 encoding every SET_CONTEXT_DMA_* method
  * consumes.  Split in two so the primary and cursor validators keep their
@@ -16093,7 +16181,7 @@ static int kms_kepler_b1_validate_surface(const struct nv_rs_kms_device *dev,
  *   DRM_MODE_BLEND_PREMULTI(0) -> COMPOSITION bits = 01 (PREMULT_ALPHA_BLEND)
  *   DRM_MODE_BLEND_COVERAGE(1) -> COMPOSITION bits = 00 (ALPHA_BLEND)
  *
- * Stock divergence SD-108: the 470 _nv002246kms accepts 256x256 when the
+ * Stock divergence SD-1951d: the 470 _nv002246kms accepts 256x256 when the
  * device max exceeds 0xff; Kepler B1 caps at 128 following nouveau's
  * conservative limit (the 470 path uses a different cursor surface model).
  */
@@ -16172,7 +16260,7 @@ static int kms_kepler_b1_validate_cursor(const struct nv_rs_kms_device *dev,
  * ctrl from kms_kepler_b1_validate_cursor().
  *
  * The caller must have reserved 36 bytes via nvdisp_pb_make_room().
- * Stock divergence SD-108: nouveau head917d_curs_set() omits the 0x47c
+ * Stock divergence SD-1951d: nouveau head917d_curs_set() omits the 0x47c
  * present-control write and uses non-incrementing single-method packets;
  * the 470 binary uses the incrementing 4-data-word form and always writes
  * 0x47c first.  We follow the 470 sequence for exact parity.
@@ -16347,6 +16435,82 @@ static int kep_b1_link_up(struct nv_rs_kms_device *dev, u32 head)
 	return rc;
 }
 
+/* 470 _nv002306kms output-LUT conversion: (value >> 2) & 0xfff8.  Stock
+ * truncates to a 14-bit unity-range slot aligned to 8; caller adds 0x6000. */
+static u16 kep_lut_extract14(u16 value)
+{
+	return (u16)((value >> 2) & 0xfff8U);
+}
+
+/* Program the output LUT state from the DRM GAMMA_LUT blob.  The table is
+ * uploaded to the spare VRAM buffer only when it changed (or B1 was rebuilt),
+ * matching head907d_olut_load + nv50_lut_load's double buffering.  Returns 0
+ * and records the LUT_LO/HI values the Core batch must emit; gamma_lut == NULL
+ * records the disabled state. */
+static int kms_kepler_lut_prepare(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_color_lut *in,
+				  u32 size, bool changed)
+{
+	u32 buf, mode, i;
+	u64 origin;
+
+	if (!in || size == 0U) {
+		dev->kep_lut_active = false;
+		return 0;
+	}
+	if (!dev->kep_lut_ready || !dev->kep_lut_va)
+		return -EOPNOTSUPP;
+	if (size != 256U && size != 1024U)
+		return -EINVAL;
+
+	if (changed || !dev->kep_lut_loaded || dev->kep_lut_cur != (const void *)in ||
+	    dev->kep_lut_size != size) {
+		void __iomem *mem;
+
+		buf = dev->kep_lut_buffer ? 0U : 1U;
+		origin = (dev->kep_lut_vram +
+			  (u64)buf * NV_KEP_LUT_BUFFER_STRIDE) >> 8;
+		if (origin > 0xffffffffULL)
+			return -EINVAL;
+		mem = dev->kep_lut_va +
+		      (size_t)buf * NV_KEP_LUT_BUFFER_STRIDE;
+		for (i = 0; i < size; i++) {
+			writew((u16)(kep_lut_extract14(in[i].red) +
+				     NV_KEP_LUT_UNITY_BIAS),
+			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 0U);
+			writew((u16)(kep_lut_extract14(in[i].green) +
+				     NV_KEP_LUT_UNITY_BIAS),
+			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 2U);
+			writew((u16)(kep_lut_extract14(in[i].blue) +
+				     NV_KEP_LUT_UNITY_BIAS),
+			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 4U);
+		}
+		/* INTERPOLATE modes read one entry past the table. */
+		writew((u16)(kep_lut_extract14(in[size - 1U].red) +
+			     NV_KEP_LUT_UNITY_BIAS),
+		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 0U);
+		writew((u16)(kep_lut_extract14(in[size - 1U].green) +
+			     NV_KEP_LUT_UNITY_BIAS),
+		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 2U);
+		writew((u16)(kep_lut_extract14(in[size - 1U].blue) +
+			     NV_KEP_LUT_UNITY_BIAS),
+		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 4U);
+		wmb();
+		mode = size == 1024U ? NV_KEP_LUT_MODE_1025 :
+					  NV_KEP_LUT_MODE_257;
+		dev->kep_lut_buffer = (u8)buf;
+		dev->kep_lut_cur = (const void *)in;
+		dev->kep_lut_size = size;
+		dev->kep_lut_lo = NV_KEP_LUT_LO_ENABLE | mode;
+		dev->kep_lut_origin = (u32)origin;
+		dev->kep_lut_loaded = true;
+		pr_info("nvidia_rs_modeset: Kepler B1 gamma LUT programmed size=%u buf=%u lo=%#x origin=%#x\n",
+			size, buf, dev->kep_lut_lo, dev->kep_lut_origin);
+	}
+	dev->kep_lut_active = true;
+	return 0;
+}
+
 /*
  * Kepler head commit (REA §B9.1.6). Rebuilds the head timing/control, the core
  * dummy surface, and the base scanout surface every commit. The core channel
@@ -16427,13 +16591,14 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		 * HEAD_SET_CONTEXT_DMAS_ISO; our previous core-first order cleared
 		 * the head context while the OLUT/cursor were still live, which the
 		 * EVO supervisor rejects (run-114 base UPDATE INVALID_STATE). */
+		dev->kep_lut_active = false;
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_LUT_LO, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
 		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 				hbase + NV_KEP_HEAD_CTX_DMAS, 0U);
-		/* 470-exact cursor disable sequence (SD-108): PRESENT_CONTROL=0,
+		/* 470-exact cursor disable sequence (SD-1951d): PRESENT_CONTROL=0,
 		 * offsets/ctxdmas=0, CTRL=NULL descriptor word. */
 		kms_kepler_b1_push_cursor_core(dev, hbase, 0U, 0U,
 					       NV_KEP_CURSOR_CTRL_NULL);
@@ -16651,7 +16816,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	storage = (blockh & 0xfU) | pitch_field | (layout << 24);
 	param = format << 8;
 
-	/* Validate and prepare the cursor surface (470-exact, SD-108).
+	/* Validate and prepare the cursor surface (470-exact, SD-1951d).
 	 * If no cursor is requested, use the NULL-descriptor control word.
 	 * If a cursor is requested but invalid, fail closed before any push. */
 	if (commit->cursor_mem && commit->cursor_w > 0U) {
@@ -16662,6 +16827,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			return validate_rc;
 		cursor_ctxdma = NV_KEP_HANDLE_VRAM;
 	}
+	validate_rc = kms_kepler_lut_prepare(dev, commit->gamma_lut,
+					     commit->gamma_lut_size,
+					     commit->gamma_lut_changed != 0U);
+	if (validate_rc != 0)
+		return validate_rc;
 
 	/* Core channel: SOR route + head flush order. Not kicked yet. */
 	if (kms_kepler_sor_up(dev, true) != 0)
@@ -16672,8 +16842,9 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	/* kep_dump_ranges=2: which of the steps below disturbs the head's live
 	 * 0x616000 block? Site order follows the writes. */
 	kep_b1_dump_step(dev, "step-sorup");
-	/* 340 = 320 (original) + 20 (cursor sequence 36B replaces 16B). */
-	if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 340U)) {
+	/* 342 = 320 (original) + 20 (cursor sequence 36B replaces 16B) + 2
+	 * (enabled output LUT emits LUT_LO, LUT_HI and LUT_DMA). */
+	if (!nvdisp_pb_make_room(core_ctrl, core_pb, &dev->kep_core_put, 342U)) {
 		kep_b1_busy_warn(dev, 0U, "make_room core", core_pb, dev->kep_core_put);
 		return -EBUSY;
 	}
@@ -16752,15 +16923,24 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			hbase + NV_KEP_HEAD_CONTROL,
 			NV_KEP_HEAD_CONTROL_VAL | (head << 25));
 
-	/* 470-exact cursor sequence (SD-108): PRESENT_CONTROL, offsets/ctxdmas,
+	/* 470-exact cursor sequence (SD-1951d): PRESENT_CONTROL, offsets/ctxdmas,
 	 * then CONTROL.  Enabled cursor uses validated VRAM offset + VRAM ctxdma;
 	 * no cursor uses the NULL-descriptor control word with zero offset/dma. */
 	kms_kepler_b1_push_cursor_core(dev, hbase, cursor_off, cursor_ctxdma,
 				       cursor_ctrl);
-	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_LUT_LO, 0U);
-	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_LUT_DMA, 0U);
+	if (dev->kep_lut_active) {
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_LO, dev->kep_lut_lo);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_HI, dev->kep_lut_origin);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_DMA, NV_KEP_HANDLE_VRAM);
+	} else {
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_LO, 0U);
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
+	}
 
 	/* crc907d_set_src: context dma first, then the control word, both on the
 	 * core channel with CONTROLLING_CHANNEL = CORE. Primary output bits 19:8
@@ -16807,6 +16987,12 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			NV_KEP_BASE_SURF_STORAGE, storage);
 	nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
 			NV_KEP_BASE_SURF_PARAMS, param);
+	/* Let the base channel's output path use the head's core output LUT;
+	 * without USE_CORE_LUT the base window bypasses HEAD_SET_OUTPUT_LUT and
+	 * DRM GAMMA_LUT never reaches the panel (healthy nouveau 0x6410e8 =
+	 * 0x40000000). */
+	nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
+			NV_KEP_BASE_OUTPUT_LUT_LO, NV_KEP_BASE_OUTPUT_LUT_CORE);
 	nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
 			NV_KEP_BASE_UPDATE, base_update);
 	kep_b1_dump_step(dev, "step-prekick");
@@ -16915,7 +17101,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * word; the on-screen position lives on the CursorImm channel, exactly as
 	 * the generic path does at its out_cursor_imm step and as nouveau
 	 * curs507a_point does.  Without this the head enables the cursor at a
-	 * stale/zero position.  Stock divergence SD-108. */
+	 * stale/zero position.  Stock divergence SD-1951d. */
 	if (commit->cursor_mem && commit->cursor_w > 0U)
 		kms_hw_cursor_imm_move(dev, head, commit->cursor_x,
 				       commit->cursor_y);
@@ -20733,7 +20919,7 @@ static long nv_rs_modeset_set_cursor_image(struct nv_rs_modeset_file *f,
 	 * commit path (kms_kepler_b1_commit_head + nv_rs_kms_head_commit cursor
 	 * metadata).  The legacy NVKMS set_cursor_image ioctl has no Kepler
 	 * backing: no disp_bar0, no RM cursor channel, no core_pb.  Stock
-	 * divergence SD-108: Kepler uses Core channel cursor methods instead of
+	 * divergence SD-1951d: Kepler uses Core channel cursor methods instead of
 	 * a separate CursorImm channel for image programming. */
 	if (kms_dev->caps.disp_class == 0x9170U) {
 		rc = -ENODEV;

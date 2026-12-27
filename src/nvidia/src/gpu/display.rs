@@ -781,7 +781,7 @@ impl ModesetInterface {
     /// The form of the RM API interface in effect.
     pub fn current() -> Self {
         match crate::rmapi::abi::current() {
-            crate::rmapi::abi::Abi::R580 => Self::R580,
+            crate::rmapi::abi::Abi::R580 | crate::rmapi::abi::Abi::R470 => Self::R580,
             crate::rmapi::abi::Abi::Gmc => Self::R615,
         }
     }

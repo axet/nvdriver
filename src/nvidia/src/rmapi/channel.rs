@@ -41,19 +41,24 @@ use nv_rs_abi::NvStatus;
 pub const CLASS_GROUP: u32 = 0xa06c;
 pub const CLASS_SHARE: u32 = 0x9067;
 pub const CLASS_CHANNEL: u32 = 0xc36f;
+pub const CLASS_CHANNEL_KEPLER_A: u32 = 0xa06f;
+pub const CLASS_CHANNEL_KEPLER_B: u32 = 0xa16f;
 pub const CLASS_CHANNEL_MAXWELL: u32 = 0xb06f;
 pub const CLASS_CHANNEL_PASCAL: u32 = 0xc06f;
 pub const CLASS_COMPUTE: u32 = 0xc3c0;
+pub const CLASS_COMPUTE_KEPLER: u32 = 0xa0c0;
 pub const CLASS_COMPUTE_MAXWELL_A: u32 = 0xb0c0;
 pub const CLASS_COMPUTE_MAXWELL_B: u32 = 0xb1c0;
 pub const CLASS_COMPUTE_PASCAL_A: u32 = 0xc0c0;
 pub const CLASS_COMPUTE_PASCAL_B: u32 = 0xc1c0;
 pub const CLASS_COPY: u32 = 0xc3b5;
+pub const CLASS_COPY_KEPLER: u32 = 0xa0b5;
 pub const CLASS_COPY_MAXWELL: u32 = 0xb0b5;
 pub const CLASS_COPY_PASCAL_A: u32 = 0xc0b5;
 pub const CLASS_COPY_PASCAL_B: u32 = 0xc1b5;
 pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
+pub const CLASS_GRAPHICS_KEPLER: u32 = 0xa097;
 pub const CLASS_TWOD: u32 = 0x902d;
 /// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
 pub const CLASS_I2M: u32 = 0xa140;
@@ -71,6 +76,7 @@ pub const fn is_compute_class(class: u32) -> bool {
     matches!(
         class,
         CLASS_COMPUTE
+            | CLASS_COMPUTE_KEPLER
             | CLASS_COMPUTE_MAXWELL_A
             | CLASS_COMPUTE_MAXWELL_B
             | CLASS_COMPUTE_PASCAL_A
@@ -91,14 +97,22 @@ pub const fn is_compute_mmio_class(class: u32) -> bool {
 
 #[inline]
 pub const fn is_gr_class(class: u32) -> bool {
-    is_compute_class(class) || matches!(class, CLASS_3D_VOLTA | CLASS_TWOD | CLASS_I2M)
+    is_compute_class(class)
+        || matches!(
+            class,
+            CLASS_3D_VOLTA | CLASS_GRAPHICS_KEPLER | CLASS_TWOD | CLASS_I2M
+        )
 }
 
 #[inline]
 pub const fn is_copy_class(class: u32) -> bool {
     matches!(
         class,
-        CLASS_COPY | CLASS_COPY_MAXWELL | CLASS_COPY_PASCAL_A | CLASS_COPY_PASCAL_B
+        CLASS_COPY
+            | CLASS_COPY_KEPLER
+            | CLASS_COPY_MAXWELL
+            | CLASS_COPY_PASCAL_A
+            | CLASS_COPY_PASCAL_B
     )
 }
 /// Internal classes the constructors allocate themselves: the two graphics context
@@ -3387,7 +3401,7 @@ impl<A: RmAlloc> Table<A> {
         // or modifying any channel/runlist state: Pascal's has six bits, and
         // GM107's `NV_RAMRL_ENTRY_TSG_LENGTH_MAX` is 0x20.
         let max_members = match request.class {
-            CLASS_CHANNEL_MAXWELL => 32,
+            CLASS_CHANNEL_KEPLER_A | CLASS_CHANNEL_KEPLER_B | CLASS_CHANNEL_MAXWELL => 32,
             CLASS_CHANNEL_PASCAL => 63,
             _ => MAX_GROUP_CHANNELS,
         };
@@ -3553,7 +3567,13 @@ impl<A: RmAlloc> Table<A> {
         let mut pascal_bar1_userd = false;
         let (base, userd, userd_aperture, userd_memory, userd_pages, userd_sysmem) =
             if userd_memory == 0 {
-                if matches!(request.class, CLASS_CHANNEL_MAXWELL | CLASS_CHANNEL_PASCAL) {
+                if matches!(
+                    request.class,
+                    CLASS_CHANNEL_KEPLER_A
+                        | CLASS_CHANNEL_KEPLER_B
+                        | CLASS_CHANNEL_MAXWELL
+                        | CLASS_CHANNEL_PASCAL
+                ) {
                     let slot_off = u64::from(id) * (fifo::USERD_BYTES as u64);
                     let (base, userd) = if request.class == CLASS_CHANNEL_PASCAL {
                         match engine.pascal_userd_slot(request.gpu, id) {

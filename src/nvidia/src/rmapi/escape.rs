@@ -104,6 +104,8 @@ pub static RULES: [Rule; 24] = [
 /// Thunks of `NV_ESC_RM_ALLOC`: NVOS21 (0x20 bytes) and NVOS64 (0x30 bytes).
 pub const ALLOC_THUNK_NVOS21: u32 = 647;
 pub const ALLOC_THUNK_NVOS64: u32 = 646;
+/// 470's 40-byte `NVOS21`-shaped allocation wrapper (`0x28` bytes).
+pub const ALLOC_THUNK_NVOS40: u32 = 648;
 pub const ROOT_CLIENT_CLASS: u32 = 0x41;
 /// `NV01_ROOT_NON_PRIV`: a client that never counts as an administrator's (`rmclientIsAdmin`).
 pub const ROOT_NON_PRIV_CLASS: u32 = 1;
@@ -210,14 +212,14 @@ const fn alloc_any_node(class: u32) -> bool {
 /// `NV_ESC_RM_ALLOC`.
 pub fn route(escape: u32, size: usize, control_node: bool, class: u32) -> Route {
     if escape == RM_ALLOC {
-        if size != 0x20 && size != 0x30 {
-            return Route::Fail(status::INVALID_ARGUMENT);
-        }
-        let target = Target::Thunk(if size == 0x30 {
-            ALLOC_THUNK_NVOS64
-        } else {
-            ALLOC_THUNK_NVOS21
-        });
+        let target = match size {
+            0x30 => Target::Thunk(ALLOC_THUNK_NVOS64),
+            0x20 => Target::Thunk(ALLOC_THUNK_NVOS21),
+            0x28 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
+                Target::Thunk(ALLOC_THUNK_NVOS40)
+            }
+            _ => return Route::Fail(status::INVALID_ARGUMENT),
+        };
         if is_client_class(class) {
             return if control_node {
                 Route::Accept {

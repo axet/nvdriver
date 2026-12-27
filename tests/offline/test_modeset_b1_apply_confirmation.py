@@ -43,6 +43,7 @@ typedef uint32_t u32;
 typedef uint64_t u64;
 typedef char __iomem;
 #define EBUSY 16
+#define NV_KEP_CH_CTRL 0x0010490U
 #define NV_KEP_CH_USER 0x00040000U
 #define NV_KEP_CORE_HEAD_BASE(head) (0x400U + (head) * 0x300U)
 #define NV_KEP_HEAD_OR 0x004U
@@ -69,6 +70,8 @@ struct nv_rs_kms_device {
     bool kep_head_logged[4];
     bool kep_head_disable_pending[4];
     u32 kep_head_disable_sync_off[4];
+    u32 kep_core_put;
+    u32 kep_base_put[4];
 };
 
 static char bar[0x100000];
