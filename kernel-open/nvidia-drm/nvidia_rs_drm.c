@@ -453,6 +453,10 @@ struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
 	struct mutex cursor_lock;
+	/* Event of a commit whose hardware update failed or was not applied yet.
+	 * Protected by crtc->dev->event_lock; delivered on the next confirmed
+	 * commit (or disable) because a duplicated CRTC state clears event. */
+	struct drm_pending_vblank_event *pending_event;
 	u32 hw_cursor_fb_id;
 	/* Active hardware-cursor bytes saved before D3hot: VRAM contents do not
 	 * survive suspend, while the compositor keeps the cursor image cached. */
@@ -702,6 +706,19 @@ static inline struct nv_rs_drm_fb *to_nv_fb(struct drm_framebuffer *fb)
 	return container_of(fb, struct nv_rs_drm_fb, base);
 }
 
+/* Deliver one CRTC event with event_lock held.  A failed hardware commit keeps
+ * its event in nv_crtc->pending_event and the next confirmed commit completes
+ * it through the same vblank path as a successful commit. */
+static void nv_rs_crtc_complete_event_locked(struct drm_crtc *crtc,
+					     struct drm_pending_vblank_event *event,
+					     bool async)
+{
+	if (async || drm_crtc_vblank_get(crtc) != 0)
+		drm_crtc_send_vblank_event(crtc, event);
+	else
+		drm_crtc_arm_vblank_event(crtc, event);
+}
+
 static void nv_rs_drm_cursor_shadow_clear(struct nv_rs_drm_device *nv_dev)
 {
 	unsigned int i;
@@ -721,6 +738,19 @@ static void nv_rs_drm_cursor_shadow_clear(struct nv_rs_drm_device *nv_dev)
 #define NV_RS_RETAINED_SLOT(head, cursor) \
 	(1U << ((head) * 2U + ((cursor) ? 1U : 0U)))
 
+/* Drop references detached under retained_lock without reusing a framebuffer's
+ * retained_link as deferred-release bookkeeping: after the unlock another CRTC
+ * can retain the same framebuffer and relink that node.  The caller-sized array
+ * cannot be overwritten by a concurrent retention. */
+static void nv_rs_drm_put_framebuffers(struct drm_framebuffer *const *fbs,
+				       unsigned int count)
+{
+	unsigned int i;
+
+	for (i = 0; i < count; i++)
+		drm_framebuffer_put(fbs[i]);
+}
+
 /* Retain `fb` in `slot_bit` while its primary/cursor hardware state is active or
  * an enable/disable commit may still have reached the hardware.  With `replace`
  * the slot is taken over from any previous framebuffer (NULL clears it); without
@@ -731,8 +761,9 @@ static void nv_rs_drm_retained_slot(struct nv_rs_drm_device *nv_dev,
 				    u32 slot_bit, struct drm_framebuffer *fb,
 				    bool replace)
 {
-	LIST_HEAD(release);
+	struct drm_framebuffer **release = NULL;
 	struct nv_rs_drm_fb *nv_fb = NULL, *cur, *tmp;
+	unsigned int count = 0, cap = 0;
 	bool extra = false;
 
 	if (!slot_bit || (!fb && !replace))
@@ -754,24 +785,35 @@ static void nv_rs_drm_retained_slot(struct nv_rs_drm_device *nv_dev,
 		}
 	}
 	if (replace) {
+		list_for_each_entry(cur, &nv_dev->retained_fbs,
+				    retained_link) {
+			if (&cur->base != fb &&
+			    (cur->retained_mask & slot_bit) &&
+			    !(cur->retained_mask & ~slot_bit))
+				cap++;
+		}
+		if (cap)
+			release = kcalloc(cap, sizeof(*release), GFP_KERNEL);
 		list_for_each_entry_safe(cur, tmp, &nv_dev->retained_fbs,
 					 retained_link) {
 			if (&cur->base == fb || !(cur->retained_mask & slot_bit))
 				continue;
 			cur->retained_mask &= ~slot_bit;
 			if (!cur->retained_mask) {
-				list_move_tail(&cur->retained_link, &release);
+				list_del_init(&cur->retained_link);
 				cur->retained = false;
+				if (release && count < cap)
+					release[count++] = &cur->base;
+				else
+					drm_framebuffer_put(&cur->base);
 			}
 		}
 	}
 	mutex_unlock(&nv_dev->retained_lock);
 	if (extra)
 		drm_framebuffer_put(fb);
-	list_for_each_entry_safe(cur, tmp, &release, retained_link) {
-		list_del_init(&cur->retained_link);
-		drm_framebuffer_put(&cur->base);
-	}
+	nv_rs_drm_put_framebuffers(release, count);
+	kfree(release);
 }
 
 static void nv_rs_drm_retained_planes(struct nv_rs_drm_device *nv_dev,
@@ -791,22 +833,28 @@ static void nv_rs_drm_retained_planes(struct nv_rs_drm_device *nv_dev,
 
 static void nv_rs_drm_retained_clear(struct nv_rs_drm_device *nv_dev)
 {
-	LIST_HEAD(release);
+	struct drm_framebuffer **release = NULL;
 	struct nv_rs_drm_fb *cur, *tmp;
+	unsigned int count = 0, cap = 0;
 
 	mutex_lock(&nv_dev->retained_lock);
+	list_for_each_entry(cur, &nv_dev->retained_fbs, retained_link)
+		cap++;
+	if (cap)
+		release = kcalloc(cap, sizeof(*release), GFP_KERNEL);
 	list_for_each_entry_safe(cur, tmp, &nv_dev->retained_fbs,
 				 retained_link) {
 		list_del_init(&cur->retained_link);
 		cur->retained = false;
 		cur->retained_mask = 0;
-		list_add_tail(&cur->retained_link, &release);
+		if (release && count < cap)
+			release[count++] = &cur->base;
+		else
+			drm_framebuffer_put(&cur->base);
 	}
 	mutex_unlock(&nv_dev->retained_lock);
-	list_for_each_entry_safe(cur, tmp, &release, retained_link) {
-		list_del_init(&cur->retained_link);
-		drm_framebuffer_put(&cur->base);
-	}
+	nv_rs_drm_put_framebuffers(release, count);
+	kfree(release);
 }
 
 /* A KMS close whose display stop was not confirmed must not drop the retained
@@ -6790,12 +6838,19 @@ static void nv_rs_crtc_atomic_disable_kms(struct drm_crtc *crtc,
 	 * event was consumed.  Both therefore run even when the hardware disable
 	 * was not confirmed; only the framebuffer retention is conditional. */
 	drm_crtc_vblank_off(crtc);
-	if (crtc->state && !crtc->state->active && crtc->state->event) {
+	{
 		unsigned long flags;
 
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
-		crtc->state->event = NULL;
+		if (nv_crtc->pending_event) {
+			drm_crtc_send_vblank_event(crtc, nv_crtc->pending_event);
+			nv_crtc->pending_event = NULL;
+		}
+		if (crtc->state && !crtc->state->active &&
+		    crtc->state->event) {
+			drm_crtc_send_vblank_event(crtc, crtc->state->event);
+			crtc->state->event = NULL;
+		}
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
@@ -7074,18 +7129,35 @@ flush_done:
 	}
 
 	/* Only a confirmed enabled commit may signal completion. A failed commit
-	 * or an inactive/missing KMS path leaves the event and cursor state for the
-	 * next retry (or the disable path's explicit completion). */
-	if (kms && crtc_state && crtc_state->active && crtc_state->event &&
-	    commit_rc == 0) {
+	 * moves its event to the per-CRTC slot (a duplicated CRTC state clears
+	 * state->event, so leaving it there would lose it); the next successful
+	 * commit completes it, or an explicit disable finishes it. */
+	if (kms && crtc_state && crtc_state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
-		if (crtc_state->async_flip)
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		else if (drm_crtc_vblank_get(crtc) == 0)
-			drm_crtc_arm_vblank_event(crtc, crtc_state->event);
-		else
-			drm_crtc_send_vblank_event(crtc, crtc_state->event);
-		crtc_state->event = NULL;
+		if (commit_rc == 0) {
+			if (nv_crtc->pending_event && crtc_state->event) {
+				/* Deliver the older failed flip before this one. */
+				drm_crtc_send_vblank_event(crtc, nv_crtc->pending_event);
+				nv_crtc->pending_event = NULL;
+			}
+			if (nv_crtc->pending_event) {
+				nv_rs_crtc_complete_event_locked(
+					crtc, nv_crtc->pending_event,
+					crtc_state->async_flip);
+				nv_crtc->pending_event = NULL;
+			}
+			if (crtc_state->event) {
+				nv_rs_crtc_complete_event_locked(
+					crtc, crtc_state->event,
+					crtc_state->async_flip);
+				crtc_state->event = NULL;
+			}
+		} else if (crtc_state->event) {
+			if (nv_crtc->pending_event)
+				drm_crtc_send_vblank_event(crtc, nv_crtc->pending_event);
+			nv_crtc->pending_event = crtc_state->event;
+			crtc_state->event = NULL;
+		}
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
 }
@@ -7460,6 +7532,7 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 #endif
 
 		nv_dev->crtcs[i].head = i;
+		nv_dev->crtcs[i].pending_event = NULL;
 		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
@@ -7910,8 +7983,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		if (nv_gem->kms_mem && nv_gem->kms_mem->is_vidmem) {
 			/* Do not return video memory before the KMS close has
 			 * confirmed the display stopped. Keep the object off the
-			 * tracked list but hold its KMS memory reference until
-			 * close reports success (or retain it on failure). */
+			 * tracked list but hold a temporary DRM reference so a
+			 * concurrent final put cannot free it while close_device
+			 * or the release_video loop still reads it. */
+			drm_gem_object_get(&nv_gem->base);
 			list_move_tail(&nv_gem->dev_link, &release_video);
 			nv_gem->tracked = false;
 			continue;
@@ -7936,8 +8011,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	close_rc = nv_kms.close_device(kms);
 	if (close_rc) {
 		nv_rs_drm_retain_unconfirmed(nv_dev);
-		list_for_each_entry_safe(nv_gem, next, &release_video, dev_link)
+		list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
 			list_del_init(&nv_gem->dev_link);
+			drm_gem_object_put(&nv_gem->base);
+		}
 		return;
 	}
 	list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
@@ -7947,6 +8024,7 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		 * free_memory(kms, ...) now would use the freed device. */
 		nv_rs_gem_detach_bar1_revoker(nv_gem);
 		nv_gem->kms_mem = NULL;
+		drm_gem_object_put(&nv_gem->base);
 	}
 	nv_rs_drm_retained_clear(nv_dev);
 }
