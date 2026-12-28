@@ -1855,6 +1855,22 @@ struct nv_rs_kms_device {
 	u32 kep_b1_mode_or;
 	u32 kep_b1_mode_out_w;
 	u32 kep_b1_mode_out_h;
+	/* Last committed B1 head/base/cursor state for incremental flips/moves. */
+	bool kep_b1_commit_valid;
+	bool kep_b1_cached_tearing;
+	u32 kep_b1_cached_or;
+	u32 kep_b1_cached_ctrl;
+	u32 kep_b1_cached_crop_xy;
+	u32 kep_b1_cached_crop_wh;
+	u32 kep_b1_cached_core_storage;
+	u32 kep_b1_cached_base_bounds;
+	u32 kep_b1_cached_fb_off;
+	u32 kep_b1_cached_storage;
+	u32 kep_b1_cached_param;
+	u32 kep_b1_cached_handle;
+	u32 kep_b1_cached_cursor_ctrl;
+	u32 kep_b1_cached_cursor_off;
+	u32 kep_b1_cached_cursor_ctxdma;
 	/* Last cursor Core state logged with kep_cursor_log=1. */
 	bool kep_cursor_log_valid;
 	u32 kep_cursor_log_ctrl;
@@ -6907,6 +6923,7 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 		dev->kep_head_disable_sync_off[h] = 0;
 	}
 	dev->kep_b1_mode_valid = false;
+	dev->kep_b1_commit_valid = false;
 
 	if (!q.chan_touched && !q.bus_master_on && !q.bar0 && !q.aux &&
 	    !q.inst && !q.inst_token && !q.crc_va && !q.crc_token &&
@@ -7526,6 +7543,7 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 
 	dev->kep_quiesce_confirmed = false;
 	dev->kep_b1_mode_valid = false;
+	dev->kep_b1_commit_valid = false;
 	dev->kep_b1_ready = true;
 	pr_info("nvidia_rs_modeset: Kepler B1 ready (inst %#llx, SOR%u head%u proto %u clock %#x, ch ctl %#x/%#x curs ctl %#x)\n",
 		(unsigned long long)dev->kep_inst_vram, dev->kep_sor,
@@ -11097,6 +11115,7 @@ static bool kep_b1_finish_pending_disable(struct nv_rs_kms_device *dev, u32 head
 	dev->kep_head_disable_pending[head] = false;
 	dev->kep_head_disable_sync_off[head] = 0;
 	dev->kep_b1_mode_valid = false;
+	dev->kep_b1_commit_valid = false;
 	pr_info("nvidia_rs_modeset: Kepler B1 head%u disable confirmed on retry\n",
 		head);
 	return true;
@@ -14862,6 +14881,11 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	int link_rc;
 	int validate_rc;
 	bool sor_reinit;
+	bool full_head;
+	bool base_changed;
+	bool cursor_changed;
+	u32 head_ctrl_val;
+	u32 base_bounds;
 
 	if (!dev->kep_bar0 || !core_pb->cpu_va || !base_pb->cpu_va ||
 	    !dev->kep_sync_ready || !dev->kep_sync_va)
@@ -14977,6 +15001,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		dev->kep_head_disable_pending[head] = false;
 		dev->kep_head_disable_sync_off[head] = 0;
 		dev->kep_b1_mode_valid = false;
+	dev->kep_b1_commit_valid = false;
 		return 0;
 	}
 
@@ -15151,10 +15176,43 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	if (validate_rc != 0)
 		return validate_rc;
 
+	head_ctrl_val = NV_KEP_HEAD_CONTROL_VAL | (head << 25U);
+	base_bounds = kms_kepler_base_bounds(format);
+	base_changed = !dev->kep_b1_commit_valid ||
+		       dev->kep_b1_cached_fb_off != fb_off ||
+		       dev->kep_b1_cached_crop_wh != crop_wh ||
+		       dev->kep_b1_cached_storage != storage ||
+		       dev->kep_b1_cached_param != param ||
+		       dev->kep_b1_cached_handle != handle ||
+		       dev->kep_b1_cached_tearing != (commit->tearing != 0U);
+	cursor_changed = !dev->kep_b1_commit_valid ||
+			 dev->kep_b1_cached_cursor_ctrl != cursor_ctrl ||
+			 dev->kep_b1_cached_cursor_off != cursor_off ||
+			 dev->kep_b1_cached_cursor_ctxdma != cursor_ctxdma;
+	sor_reinit = !kep_b1_sor_mode_matches(dev, commit, or, out_w, out_h);
+	full_head = sor_reinit || !dev->kep_b1_commit_valid ||
+		    dev->kep_lut_pending || commit->gamma_lut_changed != 0U ||
+		    dev->kep_b1_cached_or != or ||
+		    dev->kep_b1_cached_ctrl != head_ctrl_val ||
+		    dev->kep_b1_cached_crop_xy != crop_xy ||
+		    dev->kep_b1_cached_crop_wh != crop_wh ||
+		    dev->kep_b1_cached_core_storage != core_storage ||
+		    dev->kep_b1_cached_base_bounds != base_bounds;
+
+	/* Cursor position-only update: push nothing through the display
+	 * channels, just move the live hardware cursor through CursorImm. This
+	 * is the common case while dragging/moving the pointer and must not
+	 * rewrite head state or trigger a flip. */
+	if (!full_head && !base_changed && !cursor_changed) {
+		if (commit->cursor_mem && commit->cursor_w > 0U)
+			kms_hw_cursor_imm_move(dev, head, commit->cursor_x,
+					       commit->cursor_y);
+		return 0;
+	}
+
 	/* Core channel: SOR route + head flush order. Not kicked yet. Only a new
 	 * mode/route re-powers and re-restores SOR; ordinary flips and cursor
 	 * updates leave the live DP link alone (no per-flip flicker). */
-	sor_reinit = !kep_b1_sor_mode_matches(dev, commit, or, out_w, out_h);
 	if (sor_reinit) {
 		if (kms_kepler_sor_up(dev, true) != 0)
 			return -EBUSY;
@@ -15192,6 +15250,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 				(dev->kep_sor_proto ? dev->kep_sor_proto : NVDISP_SOR_PROTO_DP_A) << 8 |
 				((u32)1U << head));
 
+	if (full_head) {
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			hbase + NV_KEP_HEAD_SCALER, 0U);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
@@ -15238,8 +15297,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			hbase + NV_KEP_HEAD_VP_POINT_IN, crop_xy);
 
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_BASE_BOUNDS,
-			kms_kepler_base_bounds(format));
+			hbase + NV_KEP_HEAD_BASE_BOUNDS, base_bounds);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			hbase + NV_KEP_HEAD_DITHER, 0U);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
@@ -15247,26 +15305,29 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			hbase + NV_KEP_HEAD_OR, or);
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			hbase + NV_KEP_HEAD_CONTROL,
-			NV_KEP_HEAD_CONTROL_VAL | (head << 25));
+			hbase + NV_KEP_HEAD_CONTROL, head_ctrl_val);
+	}
 
 	/* 470-exact cursor sequence (SD-1951d): PRESENT_CONTROL, offsets/ctxdmas,
 	 * then CONTROL.  Enabled cursor uses validated VRAM offset + VRAM ctxdma;
 	 * no cursor uses the NULL-descriptor control word with zero offset/dma. */
-	kms_kepler_b1_push_cursor_core(dev, hbase, cursor_off, cursor_ctxdma,
-				       cursor_ctrl);
-	if (dev->kep_lut_active) {
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_LO, dev->kep_lut_lo);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_HI, dev->kep_lut_origin);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_DMA, NV_KEP_HANDLE_VRAM);
-	} else {
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_LO, 0U);
-		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-				hbase + NV_KEP_HEAD_LUT_DMA, 0U);
+	if (full_head || cursor_changed)
+		kms_kepler_b1_push_cursor_core(dev, hbase, cursor_off, cursor_ctxdma,
+					       cursor_ctrl);
+	if (full_head) {
+		if (dev->kep_lut_active) {
+			nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+					hbase + NV_KEP_HEAD_LUT_LO, dev->kep_lut_lo);
+			nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+					hbase + NV_KEP_HEAD_LUT_HI, dev->kep_lut_origin);
+			nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+					hbase + NV_KEP_HEAD_LUT_DMA, NV_KEP_HANDLE_VRAM);
+		} else {
+			nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+					hbase + NV_KEP_HEAD_LUT_LO, 0U);
+			nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+					hbase + NV_KEP_HEAD_LUT_DMA, 0U);
+		}
 	}
 
 	/* crc907d_set_src: context dma first, then the control word, both on the
@@ -15277,7 +15338,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * Secondary output NONE = 0xfff (bits 31:20), WIDE_PIPE_CRC enabled
 	 * (bit 6). The CRC_MODE bits 1:0 of OR are already ACTIVE_RASTER in every
 	 * OR value B1 writes. */
-	if (dev->kep_crc_ready) {
+	if (full_head && dev->kep_crc_ready) {
 		/* crc907d_set_src: context dma first, then the control word. Run-27
 		 * showed what must NOT be done here: zeroing the ring and pushing a
 		 * disable/enable pair on every commit (the crc907d ctx flip) stops
@@ -15318,8 +15379,10 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * without USE_CORE_LUT the base window bypasses HEAD_SET_OUTPUT_LUT and
 	 * DRM GAMMA_LUT never reaches the panel (healthy nouveau 0x6410e8 =
 	 * 0x40000000). */
-	nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
-			NV_KEP_BASE_OUTPUT_LUT_LO, NV_KEP_BASE_OUTPUT_LUT_CORE);
+	if (full_head)
+		nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
+				NV_KEP_BASE_OUTPUT_LUT_LO,
+				NV_KEP_BASE_OUTPUT_LUT_CORE);
 	nvdisp_pb_push1(base_pb, &dev->kep_base_put[0],
 			NV_KEP_BASE_UPDATE, base_update);
 	kep_b1_dump_step(dev, "step-prekick");
@@ -15407,8 +15470,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * handshake, so always wait for the active mirror to take the pushed state
 	 * before a later commit is allowed to write the busy asy window again or
 	 * the caller may retire the surface it replaced. */
-	if (!kep_b1_wait_apply(dev, head, or,
-			       NV_KEP_HEAD_CONTROL_VAL | (head << 25U),
+	if (!kep_b1_wait_apply(dev, head, or, head_ctrl_val,
 			       fb_off, crop_wh, storage, param, sync_off,
 			       "apply")) {
 		dev->kep_head_done[head] = false;
@@ -15423,6 +15485,21 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	dev->kep_head_done[head] = true;
 	if (sor_reinit)
 		kep_b1_store_sor_mode(dev, m, or, out_w, out_h);
+	dev->kep_b1_cached_tearing = commit->tearing != 0U;
+	dev->kep_b1_cached_or = or;
+	dev->kep_b1_cached_ctrl = head_ctrl_val;
+	dev->kep_b1_cached_crop_xy = crop_xy;
+	dev->kep_b1_cached_crop_wh = crop_wh;
+	dev->kep_b1_cached_core_storage = core_storage;
+	dev->kep_b1_cached_base_bounds = base_bounds;
+	dev->kep_b1_cached_fb_off = fb_off;
+	dev->kep_b1_cached_storage = storage;
+	dev->kep_b1_cached_param = param;
+	dev->kep_b1_cached_handle = handle;
+	dev->kep_b1_cached_cursor_ctrl = cursor_ctrl;
+	dev->kep_b1_cached_cursor_off = cursor_off;
+	dev->kep_b1_cached_cursor_ctxdma = cursor_ctxdma;
+	dev->kep_b1_commit_valid = true;
 
 	/* Latch the cursor screen position through the CursorImm PIO window
 	 * (cl917a SET_CURSOR_HOT_SPOT_POINTS_OUT +0x84, UPDATE +0x80) now that
