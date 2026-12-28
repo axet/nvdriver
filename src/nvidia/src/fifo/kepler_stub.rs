@@ -44,6 +44,10 @@ pub trait PushIo {
     }
     /// A channel executed the host `NON_STALL_INTERRUPT` method (0x20).
     fn non_stall_interrupt(&mut self, _value: u32) {}
+    /// Monotonic clock in nanoseconds for software shader animation, when available.
+    fn monotonic_ns(&self) -> u64 {
+        0
+    }
     /// Writes `bytes` starting at `va`.
     fn write_bytes(&mut self, mut va: u64, bytes: &[u8]) -> bool {
         let mut done = 0usize;
@@ -172,27 +176,117 @@ const FMT_A8R8G8B8: u32 = 0xcf;
 const FMT_A8B8G8R8: u32 = 0xd5;
 const FMT_RGBA16F: u32 = 0xca;
 
-/// A small fixed-point square root used by the synthetic 3D renderer; the kernel
-/// object is compiled without x87/SIMD, so all shader-like math is integer.
-fn fixed_sqrt_u64(mut n: u64) -> u64 {
-    let mut bit = 1u64 << 62;
-    while bit > n {
-        bit >>= 2;
-    }
-    let mut result = 0u64;
-    while bit != 0 {
-        if n >= result + bit {
-            n -= result + bit;
-            result = (result >> 1) + bit;
-        } else {
-            result >>= 1;
-        }
-        bit >>= 2;
-    }
-    result
+const Q12: i32 = 4096;
+const Q16: i32 = 65536;
+
+/// Integer fixed-point helpers for the synthetic 3D renderer; the kernel object
+/// is compiled without x87/SIMD, so shader-like math uses Q12/Q16 arithmetic.
+#[inline]
+fn qmul(a: i32, b: i32) -> i32 {
+    ((i64::from(a) * i64::from(b) + 2048) >> 12) as i32
 }
 
-fn abs_i64(v: i64) -> i64 {
+#[inline]
+fn qdiv(a: i32, b: i32) -> i32 {
+    if b == 0 {
+        0
+    } else {
+        ((i64::from(a) << 12) / i64::from(b)) as i32
+    }
+}
+
+/// Integer square root of a Q24 value, returning Q12 with two Newton steps.
+#[inline]
+fn qsqrt(n: u64) -> i32 {
+    if n == 0 {
+        return 0;
+    }
+    let msb = 63 - n.leading_zeros();
+    let mut x = 1u64 << msb.div_ceil(2);
+    x = (x + n / x) >> 1;
+    x = (x + n / x) >> 1;
+    x as i32
+}
+
+fn sin_q12(mut a: i32) -> i32 {
+    const PI: i32 = 12868;
+    const HALF: i32 = 6434;
+    const TWO_PI: i32 = 25736;
+    a %= TWO_PI;
+    if a > PI {
+        a -= TWO_PI;
+    } else if a < -PI {
+        a += TWO_PI;
+    }
+    let mut x = a;
+    if x > HALF {
+        x = PI - x;
+    } else if x < -HALF {
+        x = -PI - x;
+    }
+    let x2 = qmul(x, x);
+    let x3 = qmul(x2, x);
+    let x5 = qmul(x3, x2);
+    let x7 = qmul(x5, x2);
+    x - qmul(683, x3) + qmul(34, x5) - qmul(1, x7)
+}
+
+fn cos_q12(a: i32) -> i32 {
+    sin_q12(a + 6434)
+}
+
+fn cross_q(a: (i32, i32, i32), b: (i32, i32, i32)) -> (i32, i32, i32) {
+    (
+        qmul(a.1, b.2) - qmul(a.2, b.1),
+        qmul(a.2, b.0) - qmul(a.0, b.2),
+        qmul(a.0, b.1) - qmul(a.1, b.0),
+    )
+}
+
+fn len_q(x: i32, y: i32, z: i32) -> i32 {
+    let n = (i64::from(x) * i64::from(x)
+        + i64::from(y) * i64::from(y)
+        + i64::from(z) * i64::from(z)) as u64;
+    core::cmp::max(qsqrt(n), 1)
+}
+
+fn normalize_q(v: (i32, i32, i32)) -> (i32, i32, i32) {
+    let l = len_q(v.0, v.1, v.2);
+    (qdiv(v.0, l), qdiv(v.1, l), qdiv(v.2, l))
+}
+
+fn hash_q12(x: i32, y: i32, z: i32) -> i32 {
+    let mut h = (x as u32)
+        .wrapping_mul(0x8da6_b343)
+        .wrapping_add((y as u32).wrapping_mul(0xd816_3841))
+        .wrapping_add((z as u32).wrapping_mul(0xcb1a_b31f));
+    h ^= h >> 13;
+    h = h.wrapping_mul(0x5bd1_e995);
+    h ^= h >> 15;
+    (h & 0xfff) as i32
+}
+
+fn exp_neg_q12(x: i32) -> i32 {
+    if x <= 0 {
+        return Q12;
+    }
+    // e^-x = 2^-k * e^-t, with k = floor(x * log2(e)) and t in [0, ln 2).
+    let k = ((i64::from(x) * 5909) >> 24) as u32;
+    let t = x - (k as i32) * 2839;
+    let t2 = qmul(t, t);
+    let t3 = qmul(t2, t);
+    let t4 = qmul(t2, t2);
+    let e = Q12 - t + (t2 >> 1) - qmul(683, t3) + qmul(171, t4);
+    if k >= 13 {
+        0
+    } else if k == 0 {
+        e
+    } else {
+        (e + (1 << (k - 1))) >> k
+    }
+}
+
+fn abs_i32(v: i32) -> i32 {
     if v < 0 {
         -v
     } else {
@@ -200,14 +294,12 @@ fn abs_i64(v: i64) -> i64 {
     }
 }
 
-fn clamp_u8(v: i64) -> u8 {
-    if v <= 0 {
-        0
-    } else if v >= 255 {
-        255
-    } else {
-        v as u8
-    }
+fn clamp_q12(v: i32) -> i32 {
+    v.clamp(0, Q12)
+}
+
+fn clamp_u8(v: i32) -> u8 {
+    v.clamp(0, 255) as u8
 }
 
 fn half_from_u8(v: u8) -> u16 {
@@ -221,93 +313,242 @@ fn half_from_u8(v: u8) -> u16 {
     (exp | frac) as u16
 }
 
-/// Evaluates a compact fixed-point version of rustmark's fur-torus-and-cubes image.
-/// This is a synthetic software shader: real Kepler shader execution is unavailable
-/// under `runtime_engines=0` (`SD-1951f`).
+/// Per-draw camera, torus and light parameters, shared by every pixel of a
+/// synthetic software-rendered frame (`SD-1951f`).
+struct SceneParams {
+    right: (i32, i32, i32),
+    up: (i32, i32, i32),
+    fwd: (i32, i32, i32),
+    ro: (i32, i32, i32),
+    light: (i32, i32, i32),
+    cam_s: i32,
+    cam_c: i32,
+    torus_s: i32,
+    torus_c: i32,
+    tilt_s: i32,
+    tilt_c: i32,
+    aspect: i32,
+    fit: i32,
+}
+
+fn scene_params(width: u32, height: u32, time: i32) -> SceneParams {
+    let cam_angle = qmul(time, 1106);
+    let cam_s = sin_q12(cam_angle);
+    let cam_c = cos_q12(cam_angle);
+    let ro0 = (0, 4710, 18637);
+    let fwd = normalize_q((-ro0.0, -ro0.1, -ro0.2));
+    let right = normalize_q(cross_q(fwd, (0, Q12, 0)));
+    let up = normalize_q(cross_q(right, fwd));
+    let ro = (
+        qmul(cam_c, ro0.0) - qmul(cam_s, ro0.2),
+        ro0.1,
+        qmul(cam_s, ro0.0) + qmul(cam_c, ro0.2),
+    );
+    let light_angle = qmul(time, 2867);
+    let light = (
+        qmul(10650, cos_q12(light_angle)),
+        8602,
+        qmul(10650, sin_q12(light_angle)),
+    );
+    let torus_angle = qmul(time, 2458);
+    let tilt_angle = 1556 + qmul(901, sin_q12(qmul(time, 1638)));
+    let aspect = ((i64::from(width) * i64::from(Q12)) / i64::from(height.max(1))) as i32;
+    let inv_aspect = ((i64::from(Q12) * i64::from(Q12)) / i64::from(aspect.max(1))) as i32;
+    let fit = qmul(core::cmp::max(Q12, inv_aspect), 5119);
+    SceneParams {
+        right,
+        up,
+        fwd,
+        ro,
+        light,
+        cam_s,
+        cam_c,
+        torus_s: sin_q12(torus_angle),
+        torus_c: cos_q12(torus_angle),
+        tilt_s: sin_q12(tilt_angle),
+        tilt_c: cos_q12(tilt_angle),
+        aspect,
+        fit,
+    }
+}
+
+/// Fixed-point port of rustmark's raymarched fur-torus shader. Real Kepler
+/// shader execution is unavailable under `runtime_engines=0` (`SD-1951f`).
 fn render_scene_pixel(
-    nx: i64,
-    ny: i64,
-    x: u32,
-    y: u32,
+    lx: u32,
+    ly: u32,
+    scale: u32,
     width: u32,
     height: u32,
-    frame: u32,
+    scene: &SceneParams,
 ) -> (u8, u8, u8, u8) {
-    const MAJOR: i64 = 30_000;
-    const MINOR: i64 = 14_000;
-    const GLOW: i64 = 7_000;
-    const CUBE_X: i64 = 72_000;
-    const CUBE_Y: i64 = 45_000;
-    const CUBE_R: i64 = 13_000;
     let w = i64::from(width.max(1));
     let h = i64::from(height.max(1));
+    let vx = (((2 * i64::from(lx) + 1) * i64::from(scale) * i64::from(Q12) / (2 * w)) as i32)
+        .clamp(0, Q12);
+    let vy = (Q12
+        - (((2 * i64::from(ly) + 1) * i64::from(scale) * i64::from(Q12) / (2 * h)) as i32)
+            .clamp(0, Q12))
+    .clamp(0, Q12);
+    let uvx = qmul(qmul(vx * 2 - Q12, scene.aspect), scene.fit);
+    let uvy = qmul(vy * 2 - Q12, scene.fit);
 
-    // Dark blue radial background with a subtle animated pulse.
-    let pulse = (i64::from(frame & 0x0f) - 8) * 2;
-    let mut r = 5 + (i64::from(x) * 7 / w);
-    let mut g = 8 + (i64::from(height - 1 - y) * 11 / h);
-    let mut b = 22 + (i64::from(height - 1 - y) * 20 / h) + pulse;
+    let rx = qmul(uvx, scene.right.0) + qmul(uvy, scene.up.0) + qmul(6554, scene.fwd.0);
+    let ry = qmul(uvx, scene.right.1) + qmul(uvy, scene.up.1) + qmul(6554, scene.fwd.1);
+    let rz = qmul(uvx, scene.right.2) + qmul(uvy, scene.up.2) + qmul(6554, scene.fwd.2);
+    let rd0 = normalize_q((rx, ry, rz));
+    let rd = (
+        qmul(scene.cam_c, rd0.0) - qmul(scene.cam_s, rd0.2),
+        rd0.1,
+        qmul(scene.cam_s, rd0.0) + qmul(scene.cam_c, rd0.2),
+    );
 
-    let d2 = nx * nx + ny * ny;
-    let outer = MAJOR + MINOR + GLOW;
-    if d2 < outer * outer {
-        let d = fixed_sqrt_u64(d2 as u64) as i64;
-        let ring = abs_i64(d - MAJOR);
-        if ring < MINOR {
-            let t = ring * 255 / MINOR;
-            let lit = 255 - t;
-            let stripe = ((nx / 2300) ^ (ny / 1700) ^ i64::from(frame / 2)) & 3;
-            let shade = (lit * lit / 255) * (218 + stripe * 12) / 255;
-            let mut rr = 150 + shade * 105 / 255;
-            let mut gg = 32 + shade * 150 / 255;
-            let mut bb = 8 + shade * 42 / 255;
-            // Warm key light from the upper-left.
-            if nx < 0 && ny < 0 {
-                let hi = shade / 2;
-                rr = (rr + hi / 2).min(255);
-                gg = (gg + hi * 3 / 4).min(255);
-                bb = (bb + hi / 2).min(255);
+    let mut acc_r = 0i32;
+    let mut acc_g = 0i32;
+    let mut acc_b = 0i32;
+    // Most rays miss the torus: skip the whole raymarch outside its bounding sphere.
+    let b = qmul(scene.ro.0, rd.0) + qmul(scene.ro.1, rd.1) + qmul(scene.ro.2, rd.2);
+    let ro2 =
+        qmul(scene.ro.0, scene.ro.0) + qmul(scene.ro.1, scene.ro.1) + qmul(scene.ro.2, scene.ro.2);
+    let c = ro2 - qmul(9011, 9011);
+    let disc = i64::from(b) * i64::from(b) - (i64::from(c) << 12);
+    if disc > 0 {
+        let sd = qsqrt(disc as u64);
+        let mut t = core::cmp::max(1024, -b - sd);
+        let t_end = core::cmp::min((-b + sd).min(9 * Q12), 9 * Q12);
+        let mut iter = 0u32;
+        while iter < 48 && t <= t_end {
+            iter += 1;
+            let px = scene.ro.0 + qmul(rd.0, t);
+            let py = scene.ro.1 + qmul(rd.1, t);
+            let pz = scene.ro.2 + qmul(rd.2, t);
+
+            let qx = qmul(scene.torus_c, px) - qmul(scene.torus_s, pz);
+            let qz0 = qmul(scene.torus_s, px) + qmul(scene.torus_c, pz);
+            let qy0 = py;
+            let qx2 = qmul(scene.tilt_c, qx) - qmul(scene.tilt_s, qy0);
+            let qy2 = qmul(scene.tilt_s, qx) + qmul(scene.tilt_c, qy0);
+            let qz2 = qz0;
+
+            let len_xz =
+                qsqrt((i64::from(qx2) * i64::from(qx2) + i64::from(qz2) * i64::from(qz2)) as u64);
+            let a = len_xz - Q12;
+            let len2 =
+                qsqrt((i64::from(a) * i64::from(a) + i64::from(qy2) * i64::from(qy2)) as u64);
+            let base = len2 - 1638;
+
+            let cx = ((i64::from(qx2) * 24) >> 12) as i32;
+            let cy = ((i64::from(qy2) * 24) >> 12) as i32;
+            let cz = ((i64::from(qz2) * 24) >> 12) as i32;
+            let strand0 = hash_q12(cx, cy, cz);
+            let fx = ((i64::from(qx2) * 53) >> 12) as i32;
+            let fy = ((i64::from(qy2) * 53) >> 12) as i32;
+            let fz = ((i64::from(qz2) * 53) >> 12) as i32;
+            let fine = hash_q12(fx, fy, fz);
+            let strand = (strand0 * 2662 + fine * 1434) >> 12;
+            let fur_len = qmul(901, 1638 + qmul(4506, strand));
+            let d_fur = base - fur_len;
+
+            let lx = scene.light.0 - px;
+            let ly = scene.light.1 - py;
+            let lz = scene.light.2 - pz;
+            let ld2 = ((i64::from(lx) * i64::from(lx)
+                + i64::from(ly) * i64::from(ly)
+                + i64::from(lz) * i64::from(lz))
+                >> 12) as i32;
+            let inner = Q12 + qmul(287, ld2);
+            let atten =
+                ((Q12 as i64 * Q12 as i64 + i64::from(inner) / 2) / i64::from(inner.max(1))) as i32;
+
+            let denom = fur_len + 205;
+            let tt = clamp_q12(((denom - d_fur) * Q12) / denom.max(1));
+            let ss = qmul(qmul(tt, tt), 3 * Q12 - 2 * tt);
+            let shell = qmul(ss, 1229 + qmul(2867, strand));
+            let core = exp_neg_q12(qmul(core::cmp::max(base, 0), 26 * Q12));
+            let warm_g = 11796 + ((strand * 38011) >> 12);
+            let warm_b = 655 + ((strand * 9830) >> 12);
+            let coeff = qmul(shell, 197) + qmul(core, 348);
+            let factor = qmul(coeff, atten);
+            acc_r += qmul(factor, Q16);
+            acc_g += qmul(factor, warm_g);
+            acc_b += qmul(factor, warm_b);
+
+            if d_fur < 32 {
+                let invl = ((len_xz - Q12) * Q12) / len_xz.max(1);
+                let nrx = qmul(qx2, invl);
+                let nry = qy2;
+                let nrz = qmul(qz2, invl);
+                let nl = len_q(nrx, nry, nrz);
+                let nx = qdiv(nrx, nl);
+                let ny = qdiv(nry, nl);
+                let nz = qdiv(nrz, nl);
+                let lvec = normalize_q((lx, ly, lz));
+                let dn = qmul(nx, lvec.0) + qmul(ny, lvec.1) + qmul(nz, lvec.2);
+                let diff = core::cmp::max(dn, 0);
+                let rr0 = -lvec.0 + 2 * qmul(dn, nx);
+                let rr1 = -lvec.1 + 2 * qmul(dn, ny);
+                let rr2 = -lvec.2 + 2 * qmul(dn, nz);
+                let rdot = clamp_q12(-(qmul(rr0, rd.0) + qmul(rr1, rd.1) + qmul(rr2, rd.2)));
+                let x2 = qmul(rdot, rdot);
+                let x4 = qmul(x2, x2);
+                let x8 = qmul(x4, x4);
+                let x16 = qmul(x8, x8);
+                let spec = clamp_q12(qmul(qmul(x16, x8), x4));
+                let c2 = qmul(diff, 901) + qmul(spec, 2253);
+                let sfactor = qmul(c2, atten);
+                acc_r += qmul(sfactor, Q16);
+                acc_g += qmul(sfactor, warm_g);
+                acc_b += qmul(sfactor, warm_b);
+                break;
             }
-            r = rr;
-            g = gg;
-            b = bb;
-        } else if ring < MINOR + GLOW {
-            let glow = (MINOR + GLOW - ring) * 90 / GLOW;
-            r = (r + glow).min(255);
-            g = (g + glow * 58 / 100).min(255);
-            b = (b + glow * 16 / 100).min(255);
+
+            let step = qmul(abs_i32(d_fur), 2253).clamp(74, 737);
+            t += step;
         }
     }
 
-    // Four mirrored, diamond-shaped cubes in the screen corners, like rustmark's
-    // rotating reference cubes. Their checker pattern flips with the frame counter.
-    let cx = if nx < 0 { -CUBE_X } else { CUBE_X };
-    let cy = if ny < 0 { -CUBE_Y } else { CUBE_Y };
-    let lx = nx - cx;
-    let ly = ny - cy;
-    let diamond = abs_i64(lx) + abs_i64(ly);
-    if diamond < CUBE_R {
-        let (cr, cg, cb) = if nx < 0 {
-            if ny < 0 {
-                (40, 220, 235)
-            } else {
-                (240, 70, 210)
-            }
-        } else if ny < 0 {
-            (135, 240, 60)
-        } else {
-            (250, 200, 50)
-        };
-        let checker = ((i64::from(x) / 6 + i64::from(y) / 6 + i64::from(frame)) & 1) == 0;
-        let bevel = if diamond > CUBE_R - 1600 { 130 } else { 100 };
-        let shade = if checker { bevel + 40 } else { bevel - 20 };
-        r = i64::from(cr) * shade / 140;
-        g = i64::from(cg) * shade / 140;
-        b = i64::from(cb) * shade / 140;
-    }
+    let r2 = qmul(uvx, uvx) + qmul(uvy, uvy);
+    let amb_scale = ((Q12 as i64 * Q12 as i64) / i64::from(Q12 + qmul(410, r2).max(1))) as i32;
+    acc_r += qmul(qmul(Q16, 49), amb_scale);
+    acc_g += qmul(qmul(Q16, 41), amb_scale);
+    acc_b += qmul(qmul(Q16, 98), amb_scale);
 
-    (clamp_u8(r), clamp_u8(g), clamp_u8(b), 255)
+    // Filmic tone map, gamma LUT, and vignette matching rustmark's post pass.
+    let tone = |c: i32| -> i32 {
+        let c64 = i64::from(c.clamp(0, 4 * Q16));
+        let a = ((164_495 * c64) >> 16) + 1966;
+        let num = (c64 * a) >> 16;
+        let b = ((159_252 * c64) >> 16) + 38_666;
+        let den = ((c64 * b) >> 16) + 9175;
+        ((num << 16) / den.max(1)).clamp(0, i64::from(Q16)) as i32
+    };
+    let ddx = vx * 2 - Q12;
+    let ddy = vy * 2 - Q12;
+    let vig = Q12 - qmul(1147, qmul(ddx, ddx) + qmul(ddy, ddy));
+    let apply = |c: i32| -> u8 {
+        let lin = ((tone(c) * 255 + Q16 / 2) >> 16).clamp(0, 255) as usize;
+        let g = i32::from(GAMMA[lin]);
+        clamp_u8((g * vig + 2048) >> 12)
+    };
+    (apply(acc_r), apply(acc_g), apply(acc_b), 255)
 }
+
+const GAMMA: [u8; 256] = [
+    0, 21, 28, 34, 39, 43, 46, 50, 53, 56, 59, 61, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 85,
+    87, 89, 90, 92, 93, 95, 96, 98, 99, 101, 102, 103, 105, 106, 107, 109, 110, 111, 112, 114, 115,
+    116, 117, 118, 119, 120, 122, 123, 124, 125, 126, 127, 128, 129, 130, 131, 132, 133, 134, 135,
+    136, 137, 138, 139, 140, 141, 142, 143, 144, 144, 145, 146, 147, 148, 149, 150, 151, 151, 152,
+    153, 154, 155, 156, 156, 157, 158, 159, 160, 160, 161, 162, 163, 164, 164, 165, 166, 167, 167,
+    168, 169, 170, 170, 171, 172, 173, 173, 174, 175, 175, 176, 177, 178, 178, 179, 180, 180, 181,
+    182, 182, 183, 184, 184, 185, 186, 186, 187, 188, 188, 189, 190, 190, 191, 192, 192, 193, 194,
+    194, 195, 195, 196, 197, 197, 198, 199, 199, 200, 200, 201, 202, 202, 203, 203, 204, 205, 205,
+    206, 206, 207, 207, 208, 209, 209, 210, 210, 211, 212, 212, 213, 213, 214, 214, 215, 215, 216,
+    217, 217, 218, 218, 219, 219, 220, 220, 221, 221, 222, 223, 223, 224, 224, 225, 225, 226, 226,
+    227, 227, 228, 228, 229, 229, 230, 230, 231, 231, 232, 232, 233, 233, 234, 234, 235, 235, 236,
+    236, 237, 237, 238, 238, 239, 239, 240, 240, 241, 241, 242, 242, 243, 243, 244, 244, 245, 245,
+    246, 246, 247, 247, 248, 248, 249, 249, 249, 250, 250, 251, 251, 252, 252, 253, 253, 254, 254,
+    255, 255,
+];
 
 fn write_scene_pixel(bytes: &mut [u8], format: u32, r: u8, g: u8, b: u8, a: u8) -> usize {
     match format {
@@ -381,6 +622,7 @@ pub struct PushState {
     twod_src_x0: u32,
     twod_src_y0: u32,
     t3d_draw_count: u32,
+    t3d_start_ns: u64,
     gr_upload: u64,
     gr_qmd: u64,
     gr_sem_hi: u32,
@@ -447,6 +689,7 @@ impl PushState {
             twod_src_x0: 0,
             twod_src_y0: 0,
             t3d_draw_count: 0,
+            t3d_start_ns: 0,
             gr_upload: 0,
             gr_qmd: 0,
             gr_sem_hi: 0,
@@ -515,10 +758,9 @@ fn write_notify(io: &mut impl PushIo, addr: u64) -> bool {
         && io.write32(addr.wrapping_add(12), 0)
 }
 
-/// Software-renders the fixed-point test image into the selected 3D colour target.
-/// The target is addressed row-major (pitch-linear); the synthetic engine treats
-/// descriptor block-linear/pitch surfaces as linear because no hardware tiling unit
-/// exists (`SD-1951f`).
+/// Software-renders rustmark's raymarched fur torus into the selected 3D colour
+/// target. Large targets render at a reduced internal resolution and expand into
+/// blocks so the fixed-point raymarch stays interactive (`SD-1951f`).
 #[inline(never)]
 fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
     let stride = state.t3d_target_width;
@@ -549,32 +791,69 @@ fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
     if base == 0 {
         return;
     }
+    let now_ns = io.monotonic_ns();
+    if state.t3d_start_ns == 0 && now_ns != 0 {
+        state.t3d_start_ns = now_ns;
+    }
     state.t3d_draw_count = state.t3d_draw_count.wrapping_add(1);
-    let frame = state.t3d_draw_count;
-    const Q: i64 = 65536;
-    let h = i64::from(height.max(1));
-    let nx_step = 2 * Q / h;
-    let nx0 = (1 - i64::from(width)) * Q / h + nx_step / 2;
-    let mut y = 0u32;
-    while y < height {
-        let ny = (2 * i64::from(y) + 1 - h) * Q / h;
-        let mut x = 0u32;
-        while x < width {
-            let count = core::cmp::min(16, width - x) as usize;
+    let time = if state.t3d_start_ns != 0 && now_ns >= state.t3d_start_ns {
+        let delta = now_ns - state.t3d_start_ns;
+        ((delta / 1_000_000_000) as i32)
+            .wrapping_mul(Q12)
+            .wrapping_add(((delta % 1_000_000_000) * Q12 as u64 / 1_000_000_000) as i32)
+    } else {
+        (state.t3d_draw_count & 0x7fff) as i32 * 96
+    };
+    let scene = scene_params(width, height, time);
+    let scale = if width > 640 {
+        4u32
+    } else if width > 320 {
+        2u32
+    } else {
+        1u32
+    };
+    let low_w = width.div_ceil(scale);
+    let low_h = height.div_ceil(scale);
+    let max_out = 128 / bpp;
+    let low_chunk = core::cmp::max(1, max_out / scale as usize);
+    let mut ly = 0u32;
+    while ly < low_h {
+        let mut lx = 0u32;
+        while lx < low_w {
+            let count = core::cmp::min(low_chunk as u32, low_w - lx) as usize;
             let mut bytes = [0u8; 128];
             let mut i = 0usize;
             while i < count {
-                let nx = nx0 + i64::from(x + i as u32) * nx_step;
                 let (r, g, b, a) =
-                    render_scene_pixel(nx, ny, x + i as u32, y, width, height, frame);
-                let _ = write_scene_pixel(&mut bytes[i * bpp..], format, r, g, b, a);
+                    render_scene_pixel(lx + i as u32, ly, scale, width, height, &scene);
+                let mut s = 0u32;
+                while s < scale {
+                    let _ = write_scene_pixel(
+                        &mut bytes[(i * scale as usize + s as usize) * bpp..],
+                        format,
+                        r,
+                        g,
+                        b,
+                        a,
+                    );
+                    s += 1;
+                }
                 i += 1;
             }
-            let offset = (u64::from(y) * u64::from(stride) + u64::from(x)) * bpp as u64;
-            let _ = io.write_bytes(base.wrapping_add(offset), &bytes[..count * bpp]);
-            x += count as u32;
+            let out_len = count * scale as usize * bpp;
+            let x0 = lx * scale;
+            let mut sy = 0u32;
+            while sy < scale {
+                let y = ly * scale + sy;
+                if y < height {
+                    let offset = (u64::from(y) * u64::from(stride) + u64::from(x0)) * bpp as u64;
+                    let _ = io.write_bytes(base.wrapping_add(offset), &bytes[..out_len]);
+                }
+                sy += 1;
+            }
+            lx += count as u32;
         }
-        y += 1;
+        ly += 1;
     }
 }
 
