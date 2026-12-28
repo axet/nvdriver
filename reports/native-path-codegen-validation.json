@@ -31,11 +31,11 @@
       504
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_mem::Ga10xMem>::unmap4k_range_seen",
+      "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
-      "nv_rs_codegen_audit::native_program::constants",
+      "<nv_rs_codegen_audit::ga10x_mem::Ga10xMem>::unmap4k_range_seen",
       408
     ],
     [
@@ -51,7 +51,7 @@
       360
     ],
     [
-      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
       344
     ],
     [
@@ -59,7 +59,7 @@
       344
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::recv_gmc",
+      "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
@@ -71,11 +71,11 @@
       328
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
       312
     ],
     [
@@ -83,15 +83,15 @@
       296
     ],
     [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover_for::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
       296
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
+      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover_for::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       296
     ]
   ],
-  "object_sha256": "ef65f6db43fcb461769370ded16414940f3cfd6b1721289d8b17302fabf03e93",
+  "object_sha256": "85f958aaa1942855d39def5a71f6fa94832c569cc02bb26f5424e1d3cd14a24a",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
