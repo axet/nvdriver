@@ -61,6 +61,7 @@ typedef char __iomem;
 #define NV_KEP_SYNC_SLOT_STRIDE 0x00000080U
 #define NV_KEP_SYNC_SLOTS 32U
 
+struct nv_rs_kms_mem_entry;
 struct nv_rs_kms_device {
     __iomem *kep_bar0;
     __iomem *kep_sync_va;
@@ -70,9 +71,18 @@ struct nv_rs_kms_device {
     bool kep_head_logged[4];
     bool kep_head_disable_pending[4];
     u32 kep_head_disable_sync_off[4];
+    struct nv_rs_kms_mem_entry *kep_active_primary[4];
+    struct nv_rs_kms_mem_entry *kep_active_cursor[4];
+    bool kep_b1_mode_valid;
+    bool kep_b1_commit_valid;
     u32 kep_core_put;
     u32 kep_base_put[4];
 };
+
+static void kms_kepler_clear_hw_ref(struct nv_rs_kms_mem_entry *entry)
+{
+    (void)entry;
+}
 
 static char bar[0x100000];
 static char syncbar[0x1000];

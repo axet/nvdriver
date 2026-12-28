@@ -198,10 +198,11 @@ class TestModesetGammaLut(unittest.TestCase):
         self.assertRegex(source, r"#define NV_KEP_BASE_OUTPUT_LUT_LO\s+0x0e8U")
         self.assertRegex(source, r"#define NV_KEP_BASE_OUTPUT_LUT_CORE\s+0x40000000U")
         commit = extract_function(source, "static int kms_kepler_b1_commit_head(")
-        push = "NV_KEP_BASE_OUTPUT_LUT_LO, NV_KEP_BASE_OUTPUT_LUT_CORE"
-        self.assertIn(push, commit)
-        after = commit.index(push)
-        self.assertIn("NV_KEP_BASE_UPDATE, base_update", commit[after:])
+        push = re.search(
+            r"NV_KEP_BASE_OUTPUT_LUT_LO,\s*NV_KEP_BASE_OUTPUT_LUT_CORE", commit
+        )
+        self.assertIsNotNone(push)
+        self.assertIn("NV_KEP_BASE_UPDATE, base_update", commit[push.end():])
 
     def test_lut_prepare_and_extract(self) -> None:
         source = MODESET.read_text(encoding="utf-8")
