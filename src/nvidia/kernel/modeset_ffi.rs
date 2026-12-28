@@ -2041,6 +2041,61 @@ pub unsafe extern "C" fn nv_rs_modeset_query_rm_mem(
     }
 }
 
+/// True when `gpu_id`'s video memory is backed by the synthetic Kepler VRAM shadow, so
+/// `nv_rs_modeset_kepler_shadow_vaddrs` can export it as ordinary pages (stock divergence
+/// SD-1951i).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "C" fn nv_rs_modeset_kepler_shadow_supported(gpu_id: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: this entry runs in process context in RM lock order.
+        let _guard = unsafe { LockGuard::acquire() };
+        // SAFETY: the RM API lock is held above, matching the strict lock order.
+        let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+        // SAFETY: the RM node lock is held above, serializing the engine stub registry.
+        unsafe { crate::rmapi_node::kepler_shadow_gpu(gpu_id) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu_id;
+        false
+    }
+}
+
+/// Ensures the synthetic Kepler VRAM shadow pages for `[vram_offset, vram_offset + size)`
+/// exist and fills `out` with one kernel virtual address per 4 KiB page (stock divergence
+/// SD-1951i).
+///
+/// # Safety
+/// The caller passes an `out` array with at least `max_pages` slots. The returned addresses
+/// are ordinary kernel pages that remain valid while the Kepler shadow store lives.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_kepler_shadow_vaddrs(
+    gpu_id: u32,
+    vram_offset: u64,
+    size: u64,
+    out: *mut u64,
+    max_pages: u32,
+) -> i64 {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: this entry runs in process context in RM lock order, so it can take the
+        // RM API lock and then the RM node lock that serializes the engine stub registry.
+        let _guard = unsafe { LockGuard::acquire() };
+        // SAFETY: the RM API lock is held above, matching the strict lock order.
+        let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+        // SAFETY: the C caller guarantees a writable `out` of `max_pages` entries.
+        unsafe { crate::rmapi_node::kepler_shadow_vaddrs(gpu_id, vram_offset, size, out, max_pages) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = (gpu_id, vram_offset, size, out, max_pages);
+        -19
+    }
+}
+
 /// Acquires retained CPU `struct page **` backing for a page-backed RM sysmem/user-pages
 /// handle (`Backing::System` or `Backing::UserPages`) imported via `0x00003d06`.
 ///

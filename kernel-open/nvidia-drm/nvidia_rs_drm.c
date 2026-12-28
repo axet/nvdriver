@@ -1676,9 +1676,64 @@ static struct nv_rs_kms_memory *nv_rs_gem_enter_memory(struct nv_rs_gem_object *
 	return mem;
 }
 
+extern bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id);
+extern long long nv_rs_modeset_kepler_shadow_vaddrs(u32 gpu_id, u64 vram_offset,
+                                                    u64 size, u64 *out,
+                                                    u32 max_pages);
+
+/* A synthetic Kepler VRAM allocation has no RAM-backed `pages[]`; its contents live in the
+ * sparse 64 KiB shadow the stub engine reads and writes. Export those ordinary kernel pages
+ * through the DMA-BUF sg_table so a Wayland compositor can import the buffer (stock divergence
+ * SD-1951i; the shadow engine is SD-1951f). */
+static struct sg_table *nv_rs_gem_kepler_shadow_sg_table(struct drm_gem_object *obj,
+							 struct nv_rs_gem_object *nv_gem,
+							 struct nv_rs_kms_memory *mem)
+{
+	u64 count64 = (obj->size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	struct page **pages;
+	u64 *vaddrs;
+	struct sg_table *sgt;
+	long long got;
+	u32 i;
+
+	if (count64 == 0 || count64 > UINT_MAX || !nv_gem->nv_dev)
+		return ERR_PTR(-EINVAL);
+	vaddrs = kvmalloc_array((size_t)count64, sizeof(*vaddrs), GFP_KERNEL);
+	pages = kvmalloc_array((size_t)count64, sizeof(*pages), GFP_KERNEL);
+	if (!vaddrs || !pages) {
+		kvfree(vaddrs);
+		kvfree(pages);
+		return ERR_PTR(-ENOMEM);
+	}
+	got = nv_rs_modeset_kepler_shadow_vaddrs(nv_gem->nv_dev->gpu_id,
+						 mem->vram_offset, obj->size,
+						 vaddrs, (u32)count64);
+	if (got != (long long)count64) {
+		sgt = ERR_PTR(got < 0 ? (int)got : -EIO);
+		goto out;
+	}
+	for (i = 0; i < (u32)count64; i++) {
+		void *va = (void *)(uintptr_t)vaddrs[i];
+
+		pages[i] = is_vmalloc_addr(va) ? vmalloc_to_page(va) : virt_to_page(va);
+		if (!pages[i]) {
+			sgt = ERR_PTR(-EFAULT);
+			goto out;
+		}
+	}
+	sgt = drm_prime_pages_to_sg(obj->dev, pages, (unsigned int)count64);
+out:
+	kvfree(vaddrs);
+	kvfree(pages);
+	return sgt;
+}
+
+
 /* Runs when another device attaches to the exported DMA-BUF. Memory without system pages is refused here, where the
  * importer's import fails: refused later, in nv_rs_gem_get_sg_table(), it fails the GPU work of a compositor that had
- * accepted the buffer. An import by this device does not attach and is not affected (stock divergence SD-95). */
+ * accepted the buffer. An import by this device does not attach and is not affected (stock divergence SD-95). The
+ * synthetic Kepler VRAM shadow has kernel pages and is exportable through its own sg_table (stock divergence
+ * SD-1951i). */
 static int nv_rs_gem_pin(struct drm_gem_object *obj)
 {
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
@@ -1690,8 +1745,15 @@ static int nv_rs_gem_pin(struct drm_gem_object *obj)
 	if (nv_gem->kind != NV_RS_GEM_NVKMS)
 		return -EINVAL;
 	mem = nv_rs_gem_enter_memory(nv_gem, &idx);
-	if (mem)
-		ret = mem->pages ? 0 : -EOPNOTSUPP;
+	if (mem) {
+		if (mem->pages)
+			ret = 0;
+		else if (mem->is_vidmem &&
+			 nv_rs_modeset_kepler_shadow_supported(nv_gem->nv_dev->gpu_id))
+			ret = 0;
+		else
+			ret = -EOPNOTSUPP;
+	}
 	nv_rs_kms_exit(idx);
 	return ret;
 }
@@ -1710,7 +1772,7 @@ static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
 			if (mem->pages)
 				sgt = drm_prime_pages_to_sg(obj->dev, mem->pages, mem->page_count);
 			else if (mem->is_vidmem)
-				sgt = ERR_PTR(-EOPNOTSUPP);
+				sgt = nv_rs_gem_kepler_shadow_sg_table(obj, nv_gem, mem);
 			else
 				sgt = ERR_PTR(-EINVAL);
 		}
@@ -3792,12 +3854,15 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 		goto out_exit;
 	}
 
-	if (p->nvkms_params_ptr && p->nvkms_params_size == 28U && nv_kms.import_memory_fd) {
-		/* Exact 580.178.04 NvKmsKapiPrivImportMemoryParams (0x1c bytes,
-		 * nvkms-kapi-private.h:36-55): +0x00 int memFd, +0x04 u32 layout,
+	if (p->nvkms_params_ptr &&
+	    (p->nvkms_params_size == 28U || p->nvkms_params_size == 32U) &&
+	    nv_kms.import_memory_fd) {
+		/* NvKmsKapiImportMemoryParams: +0x00 int memFd, +0x04 u32 layout,
 		 * +0x08..+0x10 u32 log2GobsPerBlock.{x,y,z}, +0x14 u32 pitchInBlocks,
-		 * +0x18 u8 genericMemory. */
-		u8 raw[28];
+		 * +0x18 u8 is_vidmem/genericMemory. 580.178.04 is 0x1c bytes;
+		 * 470.256.02 is 0x20 bytes (the extra u32 tail carries no field the
+		 * kernel import path consumes; stock divergence SD-1951i). */
+		u8 raw[32];
 		u32 export_fd = 0;
 		u32 surf_layout = 0;
 		u32 log2_y = 0;
@@ -3805,7 +3870,7 @@ static int nv_rs_ioctl_gem_import_nvkms_memory(struct drm_device *dev, void *dat
 
 		by_fd = true;
 		if (copy_from_user(raw, (void __user *)(uintptr_t)p->nvkms_params_ptr,
-				   sizeof(raw))) {
+				   p->nvkms_params_size)) {
 			ret = -EFAULT;
 			goto out_exit;
 		}
@@ -4303,8 +4368,10 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 	 * export FD or 8-byte internal import ID), map it into kernel VA space, and
 	 * observe 32-bit GPU completion values at 16-byte-stride slots (`index * 16`).
 	 */
-	if (p->import_mem_nvkms_params_size == 28U) {
-		u8 raw[28];
+	/* 470.256.02 sends 0x20 bytes, 580.178.04 0x1c (stock divergence SD-1951i). */
+	if (p->import_mem_nvkms_params_size == 28U ||
+	    p->import_mem_nvkms_params_size == 32U) {
+		u8 raw[32];
 		u32 export_fd = 0;
 
 		if (!nv_kms.import_memory_fd) {
@@ -4313,7 +4380,7 @@ static int nv_rs_ioctl_prime_fence_ctx_create(struct drm_device *dev, void *data
 		}
 		if (copy_from_user(raw,
 				   (void __user *)(uintptr_t)p->import_mem_nvkms_params_ptr,
-				   sizeof(raw))) {
+				   p->import_mem_nvkms_params_size)) {
 			ret = -EFAULT;
 			goto out_exit;
 		}
