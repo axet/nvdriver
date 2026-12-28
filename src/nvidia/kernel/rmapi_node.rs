@@ -13166,6 +13166,17 @@ pub(crate) unsafe fn service_gpu_interrupts(gpu_id: u32) {
     engines.service_interrupts_for_gpu(gpu_id);
 }
 
+/// True when `gpu`'s video memory is backed by the synthetic Kepler shadow
+/// (stock divergence SD-1951i).
+///
+/// # Safety
+/// Caller holds the RM node lock, which serializes `LIVE_ENGINES`.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn kepler_shadow_gpu(gpu: u32) -> bool {
+    // SAFETY: the caller holds the RM node lock, which serializes `LIVE_ENGINES`.
+    unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).kepler_stub(gpu) }
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 fn kepler_shadow_page(gpu: u32, page: u64) -> *mut u8 {
     {
@@ -13254,6 +13265,57 @@ fn kepler_shadow_write(gpu: u32, mut addr: u64, mut bytes: &[u8]) -> bool {
         bytes = &bytes[count..];
     }
     true
+}
+
+/// Ensures the sparse Kepler VRAM shadow pages covering `[vram_offset, vram_offset + size)`
+/// exist and writes one kernel virtual address per 4 KiB page to `out`. The caller maps
+/// each address to its `struct page` for a PRIME DMA-BUF sg_table (stock divergence
+/// SD-1951i). Returns `-EOPNOTSUPP` for a GPU that is not served by the synthetic Kepler
+/// stub, whose VRAM is real memory.
+///
+/// # Safety
+/// Caller passes `out` with room for at least `max_pages` u64 entries and holds the RM node
+/// lock, which serializes the engine stub registry and permits the allocation in
+/// [`kepler_shadow_page`].
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) unsafe fn kepler_shadow_vaddrs(
+    gpu: u32,
+    vram_offset: u64,
+    size: u64,
+    out: *mut u64,
+    max_pages: u32,
+) -> i64 {
+    let Some(bytes) = size.checked_add(0xfff) else {
+        return -22;
+    };
+    let pages = bytes >> 12;
+    if size == 0 || out.is_null() || pages > u64::from(max_pages) {
+        return -22;
+    }
+    // SAFETY: the caller holds the RM node lock, which serializes `LIVE_ENGINES`.
+    if !unsafe { kepler_shadow_gpu(gpu) } {
+        return -95;
+    }
+    let mut index = 0u64;
+    while index < pages {
+        let addr = vram_offset.wrapping_add(index << 12);
+        let page = addr & !(KEPLER_SHADOW_PAGE_BYTES as u64 - 1);
+        let offset = (addr & (KEPLER_SHADOW_PAGE_BYTES as u64 - 1)) as usize;
+        let data = kepler_shadow_page(gpu, page);
+        if data.is_null() {
+            return -12;
+        }
+        // SAFETY: the loop bound keeps `index < pages <= max_pages`, so `out.add(index)` is
+        // within the caller's array, and `data + offset` stays inside the shadow page.
+        unsafe {
+            core::ptr::write_volatile(
+                out.add(index as usize),
+                data.add(offset) as usize as u64,
+            );
+        }
+        index += 1;
+    }
+    pages as i64
 }
 
 #[cfg(not(nv_rs_edu_guest))]

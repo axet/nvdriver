@@ -91,6 +91,10 @@ extern int nv_rs_kepler_publish_vram(u32 gpu_id,
                                      void *cookie, u64 *vram_user_last);
 extern int nv_rs_modeset_query_rm_mem(u32 h_client, u32 h_memory,
                                       struct nv_rs_modeset_vram_alloc *out);
+extern bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id);
+extern long long nv_rs_modeset_kepler_shadow_vaddrs(u32 gpu_id, u64 vram_offset,
+                                                    u64 size, u64 *out,
+                                                    u32 max_pages);
 extern int nv_rs_modeset_import_rm_file(u32 h_client, void *filp, u32 h_parent,
                                         u32 *h_object);
 extern int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_memory,
@@ -1097,6 +1101,8 @@ EXPORT_SYMBOL(nv_rs_modeset_bar1_map);
 EXPORT_SYMBOL(nv_rs_modeset_bar1_unmap);
 EXPORT_SYMBOL(nv_rs_kepler_publish_vram);
 EXPORT_SYMBOL(nv_rs_modeset_query_rm_mem);
+EXPORT_SYMBOL(nv_rs_modeset_kepler_shadow_supported);
+EXPORT_SYMBOL(nv_rs_modeset_kepler_shadow_vaddrs);
 EXPORT_SYMBOL(nv_rs_modeset_import_rm_file);
 EXPORT_SYMBOL(nv_rs_modeset_acquire_rm_sysmem_pages_v2);
 EXPORT_SYMBOL(nv_rs_modeset_read_semsurf);
