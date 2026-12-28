@@ -15873,11 +15873,25 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.userd_clear(gpu, address, bytes),
-            None if stub => status::OK,
+            None if stub => {
+                #[cfg(not(nv_rs_edu_guest))]
+                {
+                    crate::rmapi_node::kepler_userd_clear(gpu, address, u64::from(bytes))
+                }
+                #[cfg(nv_rs_edu_guest)]
+                {
+                    let _ = (address, bytes);
+                    status::OK
+                }
+            }
             None => status::INVALID_STATE,
         }
     }
 
+    // The Kepler stub is not a no-op provider: its software pushbuffer
+    // interpreter (`fifo::kepler_stub`, SD-1951f) executes the submitted
+    // syncpoint, copy, blit and shader work, so the stock-470 success status
+    // from bind, enable and the runlist steps reflects real synthetic execution.
     fn bind(&mut self, gpu: u32, channel: u32, word: u32) -> NvStatus {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {

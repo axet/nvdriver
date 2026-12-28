@@ -91,6 +91,10 @@ bool nv_rs_rmapi_defer_pci_dma_unmap(struct nv_rs_pci *pci);
 #endif
 bool nv_rs_rmapi_gp104_ce_config(u32 gpu_id, u32 *value);
 struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id);
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get_exact(u32 gpu_id, unsigned int generation);
+int nv_rs_rmapi_kepler_generation(u32 gpu_id, unsigned int *out_generation);
+void nv_rs_rmapi_kepler_scrub_lock(void);
+void nv_rs_rmapi_kepler_scrub_unlock(void);
 int nv_rs_rmapi_gpu_bus_master(u32 gpu_id, bool enable);
 void nv_rs_rmapi_revoke_runtime_userd(u32 gpu_id, bool pm_lost);
 void nv_rs_rmapi_runtime_userd_ready(u32 gpu_id, bool verified_pm_resume);

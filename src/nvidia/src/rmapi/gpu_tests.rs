@@ -146,6 +146,18 @@ fn alloc_for_client(
     class: u32,
     params: &[u8],
 ) -> (u32, u32) {
+    let (status, handle, _) = alloc_for_client_with_reply(node, who, client, parent, class, params);
+    (status, handle)
+}
+
+fn alloc_for_client_with_reply(
+    node: &mut Node,
+    who: &Caller,
+    client: u32,
+    parent: u32,
+    class: u32,
+    params: &[u8],
+) -> (u32, u32, Vec<u8>) {
     let mut request = [0u8; 0x30];
     request[0..4].copy_from_slice(&client.to_le_bytes());
     request[4..8].copy_from_slice(&parent.to_le_bytes());
@@ -156,9 +168,10 @@ fn alloc_for_client(
         escape: escape::RM_ALLOC,
         control_node: true,
     };
-    let (result, top) = escape_call(node, &call, &request, &mut params.to_vec());
+    let mut reply = params.to_vec();
+    let (result, top) = escape_call(node, &call, &request, &mut reply);
     assert_eq!(result, 0);
-    (word(&top, 40), word(&top, 8))
+    (word(&top, 40), word(&top, 8), reply)
 }
 
 fn device_block(client: u32) -> [u8; 56] {
@@ -44839,12 +44852,13 @@ fn r470_nv50_p2p_alloc_takes_the_32_byte_prefix() {
     p[24..28].copy_from_slice(&0x1000u32.to_le_bytes());
     p[28..32].copy_from_slice(&1u32.to_le_bytes());
     crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
-    let (st, handle) = alloc(&mut node, &who, owner, CLASS_P2P, &p);
+    let (st, handle, reply) =
+        alloc_for_client_with_reply(&mut node, &who, 0xc1d0_0000, owner, CLASS_P2P, &p);
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st, 0);
     assert_ne!(handle, 0);
     assert_eq!(
-        &p[16..],
+        &reply[16..],
         &[0x88, 0x77, 0x66, 0x55, 0x44, 0x33, 0x22, 0x11, 0x00, 0x10, 0, 0, 1, 0, 0, 0]
     );
 }

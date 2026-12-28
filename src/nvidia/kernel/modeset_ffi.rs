@@ -147,13 +147,100 @@ static mut NVOS61_VBLANK_CBS: [Nvos61VblankCb; MAX_NVOS61_VBLANK_CBS] = [Nvos61V
 static mut DISP_ENGINE: DisplayEngineState = DisplayEngineState::new_headless();
 static mut MODESET_VERSION_CSTR: [u8; 64] = [0; 64];
 
+#[derive(Clone, Copy)]
+struct DispGpuConfig {
+    gpu_id: u32,
+    family: nv_rs_core::gpu::chip_arch::ArchFamily,
+    connected: u32,
+}
+
+const EMPTY_DISP_GPU_CONFIG: DispGpuConfig = DispGpuConfig {
+    gpu_id: 0,
+    family: nv_rs_core::gpu::chip_arch::ArchFamily::Volta,
+    connected: 0,
+};
+
+/// Per-GPU display profile behind the shared `DISP_ENGINE` state: Kepler
+/// reports no connectors (virtual-display fallback) while other pre-GSP
+/// families keep the standard four-display mask on a mixed host.
+static mut DISP_GPU_CONFIGS: [DispGpuConfig; NV_MAX_GPUS] =
+    [EMPTY_DISP_GPU_CONFIG; NV_MAX_GPUS];
+
+unsafe fn disp_gpu_config_store(
+    gpu_id: u32,
+    family: nv_rs_core::gpu::chip_arch::ArchFamily,
+    connected: u32,
+) {
+    unsafe {
+        let configs = &mut *ptr::addr_of_mut!(DISP_GPU_CONFIGS);
+        let mut empty = None;
+        for slot in configs.iter_mut() {
+            if slot.gpu_id == gpu_id {
+                slot.family = family;
+                slot.connected = connected;
+                return;
+            }
+            if slot.gpu_id == 0 && empty.is_none() {
+                empty = Some(slot as *mut DispGpuConfig);
+            }
+        }
+        if let Some(slot) = empty {
+            *slot = DispGpuConfig {
+                gpu_id,
+                family,
+                connected,
+            };
+        }
+    }
+}
+
+unsafe fn disp_gpu_config(gpu_id: u32) -> Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32)> {
+    unsafe {
+        let configs = &*ptr::addr_of!(DISP_GPU_CONFIGS);
+        configs
+            .iter()
+            .find(|slot| slot.gpu_id == gpu_id)
+            .map(|slot| (slot.family, slot.connected))
+    }
+}
+
+unsafe fn client_disp_config(h_client: u32) -> Option<(nv_rs_core::gpu::chip_arch::ArchFamily, u32)> {
+    let gpu_id = {
+        let _node_guard = unsafe { RmapiNodeLockGuard::acquire() };
+        unsafe { crate::rmapi_node::client_sole_gpu_id(h_client) }?
+    };
+    unsafe { disp_gpu_config(gpu_id) }
+}
+
+/// Runs `f` against the shared `DISP_ENGINE` with the calling client's GPU
+/// profile when one is known, restoring the shared fields afterwards.
+unsafe fn with_client_disp_state<R>(
+    h_client: u32,
+    f: impl FnOnce(&mut DisplayEngineState) -> R,
+) -> R {
+    unsafe {
+        let disp = disp_mut();
+        let Some((family, connected)) = client_disp_config(h_client) else {
+            return f(disp);
+        };
+        let old_family = disp.family;
+        let old_connected = disp.connected_display_mask;
+        disp.family = family;
+        disp.connected_display_mask = connected;
+        let result = f(disp);
+        disp.family = old_family;
+        disp.connected_display_mask = old_connected;
+        result
+    }
+}
+
 /// Configures the live `DisplayEngineState` when a GPU's `NV_FUSE_STATUS_OPT_DISPLAY`
 /// (`0x21c04`, REA `_nv030372rm`) reports display hardware is NOT fused off (`bit 0 == 0`).
 ///
 /// # Safety
 /// Must be called while `nv_rs_rm_api_lock` is already held (identical to `register_live_gpu`).
 #[inline(never)]
-pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
+pub(crate) unsafe fn configure_live_display(gpu_id: u32, boot0: u32, opt_display_fuse: u32) {
     unsafe {
         if (opt_display_fuse & 1) != 0 {
             return;
@@ -169,23 +256,14 @@ pub(crate) unsafe fn configure_live_display(boot0: u32, opt_display_fuse: u32) {
         // standard 0x0f mask would expose four connectors that can never
         // produce a mode.
         let kepler = matches!(family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler);
-        let disp = disp_mut();
-        // `DISP_ENGINE` is shared across GPUs; a Kepler GPU's zero connected mask
-        // is only for a Kepler-only host. On a mixed host, skip the zero write
-        // when another display-capable GPU is already configured so that GPU's
-        // connected displays are not reported as absent.
-        if kepler
-            && disp.num_heads != 0
-            && !matches!(disp.family, nv_rs_core::gpu::chip_arch::ArchFamily::Kepler)
-        {
-            return;
-        }
         let connected = if kepler {
             0
         } else {
             // Standard 4-head NVDisplay configuration (Titan V / Quadro GV100 / Turing-Blackwell desktop).
             0x0f
         };
+        disp_gpu_config_store(gpu_id, family, connected);
+        let disp = disp_mut();
         disp.configure_display(family, 4, 0xff, connected, &[]);
     }
 }
@@ -1129,7 +1207,12 @@ pub extern "C" fn nv_rs_modeset_interface() -> u32 {
 /// Handles `NV0073` (`DispCommon`) RM control commands directly when invoked via
 /// `nv_rs_modeset_op` (`RM_CONTROL` = `0x36`), returning `Some(status)` if handled.
 #[inline(never)]
-unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) -> Option<u32> {
+unsafe fn try_handle_disp_ctrl(
+    h_client: u32,
+    cmd: u32,
+    params_ptr: *mut u8,
+    params_size: u32,
+) -> Option<u32> {
     unsafe {
         if (cmd >> 16) != 0x0073 {
             return None;
@@ -1138,7 +1221,9 @@ unsafe fn try_handle_disp_ctrl(cmd: u32, params_ptr: *mut u8, params_size: u32) 
             return Some(nv_rs_core::gpu::display::display_channels::NV_ERR_INVALID_ARGUMENT);
         }
         let buf = slice::from_raw_parts_mut(params_ptr, params_size as usize);
-        disp_mut().handle_nv0073_ctrl(cmd, buf, irqs_mut())
+        with_client_disp_state(h_client, |disp| {
+            disp.handle_nv0073_ctrl(cmd, buf, irqs_mut())
+        })
     }
 }
 
@@ -1175,10 +1260,12 @@ unsafe fn try_handle_disp_alloc(nvos21: *mut u8) -> Option<u32> {
         } else {
             ptr::read_unaligned(alloc_parms)
         };
-        let status = match disp_mut().alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
-            Ok(_) => NV_OK,
-            Err(e) => e,
-        };
+        let status = with_client_disp_state(h_client, |disp| {
+            match disp.alloc_object_for(h_client, h_object_new, h_class, instance, 0) {
+                Ok(_) => NV_OK,
+                Err(e) => e,
+            }
+        });
         Some(status)
     }
 }
@@ -1626,10 +1713,13 @@ unsafe fn modeset_op_locked(ops_cmd: *mut core::ffi::c_void, op_raw: u32, guard:
                     // +0x00 hClient, +0x04 hObject, +0x08 cmd, +0x0c flags,
                     // +0x10 params (u64), +0x18 paramsSize (u32), +0x1c status (u32)
                     let nvos54 = (ops_cmd as *mut u8).add(8);
+                    let h_client = *(nvos54 as *const u32);
                     let cmd = *(nvos54.add(0x08) as *const u32);
                     let params_ptr = *(nvos54.add(0x10) as *const u64) as *mut u8;
                     let params_size = *(nvos54.add(0x18) as *const u32);
-                    if let Some(status) = try_handle_disp_ctrl(cmd, params_ptr, params_size) {
+                    if let Some(status) =
+                        try_handle_disp_ctrl(h_client, cmd, params_ptr, params_size)
+                    {
                         *(nvos54.add(0x1c) as *mut u32) = status;
                         return;
                     }
@@ -1808,10 +1898,13 @@ pub unsafe extern "C" fn nv_rs_modeset_vram_alloc(
             // the output padding). Run the size-dependent zero with both shared
             // RM locks dropped, before returning the allocation to modeset.
             if (*out).pad[0] != 0 {
-                let scrubbed = crate::rmapi_node::scrub_kepler_video_memory(
+                let pad = (*out).pad;
+                let node_generation = nv_rs_core::le::idx::u32(&pad[2..6], 0);
+                let scrubbed = crate::rmapi_node::scrub_kepler_video_memory_generation(
                     gpu_id,
                     (*out).vram_offset,
                     (*out).size,
+                    node_generation,
                 );
                 (*out).pad[0] = 0;
                 if scrubbed != nv_rs_core::rmapi::status::OK {

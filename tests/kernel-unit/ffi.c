@@ -287,6 +287,21 @@ struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
     return NULL;
 }
 
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get_exact(u32 gpu_id, unsigned int generation)
+{
+    (void)gpu_id;
+    (void)generation;
+    return NULL;
+}
+
+int nv_rs_rmapi_kepler_generation(u32 gpu_id, unsigned int *out_generation)
+{
+    (void)gpu_id;
+    if (out_generation)
+        *out_generation = 0;
+    return 0;
+}
+
 void nv_rs_rmapi_kepler_scrub_lock(void) {}
 void nv_rs_rmapi_kepler_scrub_unlock(void) {}
 void nv_rs_kepler_stub_kick(void) {}
