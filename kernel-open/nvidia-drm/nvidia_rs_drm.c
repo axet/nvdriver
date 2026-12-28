@@ -1545,6 +1545,17 @@ static bool nv_rs_vidmem_has_live_dmabuf(struct nv_rs_gem_object *nv_gem)
 	return live;
 }
 
+/* The confirmed KMS close has already freed the memory owning the revoker list, so
+ * only clear the object's revoker state without touching nv_gem->kms_mem. */
+static void nv_rs_gem_forget_bar1_revoker(struct nv_rs_gem_object *nv_gem)
+{
+	if (!nv_gem || !nv_gem->bar1_revoker_attached)
+		return;
+	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
+	nv_gem->bar1_revoker_attached = false;
+}
+}
+
 /* Gives back the KMS memory the GEM object holds on `kms` (NVKMS, imported DMA-BUF and PRIME fence context objects).
  * The caller is inside a section that returned `kms`, or is the removal after it waited for all of them. */
 static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_kms_device *kms)
@@ -7952,10 +7963,12 @@ static void nv_rs_drm_setup_fbdev(struct drm_device *dev)
  * find. Called after drm_dev_unplug() and the display shutdown: no section sees the device any more once the running
  * ones are waited for, every GEM object gives back its KMS memory, then the device is closed.
  *
- * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses one (#1525), and the removal
- * revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1). System memory that an exported
- * DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it stays with the GEM object until
- * its final release, as stock keeps a GEM object's pages until then (nvidia-drm-gem-nvkms-memory.c:39-76).
+ * No kernel BAR1 mapping of video memory can outlive this: nv_rs_gem_vmap() refuses shared GEM vmaps and allows only
+ * the fbdev client's scoped mapping (#1525, SD-241), which nv_rs_fbdev_unmap_bar1() drains before close returns, and
+ * the removal revokes the static BAR1 kernel mappings of the modeset side (kms_revoke_bar1). System memory that an
+ * exported DMA-BUF's importer or a kernel vmap may still use is disowned instead of freed: it stays with the GEM
+ * object until its final release, as stock keeps a GEM object's pages until then
+ * (nvidia-drm-gem-nvkms-memory.c:39-76).
  */
 static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 {
@@ -8020,9 +8033,10 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 	list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
 		list_del_init(&nv_gem->dev_link);
 		/* A confirmed close freed every mem_list entry, including the KMS
-		 * device itself. Only drop the DRM-side reference; calling
-		 * free_memory(kms, ...) now would use the freed device. */
-		nv_rs_gem_detach_bar1_revoker(nv_gem);
+		 * device itself and the revoker list. Only drop the DRM-side reference;
+		 * free_memory(kms, ...) or detaching from kms_mem now would touch freed
+		 * memory. */
+		nv_rs_gem_forget_bar1_revoker(nv_gem);
 		nv_gem->kms_mem = NULL;
 		drm_gem_object_put(&nv_gem->base);
 	}
