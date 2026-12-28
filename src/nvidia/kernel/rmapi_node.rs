@@ -132,12 +132,12 @@ fn lock_kepler_ext_maps() -> KeplerSpinGuard {
     KEPLER_EXT_MAP_LOCK.lock()
 }
 
-/// Sparse 4 KiB shadow of Kepler video memory accessed by the synthetic pushbuffer
+/// Sparse 64 KiB shadow of Kepler video memory accessed by the synthetic pushbuffer
 /// executor (`SD-1951f`). Only pages written by emulated commands are allocated.
 #[cfg(not(nv_rs_edu_guest))]
-const KEPLER_SHADOW_PAGE_BYTES: usize = 4096;
+const KEPLER_SHADOW_PAGE_BYTES: usize = 65536;
 #[cfg(not(nv_rs_edu_guest))]
-const KEPLER_SHADOW_SLOTS: usize = 1024;
+const KEPLER_SHADOW_SLOTS: usize = 4096;
 
 #[cfg(not(nv_rs_edu_guest))]
 #[derive(Clone, Copy)]
@@ -167,6 +167,26 @@ static KEPLER_SHADOW_PAGES: KeplerShadowStore = KeplerShadowStore(core::cell::Un
 ));
 #[cfg(not(nv_rs_edu_guest))]
 static KEPLER_SHADOW_LOCK: KeplerSpinLock = KeplerSpinLock::new();
+
+/// Returns the open-addressed hash-table slot for `(gpu, page)`, or the first
+/// empty slot when the page is absent (`KEPLER_SHADOW_SLOTS` if the table is full).
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_shadow_probe(slots: &[KeplerShadowPage], gpu: u32, page: u64) -> usize {
+    let mask = KEPLER_SHADOW_SLOTS - 1;
+    let mut index = (((page >> 16) ^ (u64::from(gpu) << 48)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        >> 32) as usize
+        & mask;
+    let mut probes = 0usize;
+    while probes < KEPLER_SHADOW_SLOTS {
+        let slot = slots[index];
+        if slot.gpu == u32::MAX || (slot.gpu == gpu && slot.page == page) {
+            return index;
+        }
+        index = (index + 1) & mask;
+        probes += 1;
+    }
+    KEPLER_SHADOW_SLOTS
+}
 
 fn kepler_ext_remove_locked(
     slots: &mut [KeplerExtMap; KEPLER_EXT_MAP_SLOTS],
@@ -14276,8 +14296,9 @@ fn kepler_shadow_page(gpu: u32, page: u64) -> *mut u8 {
         let _guard = KEPLER_SHADOW_LOCK.lock();
         // SAFETY: the lock serializes all access to `KEPLER_SHADOW_PAGES`.
         let slots = unsafe { &*KEPLER_SHADOW_PAGES.0.get() };
-        if let Some(slot) = slots.iter().find(|slot| slot.gpu == gpu && slot.page == page) {
-            return slot.data;
+        let index = kepler_shadow_probe(slots, gpu, page);
+        if index < slots.len() && slots[index].gpu == gpu && slots[index].page == page {
+            return slots[index].data;
         }
     }
     // SAFETY: `nv_rs_rmapi_kvzalloc` returns zeroed kernel memory or NULL; no shadow lock
@@ -14289,17 +14310,18 @@ fn kepler_shadow_page(gpu: u32, page: u64) -> *mut u8 {
     let _guard = KEPLER_SHADOW_LOCK.lock();
     // SAFETY: the lock serializes all access to `KEPLER_SHADOW_PAGES`.
     let slots = unsafe { &mut *KEPLER_SHADOW_PAGES.0.get() };
-    if let Some(slot) = slots.iter().find(|slot| slot.gpu == gpu && slot.page == page) {
-        let existing = slot.data;
+    let index = kepler_shadow_probe(slots, gpu, page);
+    if index < slots.len() && slots[index].gpu == gpu && slots[index].page == page {
+        let existing = slots[index].data;
         drop(_guard);
         // SAFETY: `fresh` came from `nv_rs_rmapi_kvzalloc` and was not published.
         kernel_alloc::free_zeroed(fresh as *mut core::ffi::c_void);
         return existing;
     }
-    if let Some(slot) = slots.iter_mut().find(|slot| slot.gpu == u32::MAX) {
-        slot.gpu = gpu;
-        slot.page = page;
-        slot.data = fresh;
+    if index < slots.len() && slots[index].gpu == u32::MAX {
+        slots[index].gpu = gpu;
+        slots[index].page = page;
+        slots[index].data = fresh;
         return fresh;
     }
     drop(_guard);
@@ -14318,9 +14340,12 @@ fn kepler_shadow_read(gpu: u32, mut addr: u64, mut out: &mut [u8]) -> bool {
             let _guard = KEPLER_SHADOW_LOCK.lock();
             // SAFETY: the lock serializes all access to `KEPLER_SHADOW_PAGES`.
             let slots = unsafe { &*KEPLER_SHADOW_PAGES.0.get() };
-            if let Some(slot) = slots.iter().find(|slot| slot.gpu == gpu && slot.page == page) {
-                // SAFETY: `slot.data` is a live 4096-byte allocation while the lock is held.
-                let data = unsafe { core::slice::from_raw_parts(slot.data.add(off), count) };
+            let index = kepler_shadow_probe(slots, gpu, page);
+            if index < slots.len() && slots[index].gpu == gpu && slots[index].page == page {
+                // SAFETY: `slots[index].data` is a live `KEPLER_SHADOW_PAGE_BYTES` allocation
+                // while the lock is held.
+                let data =
+                    unsafe { core::slice::from_raw_parts(slots[index].data.add(off), count) };
                 nv_rs_core::le::idx::copy(&mut out[..count], data);
             } else {
                 nv_rs_core::le::idx::zero(&mut out[..count]);
@@ -14344,8 +14369,8 @@ fn kepler_shadow_write(gpu: u32, mut addr: u64, mut bytes: &[u8]) -> bool {
         }
         {
             let _guard = KEPLER_SHADOW_LOCK.lock();
-            // SAFETY: `data` is the live 4096-byte page published for `(gpu, page)`; the
-            // shadow lock serializes its readers and writers.
+            // SAFETY: `data` is the live `KEPLER_SHADOW_PAGE_BYTES` page published for
+            // `(gpu, page)`; the shadow lock serializes its readers and writers.
             let dst = unsafe { core::slice::from_raw_parts_mut(data.add(off), count) };
             nv_rs_core::le::idx::copy(dst, &bytes[..count]);
         }
@@ -14357,22 +14382,26 @@ fn kepler_shadow_write(gpu: u32, mut addr: u64, mut bytes: &[u8]) -> bool {
 
 #[cfg(not(nv_rs_edu_guest))]
 fn kepler_shadow_release_all() {
-    loop {
+    let mut index = 0usize;
+    while index < KEPLER_SHADOW_SLOTS {
         let data = {
             let _guard = KEPLER_SHADOW_LOCK.lock();
             // SAFETY: the lock serializes all access to `KEPLER_SHADOW_PAGES`.
             let slots = unsafe { &mut *KEPLER_SHADOW_PAGES.0.get() };
-            let Some(slot) = slots.iter_mut().find(|slot| slot.gpu != u32::MAX) else {
-                break;
-            };
-            let data = slot.data;
-            *slot = EMPTY_KEPLER_SHADOW_PAGE;
-            data
+            let slot = &mut slots[index];
+            if slot.gpu == u32::MAX {
+                core::ptr::null_mut()
+            } else {
+                let data = slot.data;
+                *slot = EMPTY_KEPLER_SHADOW_PAGE;
+                data
+            }
         };
         if !data.is_null() {
             // SAFETY: `data` was allocated by `kepler_shadow_page` and is no longer published.
             kernel_alloc::free_zeroed(data as *mut core::ffi::c_void);
         }
+        index += 1;
     }
 }
 
