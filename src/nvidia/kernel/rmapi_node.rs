@@ -14503,6 +14503,11 @@ impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
     fn non_stall_interrupt(&mut self, value: u32) {
         self.non_stall = true;
     }
+
+    fn monotonic_ns(&self) -> u64 {
+        let mut clock = crate::clock::LinuxClock;
+        clock.monotonic_ns()
+    }
 }
 
 /// Runs the synthetic Kepler pushbuffers whose GPFIFO entries userspace has published
