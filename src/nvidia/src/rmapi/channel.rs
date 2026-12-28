@@ -3737,12 +3737,23 @@ impl<A: RmAlloc> Table<A> {
                     }
                 }
             };
-        if pascal_bar1_userd
+        let internal_block_empty = userd_memory == 0
             && !self.channels.iter().flatten().any(|channel| {
                 channel.gpu == request.gpu && channel.id / CHID_BLOCK == id / CHID_BLOCK
-            })
-        {
-            let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
+            });
+        if pascal_bar1_userd {
+            if internal_block_empty {
+                let cleared = engine.clear_pascal_userd_block(request.gpu, userd);
+                if cleared != status::OK {
+                    cleanup_rm_group(self, engine);
+                    return cleared;
+                }
+            }
+        } else if internal_block_empty && userd_aperture == Aperture::Video {
+            // A fresh 4 KiB USERD block may be mapped as a whole page and reused
+            // by a new owner: clear it before any slot in it is exposed. Per-slot
+            // clearing still runs in build_channel.
+            let cleared = engine.userd_clear(request.gpu, userd & !0xfff, 0x1000);
             if cleared != status::OK {
                 cleanup_rm_group(self, engine);
                 return cleared;
@@ -4275,19 +4286,48 @@ impl<A: RmAlloc> Table<A> {
 
     /// The lowest nonzero class id unused by an `ENG_SW` child of `channel`.
     fn next_sw_class_id(&self, client: u32, channel: u32) -> Option<u16> {
-        let mut candidate = 1u16;
-        loop {
+        // The slab holds at most `OBJECTS` live objects, so the lowest unused
+        // candidate is at most `OBJECTS + 1`; one pass marks all used ids in
+        // that range instead of rescanning the slab for every candidate.
+        const WORDS: usize = OBJECTS.div_ceil(64) + 1;
+        let limit = WORDS * 64;
+        // `black_box`: a constant array initializer becomes a memset libcall.
+        let zero = core::hint::black_box(0u64);
+        let mut used = [zero; WORDS];
+        for object in self.objects.iter().flatten() {
+            if object.client == client
+                && object.channel == channel
+                && object.engine_descriptor == ENGDESC_SW
+                && object.class_id != 0
+                && usize::from(object.class_id) < limit
+            {
+                let id = usize::from(object.class_id);
+                used[id / 64] |= 1u64 << (id % 64);
+            }
+        }
+        let mut candidate = 1usize;
+        while candidate < limit {
+            if used[candidate / 64] & (1u64 << (candidate % 64)) == 0 {
+                return Some(candidate as u16);
+            }
+            candidate += 1;
+        }
+        // Only reachable if the slab capacity grows past OBJECTS; keep the
+        // same lowest-unused and exhaustion behavior.
+        let mut candidate = limit as u32;
+        while candidate <= u32::from(u16::MAX) {
             let used = self.objects.iter().flatten().any(|object| {
                 object.client == client
                     && object.channel == channel
                     && object.engine_descriptor == ENGDESC_SW
-                    && object.class_id == candidate
+                    && u32::from(object.class_id) == candidate
             });
             if !used {
-                return Some(candidate);
+                return Some(candidate as u16);
             }
-            candidate = candidate.checked_add(1)?;
+            candidate += 1;
         }
+        None
     }
 
     /// 0xc3c0 and 0xc3b5: `chandesConstruct_IMPL`, then the class constructor.

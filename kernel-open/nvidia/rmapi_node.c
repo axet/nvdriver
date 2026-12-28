@@ -16846,6 +16846,52 @@ struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
     return pci;
 }
 
+/* Capture the generation of the live Kepler node before a deferred PRAMIN
+ * scrub drops the RM locks; a reprobe at the same BDF gets a new generation. */
+int nv_rs_rmapi_kepler_generation(u32 gpu_id, unsigned int *out_generation)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    unsigned long flags;
+    int found = 0;
+
+    if (!out_generation)
+        return 0;
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f) {
+            *out_generation = node->generation;
+            found = 1;
+        }
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return found;
+}
+
+/* Refcounted PCI lease only while gpu_id still is the exact Kepler instance
+ * `generation`. The caller holds it across the scrub, so a reprobe cannot
+ * redirect the zeroing to a successor GPU at the same BDF. */
+struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get_exact(u32 gpu_id, unsigned int generation)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner &&
+        node->generation == generation) {
+        u32 arch = (node->boot0 >> 20) & 0x1ff;
+
+        if (arch >= 0x0e0 && arch <= 0x10f)
+            pci = nv_rs_gpu_owner_pci_get(node->owner);
+    }
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    return pci;
+}
+
 /* Toggle PCI bus mastering for a Kepler GPU through its lease so the removed
  * and suspend-revoked guards and p->access serialization apply. The modeset
  * module holds a gpu_id, not a lease, and asks the main module to perform the

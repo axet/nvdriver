@@ -1146,6 +1146,25 @@ impl<const C: usize, const R: usize, A: RmAlloc> Server<C, R, A> {
         let slot = self.client_slot(handle)?;
         self.clients[slot].map(|client| client.owner)
     }
+    /// The one GPU `handle` has touched, or `None` when it has none, several, or overflowed its GPU set.
+    pub fn client_sole_gpu(&self, handle: u32) -> Option<u32> {
+        let slot = self.client_slot(handle)?;
+        let client = self.clients[slot]?;
+        if client.gpus_overflow {
+            return None;
+        }
+        let mut found = 0u32;
+        for gpu in client.gpus {
+            if gpu == 0 || gpu == found {
+                continue;
+            }
+            if found != 0 {
+                return None;
+            }
+            found = gpu;
+        }
+        (found != 0).then_some(found)
+    }
     /// Collects the handles of all clients allocated through `owner` into `out`,
     /// returning the number written (capped at `out.len()`).
     pub fn clients_of_owner(&self, owner: u64, out: &mut [u32]) -> usize {

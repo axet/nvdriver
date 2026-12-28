@@ -7566,6 +7566,11 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         self.server.client_owner(client) == Some(owner)
     }
 
+    /// The single GPU `client` has touched, or `None` when unknown or mixed.
+    pub fn client_sole_gpu(&self, client: u32) -> Option<u32> {
+        self.server.client_sole_gpu(client)
+    }
+
     /// Collects up to `out.len()` live client handles owned by `owner` into `out` and returns
     /// the number of handles written. Results are capped by `out.len()` and may be a partial
     /// list when more clients exist, with no separate truncation indicator; callers that need

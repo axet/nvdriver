@@ -18137,6 +18137,80 @@ pub(crate) unsafe fn with_gpu_facts<T>(
 /// # Safety
 /// Caller holds `nv_rs_rmapi_lock` (acquired in strict `nv_rs_rm_api_lock` ->
 /// `nv_rs_rmapi_lock` order).
+/// Full synthetic Kepler channel-USERD area: 0x800 channels × 512 bytes,
+/// matching the 470 channel-id range. It sits at VRAM offset 0, below the
+/// client heap, and is reserved as an internal RM video-memory object so no
+/// scanout or client allocation can overlap the pages exposed by a channel
+/// `NV_ESC_RM_MAP_MEMORY`. The object is owned by the same internal client
+/// the GPU removal path retires, and its fixed handle is skipped by the
+/// modeset allocator.
+#[cfg(not(nv_rs_edu_guest))]
+const KEPLER_USERD_BYTES: u64 = 0x0010_0000;
+#[cfg(not(nv_rs_edu_guest))]
+const KEPLER_USERD_HANDLE: u32 = u32::MAX;
+
+/// Reserve the Kepler USERD area and clear it before publishing the heap.
+/// A fresh allocation cannot have overlapping client objects because
+/// `facts.video` did not exist before this call; a repeated call after a
+/// modeset module reload finds the existing reservation and leaves it alone.
+///
+/// # Safety
+/// Caller holds `nv_rs_rmapi_lock` and serializes the node facts.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe fn reserve_kepler_userd(node: &mut Node, gpu_id: u32) -> Result<(), i32> {
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+
+    if node
+        .classes
+        .memory
+        .find(MODESET_VRAM_CLIENT, KEPLER_USERD_HANDLE)
+        .is_some()
+    {
+        return Ok(());
+    }
+    let inserted = node
+        .classes
+        .memory
+        .insert(Object {
+            client: MODESET_VRAM_CLIENT,
+            handle: KEPLER_USERD_HANDLE,
+            gpu: gpu_id,
+            size: KEPLER_USERD_BYTES,
+            backing: Backing::Video {
+                offset: 0,
+                bytes: KEPLER_USERD_BYTES,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .is_ok();
+    if !inserted {
+        return Err(-12); // -ENOMEM
+    }
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; the lease is released once through `raw_put`.
+    let pci = unsafe { nv_rs_rmapi_kepler_pci_get(gpu_id) };
+    if !pci.is_null() {
+        // Clear the actual VRAM so no stale contents are visible through the
+        // 4 KiB BAR1 page a channel mapping exposes. Offset and size are page
+        // aligned for the BAR1 zero helper.
+        let cleared = unsafe { nv_rs_pci_bar1_zero(pci, 0, KEPLER_USERD_BYTES) } == 0;
+        crate::pci::raw_put(pci);
+        if !cleared {
+            let _ = node
+                .classes
+                .memory
+                .remove(MODESET_VRAM_CLIENT, KEPLER_USERD_HANDLE);
+            return Err(-19); // -ENODEV
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
 pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Result<u64, i32> {
@@ -18157,6 +18231,7 @@ pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Resul
             nv_rs_core::gpu::legacy_hal::chip::ChipId::Gk107,
             total_vram,
         );
+        reserve_kepler_userd(&mut *node, gpu_id)?;
         let Some(facts) = (*node).gpus.facts_mut(gpu_id) else {
             return Err(-19);
         };
@@ -18166,13 +18241,26 @@ pub(crate) unsafe fn publish_legacy_video(gpu_id: u32, vram_bytes: u64) -> Resul
     }
 }
 
-// SAFETY: C helper in kernel-open/nvidia/rmapi_node.c returns either NULL or a
-// fresh refcounted PCI lease; this declaration matches its C signature.
+// SAFETY: C helpers in kernel-open/nvidia/rmapi_node.c return either NULL or a
+// fresh refcounted PCI lease; these declarations match their C signatures.
 #[cfg(not(nv_rs_edu_guest))]
 unsafe extern "C" {
     fn nv_rs_rmapi_kepler_pci_get(gpu_id: u32) -> *mut core::ffi::c_void;
+    fn nv_rs_rmapi_kepler_pci_get_exact(
+        gpu_id: u32,
+        generation: core::ffi::c_uint,
+    ) -> *mut core::ffi::c_void;
+    fn nv_rs_rmapi_kepler_generation(
+        gpu_id: u32,
+        out_generation: *mut core::ffi::c_uint,
+    ) -> core::ffi::c_int;
     fn nv_rs_rmapi_kepler_scrub_lock();
     fn nv_rs_rmapi_kepler_scrub_unlock();
+    fn nv_rs_pci_bar1_zero(
+        pci: *mut core::ffi::c_void,
+        offset: u64,
+        bytes: u64,
+    ) -> core::ffi::c_int;
 }
 
 /// Reads a Kepler GPU's PTIMER through the live node's refcounted PCI lease.
@@ -18207,16 +18295,24 @@ pub(crate) fn kepler_read_ptimer(gpu_id: u32) -> Result<u64, NvStatus> {
 /// Kepler GPU, has no owner lease, or the PCI PRAMIN access fails.
 #[cfg(not(nv_rs_edu_guest))]
 #[inline(never)]
-pub(crate) fn scrub_kepler_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStatus {
-    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
-    // refcounted PCI lease; the lease is released once through `raw_put`, and
+fn scrub_kepler_video_memory_impl(
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+    generation: Option<core::ffi::c_uint>,
+) -> NvStatus {
+    // SAFETY: the C getter returns either NULL or a fresh refcounted PCI
+    // lease; the lease is released once through `raw_put`, and
     // `pramin_zero_checked` only issues bounded BAR0 register accesses.
     unsafe {
         // The node and RM API locks are held by the caller for the synchronous
         // path, while modeset_vram_alloc() runs this outside both locks. The
         // PRAMIN window selector needs one scrubber at a time on the chip.
         nv_rs_rmapi_kepler_scrub_lock();
-        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        let pci = match generation {
+            Some(generation) => nv_rs_rmapi_kepler_pci_get_exact(gpu_id, generation),
+            None => nv_rs_rmapi_kepler_pci_get(gpu_id),
+        };
         let res = if pci.is_null() {
             Err(nv_rs_core::rmapi::status::INVALID_STATE)
         } else {
@@ -18231,6 +18327,64 @@ pub(crate) fn scrub_kepler_video_memory(gpu_id: u32, offset: u64, bytes: u64) ->
             Ok(()) => nv_rs_core::rmapi::status::OK,
             Err(st) => st,
         }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn scrub_kepler_video_memory(gpu_id: u32, offset: u64, bytes: u64) -> NvStatus {
+    scrub_kepler_video_memory_impl(gpu_id, offset, bytes, None)
+}
+
+/// Deferred modeset scrub bound to the allocating Kepler GPU generation: a
+/// remove/reprobe at the same BDF cannot redirect the write to the successor.
+#[cfg(not(nv_rs_edu_guest))]
+#[inline(never)]
+pub(crate) fn scrub_kepler_video_memory_generation(
+    gpu_id: u32,
+    offset: u64,
+    bytes: u64,
+    generation: core::ffi::c_uint,
+) -> NvStatus {
+    scrub_kepler_video_memory_impl(gpu_id, offset, bytes, Some(generation))
+}
+
+/// Clears one internal Kepler USERD slot (or a full empty 4 KiB block) in
+/// both the synthetic shadow and real BAR1/PRAMIN memory. A null PCI lease in
+/// the offline harness still clears the shadow and succeeds.
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn kepler_userd_clear(gpu: u32, address: u64, bytes: u64) -> NvStatus {
+    static ZERO: [u8; 4096] = [0; 4096];
+    let mut cleared = 0u64;
+    while cleared < bytes {
+        let chunk = core::cmp::min(bytes - cleared, ZERO.len() as u64) as usize;
+        if !kepler_shadow_write(gpu, address.wrapping_add(cleared), &ZERO[..chunk]) {
+            return nv_rs_core::rmapi::status::INVALID_STATE;
+        }
+        cleared += chunk as u64;
+    }
+    if bytes == 0 || bytes & 3 != 0 {
+        return nv_rs_core::rmapi::status::INVALID_ARGUMENT;
+    }
+    // SAFETY: the C getter returns either NULL or a fresh refcounted PCI lease;
+    // the lease is released once through `raw_put`.
+    let pci = unsafe { nv_rs_rmapi_kepler_pci_get(gpu) };
+    if pci.is_null() {
+        return nv_rs_core::rmapi::status::OK;
+    }
+    // SAFETY: `pci` is the live lease returned above; the scrub lock serializes
+    // the shared BAR0 PRAMIN window selector.
+    let res = unsafe {
+        nv_rs_rmapi_kepler_scrub_lock();
+        let res = crate::rmapi_engine::pramin_zero_checked(pci, address, bytes)
+            .and_then(|()| crate::rmapi_engine::flush_bus_mask_checked_pci(pci, 1));
+        nv_rs_rmapi_kepler_scrub_unlock();
+        crate::pci::raw_put(pci);
+        res
+    };
+    match res {
+        Ok(()) => nv_rs_core::rmapi::status::OK,
+        Err(st) => st,
     }
 }
 
@@ -18357,6 +18511,14 @@ pub(crate) unsafe fn modeset_vram_alloc(
                 .gpus
                 .facts(gpu_id)
                 .is_some_and(|facts| facts.arch()[0] == 0x0e0);
+        let mut kepler_node_generation = 0u32;
+        if defer_kepler_scrub {
+            // Bind the deferred scrub to this GPU instance before either lock is
+            // released; a remove/reprobe during the scrub cannot match this.
+            if nv_rs_rmapi_kepler_generation(gpu_id, &mut kepler_node_generation) == 0 {
+                return -19; // -ENODEV
+            }
+        }
         let Some((heap_base, client_last, bar1_phys_base, bar1_mapped, is_turing_plus, page_geom)) =
             modeset_vram_window(node, gpu_id)
         else {
@@ -18414,6 +18576,9 @@ pub(crate) unsafe fn modeset_vram_alloc(
         } else {
             (false, 0)
         };
+        let mut pad = [0u8; 6];
+        pad[0] = u8::from(zero_pending);
+        nv_rs_core::le::idx::put_u32(&mut pad[2..6], 0, kepler_node_generation);
         *out = crate::modeset_ffi::NvRsModesetVramAlloc {
             vram_offset: granted.offset,
             bar1_phys: out_bar1_phys,
@@ -18421,7 +18586,7 @@ pub(crate) unsafe fn modeset_vram_alloc(
             token: nv_rs_core::rmapi::system::GpuTable::encode_modeset_vram_token(gpu_gen, handle),
             pte_kind,
             bar1_mappable: u8::from(is_bar1),
-            pad: [u8::from(zero_pending), 0, 0, 0, 0, 0],
+            pad,
         };
         0
     }
@@ -18506,6 +18671,7 @@ unsafe fn kernel_vram_alloc(
         for _ in 0..64 {
             let cand = next_handle.fetch_add(1, Ordering::Relaxed);
             if cand != 0
+                && !(client == MODESET_VRAM_CLIENT && cand == KEPLER_USERD_HANDLE)
                 && node
                     .classes
                     .memory
@@ -19337,6 +19503,12 @@ pub(crate) unsafe fn modeset_bar1_unmap(gpu_id: u32, cookie: u64) {
 pub(crate) unsafe fn query_object_gpu_id(client: u32, handle: u32) -> Option<u32> {
     let node = unsafe { live_rmapi_node_ref() }?;
     node.classes.find(client, handle).map(|e| e.gpu_id)
+}
+
+/// The single GPU `client` is bound to, when the live RM node knows one.
+pub(crate) unsafe fn client_sole_gpu_id(client: u32) -> Option<u32> {
+    let node = unsafe { live_rmapi_node_ref() }?;
+    node.client_sole_gpu(client)
 }
 
 /// Reserves `(client, handle)` of `class` under `parent` in the RM namespace for an object that
@@ -21723,12 +21895,13 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_attach_registers(
                 if fuse.sets_up_heads(display_known) {
                     #[cfg(all(not(test), not(nv_rs_edu_guest)))]
                     {
+                        let gpu_id = (&*node).gpus.gpu_id_of_minor(minor).unwrap_or(0);
                         let boot0 = (&*node)
                             .gpus
                             .gpu_id_of_minor(minor)
                             .and_then(|id| (&mut *node).gpus.facts_mut(id))
                             .map_or(0, |f| f.boot0);
-                        crate::modeset_ffi::configure_live_display(boot0, words[1]);
+                        crate::modeset_ffi::configure_live_display(gpu_id, boot0, words[1]);
                     }
                 }
                 0
