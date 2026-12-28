@@ -2363,7 +2363,8 @@ class TestLazyCtxDmaPrepareScanout(unittest.TestCase):
                 extract_function(source, "static void kms_release_sysmem_pages("),
                 extract_function(source, "static void kms_release_sysmem_dma("),
                 extract_function(source, "static void kms_retain_mem_entry("),
-                extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static bool kms_kepler_mem_may_retain("),
+                extract_function(source, "static bool kms_free_memory_entry("),
                 "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
                 extract_function(source, "static void kms_free_memory("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_import_memory_fd_ex("),
@@ -2444,6 +2445,7 @@ static inline void mutex_unlock(struct mutex *m) { m->locked--; }
 typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
+#define atomic_read(p) (*(p))
 #define init_waitqueue_head(wq) do { (void)(wq); } while (0)
 #define wait_event(wq, cond) do { (void)(wq); if (!(cond)) abort(); } while (0)
 
@@ -2540,6 +2542,7 @@ struct nv_rs_kms_mem_entry {
     u32 quarantine_h_client;
     bool vram_retained;
     u32 retained_gpu;
+    int kep_hw_ref;
 };
 static int nv_rs_kms_disowned_lock;
 static int nv_rs_kms_quarantined_lock;

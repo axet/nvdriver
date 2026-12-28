@@ -80,7 +80,8 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
                 extract_function(source, "static bool kms_release_entry_rm_handles("),
                 extract_function(source, "static void kms_retain_mem_entry("),
                 extract_function(source, "static void kms_release_retained_mem_list("),
-                extract_function(source, "static void kms_free_memory_entry("),
+                extract_function(source, "static bool kms_kepler_mem_may_retain("),
+                extract_function(source, "static bool kms_free_memory_entry("),
                 extract_function(source, "static bool kms_bind_fb_ctxdma("),
                 extract_function(source, "static struct nv_rs_kms_memory *kms_alloc_memory("),
                 "static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }",
@@ -149,6 +150,7 @@ static inline void init_waitqueue_head(int *q) { (void)q; }
 typedef struct { int dummy; } spinlock_t;
 #define spin_lock_irqsave(l, f) do { (void)(l); (f) = 0; } while (0)
 #define spin_unlock_irqrestore(l, f) do { (void)(l); (void)(f); } while (0)
+#define atomic_read(p) (*(p))
 
 struct list_head { struct list_head *next, *prev; };
 static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = h; }
@@ -229,6 +231,7 @@ struct nv_rs_kms_mem_entry {
     u32 quarantine_h_client;
     bool vram_retained;
     u32 retained_gpu;
+    int kep_hw_ref;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
 static spinlock_t nv_rs_kms_quarantined_lock;
@@ -674,12 +677,15 @@ int run_tests(void) {
     mock_fail_ctx_bind = false;
     mock_fail_rm_alloc = false;
 
-    /* 10. A 0x0040 object has no such memory of its own: a refused free leaves nothing on the list. */
+    /* 10. A 0x0040 object has no VRAM token of its own; a refused RM free keeps
+     *     the entry on the retained list until the client free is confirmed. */
     mem = kms_alloc_memory(&dev, size_1440p, 0, 0, 0);
     if (!mem || mem->vram_token != 0ULL) return 48;
     mock_rm_free_mem_rc = 0x40U;
     kms_free_memory(&dev, mem);
     mock_rm_free_mem_rc = 0U;
+    if (list_empty(&dev.retained_mem_list)) return 49;
+    kms_release_retained_mem_list(&dev.retained_mem_list, dev.gpu_id);
     if (!list_empty(&dev.retained_mem_list)) return 49;
 
     /* 11. Requesting compressible=1 must report compressible=0 on all 3 uncompressed paths:

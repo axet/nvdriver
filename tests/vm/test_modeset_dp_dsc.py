@@ -2451,6 +2451,13 @@ def close_dependencies(source):
 #define detach_pushbuf true
 #define atomic_read(p) (*(p))
 #define atomic64_read(p) (*(p))
+static int kms_kepler_quarantine_process(u32 gpu_id) { (void)gpu_id; return 0; }
+static bool kms_kepler_mem_may_retain(struct nv_rs_kms_device *dev,
+                                      struct nv_rs_kms_mem_entry *entry) {
+    return dev && dev->caps.disp_class == 0x9170U &&
+           !dev->kep_quiesce_confirmed &&
+           atomic_read(&entry->kep_hw_ref) != 0;
+}
 #define nv_rs_irq_stats_dump() ((void)0)
 #define nv_rs_modeset_dma_park(...) abort()
 #define nv_rs_modeset_gsp_detach_pushbuf(...) (abort(), 0U)
@@ -3087,12 +3094,14 @@ struct nv_rs_kms_mem_entry {{
     struct nv_rs_kms_memory mem;
     bool vram_retained;
     u32 retained_gpu;
+    int kep_hw_ref;
 }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool kep_unquiesced;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -3204,8 +3213,9 @@ static void cancel_work_sync(int *w) {{ (void)w; }}
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{
     (void)d; (void)f; (void)h; (void)a;
 }}
-static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
+static bool kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d; (void)e;
+    return true;
 }}
 static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{
     (void)d; (void)e;
@@ -3864,12 +3874,14 @@ struct nv_rs_kms_mem_entry {{
     struct nv_rs_kms_memory mem;
     bool vram_retained;
     u32 retained_gpu;
+    int kep_hw_ref;
 }};
 struct nv_rs_modeset_dma_buf {{ void *cpu_va; void *os_handle; }};
 struct nv_rs_kms_retained_session {{
     struct list_head link;
     struct list_head retiring_link;
     bool retiring;
+    bool kep_unquiesced;
     u64 seq;
     u32 gpu_id;
     u32 h_client;
@@ -4010,7 +4022,7 @@ static void cancel_work_sync(int *w) {{ (void)w; }}
 #define kms_virtual_timer_fini(hs) ((void)(hs))
 static void kms_cancel_vblank_waiters(struct nv_rs_kms_device *d, void *f, u32 h, bool a) {{ (void)d;(void)f;(void)h;(void)a; }}
 static bool kms_bar1_quiesce_active_locked(u32 gpu_id) {{ (void)gpu_id; return false; }}
-static void kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
+static bool kms_free_memory_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; return true; }}
 static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {{ (void)d;(void)e; }}
 static void kms_kepler_retained_mem_process(u32 gpu_id) {{ (void)gpu_id; }}
 static void nv_rs_modeset_dma_free(struct nv_rs_modeset_dma_buf *b) {{

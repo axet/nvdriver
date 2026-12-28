@@ -125,12 +125,21 @@ static LIST_HEAD(nv_rs_kep_retained_mem_list);
 static struct mutex nv_rs_kep_retained_mem_lock;
 static struct mutex nv_rs_kms_lock;
 static unsigned int free_memory_calls;
-static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
+static bool test_kepler_may_retain;
+static bool kms_kepler_mem_may_retain(struct nv_rs_kms_device *dev,
+				      struct nv_rs_kms_mem_entry *entry)
+{
+    (void)dev;
+    (void)entry;
+    return test_kepler_may_retain;
+}
+static bool kms_free_memory_entry(struct nv_rs_kms_device *dev,
 				  struct nv_rs_kms_mem_entry *entry)
 {
     (void)dev;
     (void)entry;
     free_memory_calls++;
+    return true;
 }
 
 __include_retain__
@@ -139,8 +148,11 @@ __include_process__
 static void close_mem_list(struct nv_rs_kms_device *dev, bool kep_quiesced)
 {
     struct nv_rs_kms_mem_entry *entry, *tmp;
+    bool mem_freed = true;
 
+    test_kepler_may_retain = !kep_quiesced;
 __close_loop__
+    (void)mem_freed;
 }
 
 static struct nv_rs_kms_device dev_a = { .gpu_id = 1 };
@@ -187,6 +199,13 @@ int main(void)
     assert(vram_free_calls == 2 && destroy_calls == 2);
     kms_kepler_retained_mem_process(2);
     assert(vram_free_calls == 3 && destroy_calls == 3);
+    assert(list_empty(&nv_rs_kep_retained_mem_list));
+
+    /* A retained RM-owned surface has no VRAM token: once quiescence is
+     * confirmed the entry is released without a token hand-back. */
+    make(1, 0);
+    kms_kepler_retained_mem_process(1);
+    assert(vram_free_calls == 3 && destroy_calls == 4);
     assert(list_empty(&nv_rs_kep_retained_mem_list));
 
     /* The final-close list transfer must leave the node reinitialized before
@@ -248,9 +267,11 @@ class TestB1QuiesceRetention(unittest.TestCase):
         self.assertRegex(modeset, r"static bool kms_kepler_b1_quiesce\(")
         self.assertIn("kep_quiesce_confirmed", modeset)
         self.assertIn("kms_retain_vidmem_entry(dev, entry)", modeset)
-        self.assertIn("if (entry->vram_retained)\n\t\treturn;", modeset)
+        self.assertIn("if (entry->vram_retained)\n\t\treturn true;", modeset)
         self.assertRegex(modeset, r"static int kms_close_device\(")
-        self.assertRegex(modeset, r"return kep_quiesced \? 0 : -EBUSY;")
+        self.assertRegex(
+            modeset, r"return \(kep_quiesced && mem_freed\) \? 0 : -EBUSY;"
+        )
         self.assertRegex(abi, r"int \(\*close_device\)\(struct nv_rs_kms_device \*dev\);")
         self.assertIn("NV_RS_KMS_ABI_VERSION      8U", abi)
         self.assertRegex(drm, r"close_rc = nv_kms\.close_device\(kms\);")
