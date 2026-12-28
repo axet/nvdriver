@@ -1538,7 +1538,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             let ptr = quad(params, 8);
             // R580 copies a short table before the converter checks its exact size.
             let max = match crate::rmapi::abi::current() {
-                crate::rmapi::abi::Abi::R580 => crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32,
+                crate::rmapi::abi::Abi::R470 | crate::rmapi::abi::Abi::R580 => {
+                    crate::rmapi::gpu::MSENC_CAPS_TBL_SIZE as u32
+                }
                 crate::rmapi::abi::Abi::Gmc => 64,
             };
             return (len != 0 && len <= max && ptr != 0).then_some(Nested {
