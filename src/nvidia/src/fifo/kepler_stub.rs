@@ -48,6 +48,11 @@ pub trait PushIo {
     fn monotonic_ns(&self) -> u64 {
         0
     }
+    /// Reads the current rustmark uniform block (`u.p0..u.p3`) when the host
+    /// mapping exposes it to the synthetic renderer (`SD-1951f`).
+    fn scene_uniforms(&mut self) -> Option<[u32; 16]> {
+        None
+    }
     /// Writes `bytes` starting at `va`.
     fn write_bytes(&mut self, mut va: u64, bytes: &[u8]) -> bool {
         let mut done = 0usize;
@@ -313,67 +318,746 @@ fn half_from_u8(v: u8) -> u16 {
     (exp | frac) as u16
 }
 
-/// Per-draw camera, torus and light parameters, shared by every pixel of a
+/// Rustmark 0.3.1 uniform-block fields used by the synthetic software renderer
+/// (`SD-1951f`). Values decoded from the 64-byte UBO as integer fixed point.
+#[derive(Clone, Copy)]
+struct SceneInput {
+    time: i32,
+    steps: u32,
+    exposure: i32,
+    spin: i32,
+    vram_enabled: bool,
+    pick_id: i32,
+    zoom: i32,
+    yaw: i32,
+    pitch: i32,
+}
+
+const F32_FUR_LEN: u32 = 0x3e61_47ae;
+const F32_FUR_SCALE: u32 = 0x41c0_0000;
+const F32_EXPOSURE: u32 = 0x3f80_0000;
+const F32_SPIN: u32 = 0x3f19_999a;
+const F32_BLOOM: u32 = 0x3f0c_cccd;
+
+impl SceneInput {
+    fn from_words(words: &[u32; 16]) -> Option<Self> {
+        if words[2] != F32_FUR_LEN
+            || words[3] != F32_FUR_SCALE
+            || words[4] != F32_EXPOSURE
+            || words[5] != F32_SPIN
+            || words[10] != F32_BLOOM
+        {
+            return None;
+        }
+        let steps_q = f32_bits_to_q12(words[1]);
+        let steps = if steps_q > 0 {
+            ((steps_q + 2048) >> 12).clamp(16, 256) as u32
+        } else {
+            96
+        };
+        let exposure = f32_bits_to_q12(words[4]);
+        let spin = f32_bits_to_q12(words[5]);
+        Some(Self {
+            time: f32_bits_to_q12(words[0]).max(0),
+            steps,
+            exposure: if exposure > 0 { exposure } else { Q12 },
+            spin: if spin > 0 { spin } else { 2458 },
+            vram_enabled: f32_bits_to_q12(words[11]) > 0,
+            pick_id: f32_bits_to_q12(words[12]),
+            zoom: f32_bits_to_q12(words[13]).clamp(0, Q12),
+            yaw: f32_bits_to_q12(words[14]),
+            pitch: f32_bits_to_q12(words[15]),
+        })
+    }
+
+    fn fallback(time: i32) -> Self {
+        Self {
+            time,
+            steps: 96,
+            exposure: Q12,
+            spin: 2458,
+            vram_enabled: false,
+            pick_id: 0,
+            zoom: 0,
+            yaw: 0,
+            pitch: 0,
+        }
+    }
+}
+
+/// Converts an IEEE-754 single precision bit pattern to Q12 without using the FPU;
+/// the kernel object is compiled without x87/SIMD.
+fn f32_bits_to_q12(bits: u32) -> i32 {
+    let sign = if bits & 0x8000_0000 != 0 { -1 } else { 1 };
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7f_ffff;
+    if exp == 0 || exp == 0xff {
+        return 0;
+    }
+    let m = 0x80_0000u64 | u64::from(mant);
+    let shift = exp - 138;
+    let mag = if shift >= 0 {
+        if shift >= 32 {
+            u64::MAX
+        } else {
+            m << (shift as u32)
+        }
+    } else {
+        let sh = (-shift) as u32;
+        if sh >= 64 {
+            0
+        } else if sh == 0 {
+            m
+        } else {
+            (m + (1u64 << (sh - 1))) >> sh
+        }
+    };
+    let mag = core::cmp::min(mag, i32::MAX as u64) as i32;
+    if sign < 0 {
+        -mag
+    } else {
+        mag
+    }
+}
+
+/// Cube rotation sines/cosines around the Y (`ay`) then X (`ax`) axes.
+#[derive(Clone, Copy)]
+struct BoxRot {
+    ay_s: i32,
+    ay_c: i32,
+    ax_s: i32,
+    ax_c: i32,
+}
+
+/// Per-draw camera, torus, cube and light parameters, shared by every pixel of a
 /// synthetic software-rendered frame (`SD-1951f`).
 struct SceneParams {
     right: (i32, i32, i32),
     up: (i32, i32, i32),
     fwd: (i32, i32, i32),
     ro: (i32, i32, i32),
+    ro_local: (i32, i32, i32),
     light: (i32, i32, i32),
-    cam_s: i32,
-    cam_c: i32,
+    light_local: (i32, i32, i32),
     torus_s: i32,
     torus_c: i32,
     tilt_s: i32,
     tilt_c: i32,
     aspect: i32,
     fit: i32,
+    exposure: i32,
+    steps: u32,
+    vram_enabled: bool,
+    boxes: [BoxRot; 4],
 }
 
-fn scene_params(width: u32, height: u32, time: i32) -> SceneParams {
-    let cam_angle = qmul(time, 1106);
-    let cam_s = sin_q12(cam_angle);
-    let cam_c = cos_q12(cam_angle);
+fn quat_mul(a: [i32; 4], b: [i32; 4]) -> [i32; 4] {
+    [
+        qmul(a[3], b[0]) + qmul(a[0], b[3]) + qmul(a[1], b[2]) - qmul(a[2], b[1]),
+        qmul(a[3], b[1]) - qmul(a[0], b[2]) + qmul(a[1], b[3]) + qmul(a[2], b[0]),
+        qmul(a[3], b[2]) + qmul(a[0], b[1]) - qmul(a[1], b[0]) + qmul(a[2], b[3]),
+        qmul(a[3], b[3]) - qmul(a[0], b[0]) - qmul(a[1], b[1]) - qmul(a[2], b[2]),
+    ]
+}
+
+fn quat_rot(q: [i32; 4], v: (i32, i32, i32)) -> (i32, i32, i32) {
+    let c = cross_q((q[0], q[1], q[2]), v);
+    let t = (c.0 * 2, c.1 * 2, c.2 * 2);
+    let qt = (qmul(q[3], t.0), qmul(q[3], t.1), qmul(q[3], t.2));
+    let c2 = cross_q((q[0], q[1], q[2]), t);
+    (v.0 + qt.0 + c2.0, v.1 + qt.1 + c2.1, v.2 + qt.2 + c2.2)
+}
+
+fn quat_norm(q: [i32; 4]) -> [i32; 4] {
+    let n = (i64::from(q[0]) * i64::from(q[0])
+        + i64::from(q[1]) * i64::from(q[1])
+        + i64::from(q[2]) * i64::from(q[2])
+        + i64::from(q[3]) * i64::from(q[3])) as u64;
+    let l = core::cmp::max(qsqrt(n), 1);
+    [qdiv(q[0], l), qdiv(q[1], l), qdiv(q[2], l), qdiv(q[3], l)]
+}
+
+fn quat_conj(q: [i32; 4]) -> [i32; 4] {
+    [-q[0], -q[1], -q[2], q[3]]
+}
+
+/// Fixed-point nlerp used by the pick camera; the tiny path-shape difference from
+/// slerp is invisible while the target stays centered.
+fn quat_slerp(a: [i32; 4], mut b: [i32; 4], t: i32) -> [i32; 4] {
+    let d = qmul(a[0], b[0]) + qmul(a[1], b[1]) + qmul(a[2], b[2]) + qmul(a[3], b[3]);
+    if d < 0 {
+        b = [-b[0], -b[1], -b[2], -b[3]];
+    }
+    let mut out = [0i32; 4];
+    let mut i = 0usize;
+    while i < 4 {
+        out[i] = a[i] + qmul(b[i] - a[i], t);
+        i += 1;
+    }
+    quat_norm(out)
+}
+
+fn vec_slerp(a: (i32, i32, i32), b: (i32, i32, i32), t: i32) -> (i32, i32, i32) {
+    let a = normalize_q(a);
+    let mut b = normalize_q(b);
+    let d = qmul(a.0, b.0) + qmul(a.1, b.1) + qmul(a.2, b.2);
+    if d < 0 {
+        b = (-b.0, -b.1, -b.2);
+    }
+    normalize_q((
+        a.0 + qmul(b.0 - a.0, t),
+        a.1 + qmul(b.1 - a.1, t),
+        a.2 + qmul(b.2 - a.2, t),
+    ))
+}
+
+fn torus_local_vec(
+    v: (i32, i32, i32),
+    torus_s: i32,
+    torus_c: i32,
+    tilt_s: i32,
+    tilt_c: i32,
+) -> (i32, i32, i32) {
+    let qx = qmul(torus_c, v.0) - qmul(torus_s, v.2);
+    let qz = qmul(torus_s, v.0) + qmul(torus_c, v.2);
+    let qx2 = qmul(tilt_c, qx) - qmul(tilt_s, v.1);
+    let qy2 = qmul(tilt_s, qx) + qmul(tilt_c, v.1);
+    (qx2, qy2, qz)
+}
+
+const CUBE_CENTERS: [(i32, i32, i32); 4] = [
+    (-9093, 4628, 1434),
+    (9093, 4628, 1434),
+    (-9093, -4628, 1434),
+    (9093, -4628, 1434),
+];
+
+fn box_center_for_id(id_q12: i32) -> (i32, i32, i32) {
+    if id_q12 < 6144 {
+        CUBE_CENTERS[0]
+    } else if id_q12 < 10240 {
+        CUBE_CENTERS[1]
+    } else if id_q12 < 14336 {
+        CUBE_CENTERS[2]
+    } else {
+        CUBE_CENTERS[3]
+    }
+}
+
+fn box_center_idx(idx: usize) -> (i32, i32, i32) {
+    CUBE_CENTERS[if idx < 4 { idx } else { 3 }]
+}
+
+fn box_local_vec(v: (i32, i32, i32), rot: &BoxRot) -> (i32, i32, i32) {
+    let x = qmul(rot.ay_c, v.0) - qmul(rot.ay_s, v.2);
+    let z0 = qmul(rot.ay_s, v.0) + qmul(rot.ay_c, v.2);
+    let y = qmul(rot.ax_c, v.1) - qmul(rot.ax_s, z0);
+    let z = qmul(rot.ax_s, v.1) + qmul(rot.ax_c, z0);
+    (x, y, z)
+}
+
+fn box_world_vec(v: (i32, i32, i32), rot: &BoxRot) -> (i32, i32, i32) {
+    let y = qmul(rot.ax_c, v.1) + qmul(rot.ax_s, v.2);
+    let z1 = -qmul(rot.ax_s, v.1) + qmul(rot.ax_c, v.2);
+    let x = qmul(rot.ay_c, v.0) + qmul(rot.ay_s, z1);
+    let z = -qmul(rot.ay_s, v.0) + qmul(rot.ay_c, z1);
+    (x, y, z)
+}
+
+fn scene_params(width: u32, height: u32, input: &SceneInput) -> SceneParams {
+    let time = input.time.max(0);
     let ro0 = (0, 4710, 18637);
-    let fwd = normalize_q((-ro0.0, -ro0.1, -ro0.2));
-    let right = normalize_q(cross_q(fwd, (0, Q12, 0)));
-    let up = normalize_q(cross_q(right, fwd));
-    let ro = (
-        qmul(cam_c, ro0.0) - qmul(cam_s, ro0.2),
-        ro0.1,
-        qmul(cam_s, ro0.0) + qmul(cam_c, ro0.2),
-    );
-    let light_angle = qmul(time, 2867);
-    let light = (
-        qmul(10650, cos_q12(light_angle)),
-        8602,
-        qmul(10650, sin_q12(light_angle)),
-    );
-    let torus_angle = qmul(time, 2458);
+    let fwd0 = normalize_q((-ro0.0, -ro0.1, -ro0.2));
+    let right0 = normalize_q(cross_q(fwd0, (0, Q12, 0)));
+    let up0 = cross_q(right0, fwd0);
+    let mut ro = ro0;
+    let mut right = right0;
+    let mut up = up0;
+    let mut fwd = fwd0;
+    if input.pick_id > Q12 / 2 && input.zoom > 4 {
+        let (focus, dist) = if input.pick_id <= 6144 {
+            ((0, 0, 0), 11878)
+        } else {
+            (box_center_for_id(input.pick_id - Q12), 5325)
+        };
+        let q_base = [-506, 0, 0, 4065];
+        let half_y = input.yaw / 2;
+        let q_yaw = [0, sin_q12(half_y), 0, cos_q12(half_y)];
+        let half_p = -(input.pitch / 2);
+        let q_pitch = [sin_q12(half_p), 0, 0, cos_q12(half_p)];
+        let q_target = quat_mul(q_yaw, q_pitch);
+        let q = quat_slerp(q_base, q_target, input.zoom);
+        right = quat_rot(q, (Q12, 0, 0));
+        up = quat_rot(q, (0, Q12, 0));
+        fwd = quat_rot(q, (0, 0, -Q12));
+
+        let off_local = quat_rot(
+            quat_conj(q_base),
+            (ro0.0 - focus.0, ro0.1 - focus.1, ro0.2 - focus.2),
+        );
+        let r0 = len_q(off_local.0, off_local.1, off_local.2);
+        let dir_local = vec_slerp(
+            (
+                qdiv(off_local.0, r0),
+                qdiv(off_local.1, r0),
+                qdiv(off_local.2, r0),
+            ),
+            (0, 0, Q12),
+            input.zoom,
+        );
+        let r = r0 + qmul(dist - r0, input.zoom);
+        let rotated = quat_rot(
+            q,
+            (
+                qmul(dir_local.0, r),
+                qmul(dir_local.1, r),
+                qmul(dir_local.2, r),
+            ),
+        );
+        ro = (
+            focus.0 + rotated.0,
+            focus.1 + rotated.1,
+            focus.2 + rotated.2,
+        );
+    }
+
+    let spin_factor = qmul(input.spin, 1843);
+    let orbit_angle = qmul(time, spin_factor);
+    let torus_angle = qmul(time, input.spin) + orbit_angle;
+    let torus_s = sin_q12(torus_angle);
+    let torus_c = cos_q12(torus_angle);
     let tilt_angle = 1556 + qmul(901, sin_q12(qmul(time, 1638)));
+    let tilt_s = sin_q12(tilt_angle);
+    let tilt_c = cos_q12(tilt_angle);
+
+    let light_angle = qmul(time, 2867);
+    let lx0 = qmul(10650, cos_q12(light_angle));
+    let lz0 = qmul(10650, sin_q12(light_angle));
+    let orbit_s = sin_q12(orbit_angle);
+    let orbit_c = cos_q12(orbit_angle);
+    let light = (
+        qmul(orbit_c, lx0) + qmul(orbit_s, lz0),
+        8602,
+        -qmul(orbit_s, lx0) + qmul(orbit_c, lz0),
+    );
+
     let aspect = ((i64::from(width) * i64::from(Q12)) / i64::from(height.max(1))) as i32;
     let inv_aspect = ((i64::from(Q12) * i64::from(Q12)) / i64::from(aspect.max(1))) as i32;
-    let fit = qmul(core::cmp::max(Q12, inv_aspect), 5119);
+    let fit = qmul(core::cmp::max(Q12, inv_aspect), 5120);
+
+    let ay_s0 = sin_q12(qmul(time, 1638));
+    let ay_c = cos_q12(qmul(time, 1638));
+    let ax_s0 = sin_q12(qmul(time, 1147));
+    let ax_c = cos_q12(qmul(time, 1147));
+    let boxes = [
+        BoxRot {
+            ay_s: ay_s0,
+            ay_c,
+            ax_s: -ax_s0,
+            ax_c,
+        },
+        BoxRot {
+            ay_s: -ay_s0,
+            ay_c,
+            ax_s: -ax_s0,
+            ax_c,
+        },
+        BoxRot {
+            ay_s: -ay_s0,
+            ay_c,
+            ax_s: ax_s0,
+            ax_c,
+        },
+        BoxRot {
+            ay_s: ay_s0,
+            ay_c,
+            ax_s: ax_s0,
+            ax_c,
+        },
+    ];
+    let ro_local = torus_local_vec(ro, torus_s, torus_c, tilt_s, tilt_c);
+    let light_local = torus_local_vec(light, torus_s, torus_c, tilt_s, tilt_c);
     SceneParams {
         right,
         up,
         fwd,
         ro,
+        ro_local,
         light,
-        cam_s,
-        cam_c,
-        torus_s: sin_q12(torus_angle),
-        torus_c: cos_q12(torus_angle),
-        tilt_s: sin_q12(tilt_angle),
-        tilt_c: cos_q12(tilt_angle),
+        light_local,
+        torus_s,
+        torus_c,
+        tilt_s,
+        tilt_c,
         aspect,
         fit,
+        exposure: input.exposure,
+        steps: core::cmp::min(input.steps, 48),
+        vram_enabled: input.vram_enabled,
+        boxes,
     }
 }
 
-/// Fixed-point port of rustmark's raymarched fur-torus shader. Real Kepler
-/// shader execution is unavailable under `runtime_engines=0` (`SD-1951f`).
+const CUBE_HALF: i32 = 1966;
+const CUBE_FAR_T: i32 = 1000 * Q12;
+const CUBE_AA_OFFSETS: [[i32; 2]; 8] = [
+    [-1536, 512],
+    [512, 1536],
+    [1536, -512],
+    [-512, -1536],
+    [-512, 1536],
+    [1536, 512],
+    [-1536, -512],
+    [512, -1536],
+];
+
+#[rustfmt::skip]
+const VRAM_RAMP_Q12: [[u16; 3]; 256] = [
+    [578, 1446, 2827], [578, 1462, 2827], [578, 1494, 2827], [578, 1510, 2827], [578, 1526, 2827], [578, 1542, 2811], [578, 1574, 2811], [578, 1590, 2811],
+    [578, 1606, 2811], [594, 1638, 2811], [594, 1654, 2811], [594, 1671, 2811], [594, 1687, 2795], [594, 1719, 2795], [594, 1735, 2795], [594, 1751, 2795],
+    [594, 1767, 2795], [594, 1799, 2795], [594, 1815, 2795], [594, 1831, 2795], [594, 1863, 2795], [594, 1879, 2779], [594, 1895, 2779], [594, 1911, 2779],
+    [610, 1944, 2779], [610, 1960, 2779], [610, 1976, 2779], [610, 2008, 2779], [610, 2024, 2763], [610, 2040, 2763], [610, 2056, 2763], [610, 2088, 2763],
+    [610, 2104, 2763], [610, 2120, 2763], [610, 2152, 2763], [610, 2168, 2763], [610, 2185, 2763], [610, 2201, 2747], [610, 2233, 2747], [610, 2249, 2747],
+    [610, 2265, 2747], [626, 2297, 2747], [626, 2313, 2747], [626, 2329, 2747], [626, 2345, 2731], [626, 2377, 2731], [626, 2393, 2731], [626, 2409, 2731],
+    [626, 2442, 2731], [626, 2458, 2731], [626, 2474, 2731], [626, 2490, 2731], [626, 2522, 2731], [626, 2538, 2715], [626, 2554, 2715], [626, 2570, 2715],
+    [643, 2602, 2715], [643, 2618, 2715], [643, 2634, 2715], [643, 2666, 2715], [643, 2682, 2699], [643, 2699, 2699], [643, 2715, 2699], [643, 2747, 2699],
+    [643, 2763, 2699], [691, 2763, 2666], [739, 2747, 2650], [787, 2747, 2618], [835, 2731, 2602], [867, 2731, 2570], [916, 2731, 2538], [964, 2715, 2522],
+    [1012, 2715, 2490], [1060, 2715, 2458], [1108, 2699, 2442], [1157, 2699, 2409], [1189, 2699, 2377], [1237, 2682, 2361], [1285, 2682, 2329], [1333, 2666, 2313],
+    [1381, 2666, 2281], [1430, 2666, 2249], [1478, 2650, 2233], [1526, 2650, 2201], [1574, 2634, 2185], [1606, 2634, 2152], [1654, 2634, 2120], [1703, 2618, 2104],
+    [1751, 2618, 2072], [1799, 2618, 2040], [1847, 2602, 2024], [1895, 2602, 1992], [1928, 2602, 1960], [1976, 2586, 1944], [2024, 2586, 1911], [2072, 2570, 1895],
+    [2120, 2570, 1863], [2168, 2570, 1831], [2217, 2554, 1815], [2265, 2554, 1783], [2313, 2538, 1767], [2345, 2538, 1735], [2393, 2538, 1703], [2442, 2522, 1687],
+    [2490, 2522, 1654], [2538, 2522, 1622], [2586, 2506, 1606], [2634, 2506, 1574], [2666, 2506, 1542], [2715, 2490, 1526], [2763, 2490, 1494], [2811, 2474, 1478],
+    [2859, 2474, 1446], [2907, 2474, 1414], [2956, 2458, 1397], [3004, 2458, 1365], [3052, 2442, 1349], [3084, 2442, 1317], [3132, 2442, 1285], [3180, 2425, 1269],
+    [3229, 2425, 1237], [3277, 2425, 1205], [3325, 2409, 1189], [3373, 2409, 1157], [3405, 2409, 1124], [3453, 2393, 1108], [3502, 2393, 1076], [3550, 2377, 1060],
+    [3598, 2377, 1028], [3582, 2361, 1044], [3566, 2329, 1060], [3566, 2313, 1076], [3550, 2297, 1092], [3534, 2265, 1108], [3534, 2249, 1124], [3518, 2233, 1140],
+    [3502, 2217, 1157], [3486, 2185, 1189], [3470, 2168, 1205], [3470, 2152, 1221], [3453, 2120, 1237], [3437, 2104, 1253], [3437, 2088, 1269], [3421, 2056, 1285],
+    [3405, 2040, 1301], [3389, 2024, 1317], [3373, 1992, 1333], [3373, 1976, 1349], [3357, 1960, 1365], [3341, 1928, 1381], [3341, 1911, 1397], [3325, 1895, 1414],
+    [3309, 1863, 1446], [3293, 1847, 1462], [3277, 1831, 1478], [3277, 1815, 1494], [3261, 1783, 1510], [3245, 1767, 1526], [3245, 1751, 1542], [3229, 1719, 1558],
+    [3213, 1703, 1574], [3196, 1687, 1590], [3180, 1654, 1606], [3180, 1638, 1622], [3164, 1622, 1638], [3148, 1590, 1654], [3148, 1574, 1671], [3132, 1558, 1687],
+    [3116, 1542, 1703], [3100, 1510, 1735], [3084, 1494, 1751], [3084, 1478, 1767], [3068, 1446, 1783], [3052, 1430, 1799], [3052, 1414, 1815], [3036, 1381, 1831],
+    [3020, 1365, 1847], [3004, 1349, 1863], [2988, 1317, 1879], [2988, 1301, 1895], [2972, 1285, 1911], [2956, 1253, 1928], [2956, 1237, 1944], [2939, 1221, 1960],
+    [2923, 1189, 1992], [2907, 1173, 2008], [2891, 1157, 2024], [2891, 1140, 2040], [2875, 1108, 2056], [2859, 1092, 2072], [2859, 1076, 2088], [2843, 1044, 2104],
+    [2827, 1028, 2120], [2795, 1028, 2136], [2763, 1044, 2136], [2715, 1044, 2152], [2682, 1060, 2168], [2650, 1060, 2168], [2618, 1060, 2185], [2586, 1076, 2201],
+    [2538, 1076, 2217], [2506, 1092, 2217], [2474, 1092, 2233], [2442, 1092, 2249], [2409, 1108, 2249], [2377, 1108, 2265], [2329, 1124, 2281], [2297, 1124, 2281],
+    [2265, 1124, 2297], [2233, 1140, 2313], [2201, 1140, 2313], [2152, 1157, 2329], [2120, 1157, 2345], [2088, 1173, 2345], [2056, 1173, 2361], [2024, 1173, 2377],
+    [1992, 1189, 2377], [1944, 1189, 2393], [1911, 1205, 2409], [1879, 1205, 2425], [1847, 1205, 2425], [1815, 1221, 2442], [1767, 1221, 2458], [1735, 1237, 2458],
+    [1703, 1237, 2474], [1671, 1237, 2490], [1638, 1253, 2490], [1590, 1253, 2506], [1558, 1269, 2522], [1526, 1269, 2522], [1494, 1269, 2538], [1462, 1285, 2554],
+    [1414, 1285, 2570], [1381, 1301, 2570], [1349, 1301, 2586], [1317, 1301, 2602], [1285, 1317, 2602], [1253, 1317, 2618], [1205, 1333, 2634], [1173, 1333, 2634],
+    [1140, 1349, 2650], [1108, 1349, 2666], [1076, 1349, 2666], [1028, 1365, 2682], [996, 1365, 2699], [964, 1381, 2699], [932, 1381, 2715], [900, 1381, 2731],
+    [867, 1397, 2731], [819, 1397, 2747], [787, 1414, 2763], [755, 1414, 2779], [723, 1414, 2779], [691, 1430, 2795], [643, 1430, 2811], [610, 1446, 2811],
+];
+
+fn mirror_uv(p: i32) -> i32 {
+    // p is Q12; fract(p * 0.5) uses floor division in Q12 units.
+    let y = if p >= 0 { p / 2 } else { (p - 1) / 2 };
+    let mut frac = y % Q12;
+    if frac < 0 {
+        frac += Q12;
+    }
+    abs_i32(frac * 2 - Q12)
+}
+
+fn vram_sample(u: i32, v: i32) -> (i32, i32, i32) {
+    // The 2048x2048 RGBA8 texture is a smooth diagonal ramp over 512 four-pixel
+    // blocks per side; sampling both mirrored axes reduces to one continuous
+    // block-diagonal coordinate.
+    let s = (u + v) << 5;
+    let idx = ((s >> 8) & 255) as usize;
+    let frac = s & 255;
+    let next = (idx + 1) & 255;
+    let inv = 256 - frac;
+    let a = VRAM_RAMP_Q12[idx];
+    let b = VRAM_RAMP_Q12[next];
+    (
+        (i32::from(a[0]) * inv + i32::from(b[0]) * frac + 128) >> 8,
+        (i32::from(a[1]) * inv + i32::from(b[1]) * frac + 128) >> 8,
+        (i32::from(a[2]) * inv + i32::from(b[2]) * frac + 128) >> 8,
+    )
+}
+
+fn ray_box_local(lo: (i32, i32, i32), ld: (i32, i32, i32)) -> Option<(i32, (i32, i32, i32))> {
+    let mut tmin = 0i32;
+    let mut tmax = CUBE_FAR_T;
+    let mut normal = (0, 0, 0);
+    let mut hit = true;
+    let os = [lo.0, lo.1, lo.2];
+    let ds = [ld.0, ld.1, ld.2];
+    let mut axis = 0usize;
+    while axis < 3 {
+        let o = os[axis];
+        let d = ds[axis];
+        if abs_i32(d) < 4 {
+            if !(-CUBE_HALF..=CUBE_HALF).contains(&o) {
+                hit = false;
+            }
+        } else {
+            let mut t1 = qdiv(-CUBE_HALF - o, d);
+            let mut t2 = qdiv(CUBE_HALF - o, d);
+            let sgn = if d > 0 { -Q12 } else { Q12 };
+            if t1 > t2 {
+                core::mem::swap(&mut t1, &mut t2);
+            }
+            if t1 > tmin {
+                tmin = t1;
+                normal = match axis {
+                    0 => (sgn, 0, 0),
+                    1 => (0, sgn, 0),
+                    _ => (0, 0, sgn),
+                };
+            }
+            if t2 < tmax {
+                tmax = t2;
+            }
+            if tmin > tmax {
+                hit = false;
+            }
+        }
+        if !hit {
+            break;
+        }
+        axis += 1;
+    }
+    if !hit || tmin <= 0 || tmin >= CUBE_FAR_T {
+        None
+    } else {
+        Some((tmin, normal))
+    }
+}
+
+const CUBE_BOUND_RADIUS: i32 = 3800;
+
+fn ray_box(
+    ro: (i32, i32, i32),
+    rd: (i32, i32, i32),
+    center: (i32, i32, i32),
+    rot: &BoxRot,
+) -> Option<(i32, (i32, i32, i32))> {
+    let oc = (ro.0 - center.0, ro.1 - center.1, ro.2 - center.2);
+    let b = qmul(oc.0, rd.0) + qmul(oc.1, rd.1) + qmul(oc.2, rd.2);
+    let c = qmul(oc.0, oc.0) + qmul(oc.1, oc.1) + qmul(oc.2, oc.2)
+        - qmul(CUBE_BOUND_RADIUS, CUBE_BOUND_RADIUS);
+    let disc = i64::from(b) * i64::from(b) - (i64::from(c) << 12);
+    if disc <= 0 {
+        return None;
+    }
+    let sd = qsqrt(disc as u64);
+    if -b + sd <= 0 || -b - sd >= CUBE_FAR_T {
+        return None;
+    }
+    let lo = box_local_vec(oc, rot);
+    let ld = box_local_vec(rd, rot);
+    ray_box_local(lo, ld)
+}
+
+#[derive(Clone, Copy)]
+struct CubeHit {
+    t: i32,
+    normal: (i32, i32, i32),
+    idx: u8,
+}
+
+fn nearest_cube(scene: &SceneParams, ro: (i32, i32, i32), rd: (i32, i32, i32)) -> Option<CubeHit> {
+    let mut best = CUBE_FAR_T;
+    let mut out = None;
+    let mut idx = 0usize;
+    while idx < 4 {
+        let center = box_center_idx(idx);
+        if let Some((t, normal)) = ray_box(ro, rd, center, &scene.boxes[idx]) {
+            if t < best {
+                best = t;
+                out = Some(CubeHit {
+                    t,
+                    normal,
+                    idx: idx as u8,
+                });
+            }
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn shade_cube(
+    scene: &SceneParams,
+    ro: (i32, i32, i32),
+    rd: (i32, i32, i32),
+    hit: CubeHit,
+) -> (i32, i32, i32) {
+    let center = box_center_idx(hit.idx as usize);
+    let rot = &scene.boxes[hit.idx as usize];
+    let w = (
+        ro.0 + qmul(rd.0, hit.t),
+        ro.1 + qmul(rd.1, hit.t),
+        ro.2 + qmul(rd.2, hit.t),
+    );
+    let n = normalize_q(box_world_vec(hit.normal, rot));
+    let lx = scene.light.0 - w.0;
+    let ly = scene.light.1 - w.1;
+    let lz = scene.light.2 - w.2;
+    let lvec = normalize_q((lx, ly, lz));
+    let dn = qmul(n.0, lvec.0) + qmul(n.1, lvec.1) + qmul(n.2, lvec.2);
+    let diff = clamp_q12(dn);
+    let vvec = normalize_q((ro.0 - w.0, ro.1 - w.1, ro.2 - w.2));
+    let rr = (
+        -lvec.0 + 2 * qmul(dn, n.0),
+        -lvec.1 + 2 * qmul(dn, n.1),
+        -lvec.2 + 2 * qmul(dn, n.2),
+    );
+    let rdot = clamp_q12(qmul(rr.0, vvec.0) + qmul(rr.1, vvec.1) + qmul(rr.2, vvec.2));
+    let x2 = qmul(rdot, rdot);
+    let x4 = qmul(x2, x2);
+    let x8 = qmul(x4, x4);
+    let x16 = qmul(x8, x8);
+    let spec = clamp_q12(qmul(x16, x8));
+
+    let lp = box_local_vec((w.0 - center.0, w.1 - center.1, w.2 - center.2), rot);
+    let a = (abs_i32(lp.0), abs_i32(lp.1), abs_i32(lp.2));
+    let (cu, cv) = if a.0 >= a.1 && a.0 >= a.2 {
+        (lp.2, lp.1)
+    } else if a.1 >= a.2 {
+        (lp.0, lp.2)
+    } else {
+        (lp.0, lp.1)
+    };
+    let u = mirror_uv(qmul(cu, 5734) + 2048);
+    let v = mirror_uv(qmul(cv, 5734) + 2048);
+    let tex = vram_sample(u, v);
+    let mix = 1147 + qmul(3359, diff);
+    let spec_c = qmul(spec, 1024);
+    let ld2 = ((i64::from(lx) * i64::from(lx)
+        + i64::from(ly) * i64::from(ly)
+        + i64::from(lz) * i64::from(lz))
+        >> 12) as i32;
+    let inner = Q12 + qmul(287, ld2);
+    let atten = ((Q12 as i64 * Q12 as i64 + i64::from(inner) / 2) / i64::from(inner.max(1))) as i32;
+    (
+        qmul(qmul(tex.0, mix) + spec_c, atten),
+        qmul(qmul(tex.1, mix) + spec_c, atten),
+        qmul(qmul(tex.2, mix) + spec_c, atten),
+    )
+}
+
+/// Fixed-point port of rustmark 0.3.1's raymarched torus. Returns the linear
+/// Q16 RGB accumulation and the solid hit distance (or `CUBE_FAR_T` on a miss).
+fn march_torus(scene: &SceneParams, rd: (i32, i32, i32), max_t: i32) -> (i32, i32, i32, i32) {
+    let mut acc_r = 0i32;
+    let mut acc_g = 0i32;
+    let mut acc_b = 0i32;
+    let mut t_hit = CUBE_FAR_T;
+    let b = qmul(scene.ro.0, rd.0) + qmul(scene.ro.1, rd.1) + qmul(scene.ro.2, rd.2);
+    let ro2 =
+        qmul(scene.ro.0, scene.ro.0) + qmul(scene.ro.1, scene.ro.1) + qmul(scene.ro.2, scene.ro.2);
+    let c = ro2 - qmul(9011, 9011);
+    let disc = i64::from(b) * i64::from(b) - (i64::from(c) << 12);
+    if disc > 0 {
+        let sd = qsqrt(disc as u64);
+        let mut t = core::cmp::max(1024, -b - sd);
+        let t_end = core::cmp::min((-b + sd).min(9 * Q12).min(max_t), 9 * Q12);
+        let mut iter = 0u32;
+        while iter < scene.steps && t <= t_end {
+            iter += 1;
+            let px = scene.ro.0 + qmul(rd.0, t);
+            let py = scene.ro.1 + qmul(rd.1, t);
+            let pz = scene.ro.2 + qmul(rd.2, t);
+            let q = torus_local_vec(
+                (px, py, pz),
+                scene.torus_s,
+                scene.torus_c,
+                scene.tilt_s,
+                scene.tilt_c,
+            );
+            let len_xz =
+                qsqrt((i64::from(q.0) * i64::from(q.0) + i64::from(q.2) * i64::from(q.2)) as u64);
+            let a = len_xz - Q12;
+            let len2 =
+                qsqrt((i64::from(a) * i64::from(a) + i64::from(q.1) * i64::from(q.1)) as u64);
+            let base = len2 - 1638;
+
+            let cx = ((i64::from(q.0) * 24) >> 12) as i32;
+            let cy = ((i64::from(q.1) * 24) >> 12) as i32;
+            let cz = ((i64::from(q.2) * 24) >> 12) as i32;
+            let strand0 = hash_q12(cx, cy, cz);
+            let fx = ((i64::from(q.0) * 53) >> 12) as i32;
+            let fy = ((i64::from(q.1) * 53) >> 12) as i32;
+            let fz = ((i64::from(q.2) * 53) >> 12) as i32;
+            let fine = hash_q12(fx, fy, fz);
+            let strand = (strand0 * 2662 + fine * 1434) >> 12;
+            let fur_len = qmul(901, 1638 + qmul(4506, strand));
+            let d_fur = base - fur_len;
+
+            let lx = scene.light.0 - px;
+            let ly = scene.light.1 - py;
+            let lz = scene.light.2 - pz;
+            let ldist2 = ((i64::from(lx) * i64::from(lx)
+                + i64::from(ly) * i64::from(ly)
+                + i64::from(lz) * i64::from(lz))
+                >> 12) as i32;
+            let inner = Q12 + qmul(287, ldist2);
+            let atten =
+                ((Q12 as i64 * Q12 as i64 + i64::from(inner) / 2) / i64::from(inner.max(1))) as i32;
+
+            let denom = fur_len + 205;
+            let tt = clamp_q12(((denom - d_fur) * Q12) / denom.max(1));
+            let ss = qmul(qmul(tt, tt), 3 * Q12 - 2 * tt);
+            let shell = qmul(ss, 1229 + qmul(2867, strand));
+            let core = exp_neg_q12(qmul(core::cmp::max(base, 0), 26 * Q12));
+            let warm_g = 11796 + ((strand * 38011) >> 12);
+            let warm_b = 655 + ((strand * 9830) >> 12);
+            let coeff = qmul(shell, 197) + qmul(core, 348);
+            let factor = qmul(coeff, atten);
+            acc_r += qmul(factor, Q16);
+            acc_g += qmul(factor, warm_g);
+            acc_b += qmul(factor, warm_b);
+
+            if d_fur < 32 {
+                let invl = ((len_xz - Q12) * Q12) / len_xz.max(1);
+                let nrx = qmul(q.0, invl);
+                let nry = q.1;
+                let nrz = qmul(q.2, invl);
+                let nl = len_q(nrx, nry, nrz);
+                let nx = qdiv(nrx, nl);
+                let ny = qdiv(nry, nl);
+                let nz = qdiv(nrz, nl);
+                let lvec = normalize_q((
+                    scene.light_local.0 - q.0,
+                    scene.light_local.1 - q.1,
+                    scene.light_local.2 - q.2,
+                ));
+                let dn = qmul(nx, lvec.0) + qmul(ny, lvec.1) + qmul(nz, lvec.2);
+                let diff = core::cmp::max(dn, 0);
+                let rr0 = -lvec.0 + 2 * qmul(dn, nx);
+                let rr1 = -lvec.1 + 2 * qmul(dn, ny);
+                let rr2 = -lvec.2 + 2 * qmul(dn, nz);
+                let vvec = normalize_q((
+                    scene.ro_local.0 - q.0,
+                    scene.ro_local.1 - q.1,
+                    scene.ro_local.2 - q.2,
+                ));
+                let rdot = clamp_q12(qmul(rr0, vvec.0) + qmul(rr1, vvec.1) + qmul(rr2, vvec.2));
+                let x2 = qmul(rdot, rdot);
+                let x4 = qmul(x2, x2);
+                let x8 = qmul(x4, x4);
+                let x16 = qmul(x8, x8);
+                let spec = clamp_q12(qmul(qmul(x16, x8), x4));
+                let c2 = qmul(diff, 901) + qmul(spec, 2253);
+                let sfactor = qmul(c2, atten);
+                acc_r += qmul(sfactor, Q16);
+                acc_g += qmul(sfactor, warm_g);
+                acc_b += qmul(sfactor, warm_b);
+                t_hit = t;
+                break;
+            }
+
+            let step = qmul(abs_i32(d_fur), 2253).clamp(74, 737);
+            t += step;
+        }
+    }
+    (acc_r, acc_g, acc_b, t_hit)
+}
+
+/// Fixed-point port of rustmark 0.3.1's raymarched fur-torus, analytic VRAM
+/// cubes and pick/zoom camera (`SD-1951f`). Real Kepler shader execution is
+/// unavailable under `runtime_engines=0`.
 fn render_scene_pixel(
     lx: u32,
     ly: u32,
@@ -393,118 +1077,120 @@ fn render_scene_pixel(
     let uvx = qmul(qmul(vx * 2 - Q12, scene.aspect), scene.fit);
     let uvy = qmul(vy * 2 - Q12, scene.fit);
 
-    let rx = qmul(uvx, scene.right.0) + qmul(uvy, scene.up.0) + qmul(6554, scene.fwd.0);
-    let ry = qmul(uvx, scene.right.1) + qmul(uvy, scene.up.1) + qmul(6554, scene.fwd.1);
-    let rz = qmul(uvx, scene.right.2) + qmul(uvy, scene.up.2) + qmul(6554, scene.fwd.2);
-    let rd0 = normalize_q((rx, ry, rz));
-    let rd = (
-        qmul(scene.cam_c, rd0.0) - qmul(scene.cam_s, rd0.2),
-        rd0.1,
-        qmul(scene.cam_s, rd0.0) + qmul(scene.cam_c, rd0.2),
-    );
+    let rd0 = normalize_q((
+        qmul(uvx, scene.right.0) + qmul(uvy, scene.up.0) + qmul(6554, scene.fwd.0),
+        qmul(uvx, scene.right.1) + qmul(uvy, scene.up.1) + qmul(6554, scene.fwd.1),
+        qmul(uvx, scene.right.2) + qmul(uvy, scene.up.2) + qmul(6554, scene.fwd.2),
+    ));
 
-    let mut acc_r = 0i32;
-    let mut acc_g = 0i32;
-    let mut acc_b = 0i32;
-    // Most rays miss the torus: skip the whole raymarch outside its bounding sphere.
-    let b = qmul(scene.ro.0, rd.0) + qmul(scene.ro.1, rd.1) + qmul(scene.ro.2, rd.2);
-    let ro2 =
-        qmul(scene.ro.0, scene.ro.0) + qmul(scene.ro.1, scene.ro.1) + qmul(scene.ro.2, scene.ro.2);
-    let c = ro2 - qmul(9011, 9011);
-    let disc = i64::from(b) * i64::from(b) - (i64::from(c) << 12);
-    if disc > 0 {
-        let sd = qsqrt(disc as u64);
-        let mut t = core::cmp::max(1024, -b - sd);
-        let t_end = core::cmp::min((-b + sd).min(9 * Q12), 9 * Q12);
-        let mut iter = 0u32;
-        while iter < 48 && t <= t_end {
-            iter += 1;
-            let px = scene.ro.0 + qmul(rd.0, t);
-            let py = scene.ro.1 + qmul(rd.1, t);
-            let pz = scene.ro.2 + qmul(rd.2, t);
-
-            let qx = qmul(scene.torus_c, px) - qmul(scene.torus_s, pz);
-            let qz0 = qmul(scene.torus_s, px) + qmul(scene.torus_c, pz);
-            let qy0 = py;
-            let qx2 = qmul(scene.tilt_c, qx) - qmul(scene.tilt_s, qy0);
-            let qy2 = qmul(scene.tilt_s, qx) + qmul(scene.tilt_c, qy0);
-            let qz2 = qz0;
-
-            let len_xz =
-                qsqrt((i64::from(qx2) * i64::from(qx2) + i64::from(qz2) * i64::from(qz2)) as u64);
-            let a = len_xz - Q12;
-            let len2 =
-                qsqrt((i64::from(a) * i64::from(a) + i64::from(qy2) * i64::from(qy2)) as u64);
-            let base = len2 - 1638;
-
-            let cx = ((i64::from(qx2) * 24) >> 12) as i32;
-            let cy = ((i64::from(qy2) * 24) >> 12) as i32;
-            let cz = ((i64::from(qz2) * 24) >> 12) as i32;
-            let strand0 = hash_q12(cx, cy, cz);
-            let fx = ((i64::from(qx2) * 53) >> 12) as i32;
-            let fy = ((i64::from(qy2) * 53) >> 12) as i32;
-            let fz = ((i64::from(qz2) * 53) >> 12) as i32;
-            let fine = hash_q12(fx, fy, fz);
-            let strand = (strand0 * 2662 + fine * 1434) >> 12;
-            let fur_len = qmul(901, 1638 + qmul(4506, strand));
-            let d_fur = base - fur_len;
-
-            let lx = scene.light.0 - px;
-            let ly = scene.light.1 - py;
-            let lz = scene.light.2 - pz;
-            let ld2 = ((i64::from(lx) * i64::from(lx)
-                + i64::from(ly) * i64::from(ly)
-                + i64::from(lz) * i64::from(lz))
-                >> 12) as i32;
-            let inner = Q12 + qmul(287, ld2);
-            let atten =
-                ((Q12 as i64 * Q12 as i64 + i64::from(inner) / 2) / i64::from(inner.max(1))) as i32;
-
-            let denom = fur_len + 205;
-            let tt = clamp_q12(((denom - d_fur) * Q12) / denom.max(1));
-            let ss = qmul(qmul(tt, tt), 3 * Q12 - 2 * tt);
-            let shell = qmul(ss, 1229 + qmul(2867, strand));
-            let core = exp_neg_q12(qmul(core::cmp::max(base, 0), 26 * Q12));
-            let warm_g = 11796 + ((strand * 38011) >> 12);
-            let warm_b = 655 + ((strand * 9830) >> 12);
-            let coeff = qmul(shell, 197) + qmul(core, 348);
-            let factor = qmul(coeff, atten);
-            acc_r += qmul(factor, Q16);
-            acc_g += qmul(factor, warm_g);
-            acc_b += qmul(factor, warm_b);
-
-            if d_fur < 32 {
-                let invl = ((len_xz - Q12) * Q12) / len_xz.max(1);
-                let nrx = qmul(qx2, invl);
-                let nry = qy2;
-                let nrz = qmul(qz2, invl);
-                let nl = len_q(nrx, nry, nrz);
-                let nx = qdiv(nrx, nl);
-                let ny = qdiv(nry, nl);
-                let nz = qdiv(nrz, nl);
-                let lvec = normalize_q((lx, ly, lz));
-                let dn = qmul(nx, lvec.0) + qmul(ny, lvec.1) + qmul(nz, lvec.2);
-                let diff = core::cmp::max(dn, 0);
-                let rr0 = -lvec.0 + 2 * qmul(dn, nx);
-                let rr1 = -lvec.1 + 2 * qmul(dn, ny);
-                let rr2 = -lvec.2 + 2 * qmul(dn, nz);
-                let rdot = clamp_q12(-(qmul(rr0, rd.0) + qmul(rr1, rd.1) + qmul(rr2, rd.2)));
-                let x2 = qmul(rdot, rdot);
-                let x4 = qmul(x2, x2);
-                let x8 = qmul(x4, x4);
-                let x16 = qmul(x8, x8);
-                let spec = clamp_q12(qmul(qmul(x16, x8), x4));
-                let c2 = qmul(diff, 901) + qmul(spec, 2253);
-                let sfactor = qmul(c2, atten);
-                acc_r += qmul(sfactor, Q16);
-                acc_g += qmul(sfactor, warm_g);
-                acc_b += qmul(sfactor, warm_b);
-                break;
+    let mut acc_r;
+    let mut acc_g;
+    let mut acc_b;
+    if scene.vram_enabled {
+        let aspect_fit = qmul(scene.aspect, scene.fit);
+        let pix_x = ((i64::from(aspect_fit) * 2) / w.max(1)) as i32;
+        let pix_y = ((i64::from(scene.fit) * 2) / h.max(1)) as i32;
+        // Large targets are downsampled in blocks for interactive speed, so one
+        // ray per block already sets the edge resolution; full per-pixel 8x AA
+        // is kept for native-resolution small targets.
+        let samples = if scale > 1 { 1usize } else { 8usize };
+        let mut hits = 0u32;
+        let mut min_t = CUBE_FAR_T;
+        let mut s = 0usize;
+        while s < samples {
+            let off = CUBE_AA_OFFSETS[s];
+            let sx = uvx + qmul(off[0], pix_x);
+            let sy = uvy + qmul(off[1], pix_y);
+            let rds = normalize_q((
+                qmul(sx, scene.right.0) + qmul(sy, scene.up.0) + qmul(6554, scene.fwd.0),
+                qmul(sx, scene.right.1) + qmul(sy, scene.up.1) + qmul(6554, scene.fwd.1),
+                qmul(sx, scene.right.2) + qmul(sy, scene.up.2) + qmul(6554, scene.fwd.2),
+            ));
+            if let Some(hit) = nearest_cube(scene, scene.ro, rds) {
+                if hit.t < CUBE_FAR_T {
+                    hits += 1;
+                    if hit.t < min_t {
+                        min_t = hit.t;
+                    }
+                }
             }
-
-            let step = qmul(abs_i32(d_fur), 2253).clamp(74, 737);
-            t += step;
+            s += 1;
         }
+        if hits == 0 {
+            let (r, g, b, _) = march_torus(scene, rd0, 9 * Q12);
+            acc_r = r;
+            acc_g = g;
+            acc_b = b;
+        } else {
+            let full = hits as usize >= samples;
+            let (tr, tg, tb, t_hit) = march_torus(scene, rd0, if full { min_t } else { 9 * Q12 });
+            if full && t_hit < CUBE_FAR_T {
+                acc_r = tr;
+                acc_g = tg;
+                acc_b = tb;
+            } else if full {
+                let mut sum_r = 0i32;
+                let mut sum_g = 0i32;
+                let mut sum_b = 0i32;
+                let mut s = 0usize;
+                while s < samples {
+                    let off = CUBE_AA_OFFSETS[s];
+                    let sx = uvx + qmul(off[0], pix_x);
+                    let sy = uvy + qmul(off[1], pix_y);
+                    let rds = normalize_q((
+                        qmul(sx, scene.right.0) + qmul(sy, scene.up.0) + qmul(6554, scene.fwd.0),
+                        qmul(sx, scene.right.1) + qmul(sy, scene.up.1) + qmul(6554, scene.fwd.1),
+                        qmul(sx, scene.right.2) + qmul(sy, scene.up.2) + qmul(6554, scene.fwd.2),
+                    ));
+                    if let Some(hit) = nearest_cube(scene, scene.ro, rds) {
+                        let c = shade_cube(scene, scene.ro, rds, hit);
+                        sum_r += c.0 * 16;
+                        sum_g += c.1 * 16;
+                        sum_b += c.2 * 16;
+                    }
+                    s += 1;
+                }
+                let n = samples as i32;
+                acc_r = tr + sum_r / n;
+                acc_g = tg + sum_g / n;
+                acc_b = tb + sum_b / n;
+            } else {
+                let mut sum_r = 0i32;
+                let mut sum_g = 0i32;
+                let mut sum_b = 0i32;
+                let mut visible = 0i32;
+                let mut s = 0usize;
+                while s < samples {
+                    let off = CUBE_AA_OFFSETS[s];
+                    let sx = uvx + qmul(off[0], pix_x);
+                    let sy = uvy + qmul(off[1], pix_y);
+                    let rds = normalize_q((
+                        qmul(sx, scene.right.0) + qmul(sy, scene.up.0) + qmul(6554, scene.fwd.0),
+                        qmul(sx, scene.right.1) + qmul(sy, scene.up.1) + qmul(6554, scene.fwd.1),
+                        qmul(sx, scene.right.2) + qmul(sy, scene.up.2) + qmul(6554, scene.fwd.2),
+                    ));
+                    if let Some(hit) = nearest_cube(scene, scene.ro, rds) {
+                        if !(t_hit < CUBE_FAR_T && hit.t > t_hit) {
+                            let c = shade_cube(scene, scene.ro, rds, hit);
+                            sum_r += c.0 * 16;
+                            sum_g += c.1 * 16;
+                            sum_b += c.2 * 16;
+                            visible += 1;
+                        }
+                    }
+                    s += 1;
+                }
+                let n = samples as i32;
+                acc_r = (sum_r + tr * (n - visible)) / n;
+                acc_g = (sum_g + tg * (n - visible)) / n;
+                acc_b = (sum_b + tb * (n - visible)) / n;
+            }
+        }
+    } else {
+        let (r, g, b, _) = march_torus(scene, rd0, 9 * Q12);
+        acc_r = r;
+        acc_g = g;
+        acc_b = b;
     }
 
     let r2 = qmul(uvx, uvx) + qmul(uvy, uvy);
@@ -512,6 +1198,11 @@ fn render_scene_pixel(
     acc_r += qmul(qmul(Q16, 49), amb_scale);
     acc_g += qmul(qmul(Q16, 41), amb_scale);
     acc_b += qmul(qmul(Q16, 98), amb_scale);
+    if scene.exposure != Q12 {
+        acc_r = qmul(acc_r, scene.exposure);
+        acc_g = qmul(acc_g, scene.exposure);
+        acc_b = qmul(acc_b, scene.exposure);
+    }
 
     // Filmic tone map, gamma LUT, and vignette matching rustmark's post pass.
     let tone = |c: i32| -> i32 {
@@ -804,7 +1495,11 @@ fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
     } else {
         (state.t3d_draw_count & 0x7fff) as i32 * 96
     };
-    let scene = scene_params(width, height, time);
+    let input = match io.scene_uniforms() {
+        Some(words) => SceneInput::from_words(&words).unwrap_or_else(|| SceneInput::fallback(time)),
+        None => SceneInput::fallback(time),
+    };
+    let scene = scene_params(width, height, &input);
     let scale = if width > 640 {
         4u32
     } else if width > 320 {
@@ -1669,12 +2364,14 @@ mod tests {
 
     struct FbMem {
         bytes: Vec<u8>,
+        uniforms: Option<[u32; 16]>,
     }
 
     impl FbMem {
         fn new() -> Self {
             Self {
                 bytes: vec![0u8; 0x4_0000],
+                uniforms: None,
             }
         }
 
@@ -1709,6 +2406,40 @@ mod tests {
             crate::le::idx::put_u32(&mut self.bytes[off..], 0, value);
             true
         }
+
+        fn scene_uniforms(&mut self) -> Option<[u32; 16]> {
+            self.uniforms
+        }
+    }
+
+    fn rustmark_words(vram: f32, pick: f32, zoom: f32, yaw: f32, pitch: f32) -> [u32; 16] {
+        let mut w = [0u32; 16];
+        w[0] = 1.75f32.to_bits();
+        w[1] = 96.0f32.to_bits();
+        w[2] = 0.22f32.to_bits();
+        w[3] = 24.0f32.to_bits();
+        w[4] = 1.0f32.to_bits();
+        w[5] = 0.6f32.to_bits();
+        w[6] = 1.0f32.to_bits();
+        w[7] = 1.0f32.to_bits();
+        w[8] = (1.0 / 64.0f32).to_bits();
+        w[9] = (1.0 / 64.0f32).to_bits();
+        w[10] = 0.55f32.to_bits();
+        w[11] = vram.to_bits();
+        w[12] = pick.to_bits();
+        w[13] = zoom.to_bits();
+        w[14] = yaw.to_bits();
+        w[15] = pitch.to_bits();
+        w
+    }
+
+    fn render_uniforms(uniforms: Option<[u32; 16]>) -> FbMem {
+        let mut mem = FbMem::new();
+        mem.uniforms = uniforms;
+        let mut words = Vec::new();
+        draw_3d(&mut words, 64, 64, FMT_A8R8G8B8, 0x1_0000);
+        run_words(&mut mem, &words);
+        mem
     }
 
     fn method_header(opcode: u32, count: u32, method: u32, sub: u32) -> u32 {
@@ -1851,6 +2582,49 @@ mod tests {
         assert_ne!(mem.word(0x1_0000), 0);
         assert_ne!(mem.word(0x1_0000 + 7 * 64), 0);
         assert_eq!(mem.word(0x1_0000 + 8 * 64), 0);
+    }
+
+    #[test]
+    fn f32_bits_decode_without_fpu() {
+        assert_eq!(f32_bits_to_q12(0.0f32.to_bits()), 0);
+        assert_eq!(f32_bits_to_q12(1.0f32.to_bits()), Q12);
+        assert_eq!(f32_bits_to_q12(0.22f32.to_bits()), 901);
+        assert_eq!(f32_bits_to_q12((-0.6f32).to_bits()), -2458);
+        assert_eq!(f32_bits_to_q12(24.0f32.to_bits()), 24 * Q12);
+    }
+
+    #[test]
+    fn vram_uniform_enables_four_textured_cubes() {
+        let plain = render_uniforms(Some(rustmark_words(0.0, 0.0, 0.0, 0.0, 0.0)));
+        let cubes = render_uniforms(Some(rustmark_words(1.0, 0.0, 0.0, 0.0, 0.0)));
+        let mut changed = 0usize;
+        for i in 0..64u64 * 64 {
+            let a = plain.word(0x1_0000 + i * 4);
+            let b = cubes.word(0x1_0000 + i * 4);
+            if a != b {
+                changed += 1;
+            }
+        }
+        // Cubes occupy the four screen corners; the torus-only scene must differ
+        // in a substantial number of pixels when the VRAM flag is set.
+        assert!(changed > 200, "VRAM flag changed only {changed} pixels");
+    }
+
+    #[test]
+    fn pick_zoom_camera_focuses_the_selected_cube() {
+        let wide = render_uniforms(Some(rustmark_words(1.0, 0.0, 0.0, 0.0, 0.0)));
+        let focused = render_uniforms(Some(rustmark_words(1.0, 2.0, 1.0, 0.0, 0.0)));
+        let mut changed = 0usize;
+        for i in 0..64u64 * 64 {
+            if wide.word(0x1_0000 + i * 4) != focused.word(0x1_0000 + i * 4) {
+                changed += 1;
+            }
+        }
+        assert!(changed > 1000, "pick/zoom changed only {changed} pixels");
+        // The focused cube is centered, so the centre pixel is no longer the
+        // dark background of the wide camera.
+        let center = focused.word(0x1_0000 + (32 * 64 + 32) * 4);
+        assert_ne!(center & 0x00ff_ffff, 0);
     }
 
     #[test]

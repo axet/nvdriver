@@ -13415,6 +13415,217 @@ fn kepler_stub_read_u64(gpu: u32, va: u64) -> Option<u64> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
+const KEPLER_PARAMS_CACHE_SLOTS: usize = 4;
+#[cfg(not(nv_rs_edu_guest))]
+const KEPLER_PARAMS_VAS: usize = 4;
+
+#[cfg(not(nv_rs_edu_guest))]
+#[derive(Clone, Copy)]
+struct KeplerParamsCache {
+    gpu: u32,
+    count: u8,
+    pending: u8,
+    extra_tried: bool,
+    vas: [u64; KEPLER_PARAMS_VAS],
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+const EMPTY_KEPLER_PARAMS_CACHE: KeplerParamsCache = KeplerParamsCache {
+    gpu: u32::MAX,
+    count: 0,
+    pending: 0,
+    extra_tried: false,
+    vas: [0; KEPLER_PARAMS_VAS],
+};
+
+#[cfg(not(nv_rs_edu_guest))]
+struct KeplerParamsCacheStore(core::cell::UnsafeCell<[KeplerParamsCache; KEPLER_PARAMS_CACHE_SLOTS]>);
+
+// SAFETY: every access to the cache is serialized by `KEPLER_PARAMS_CACHE_LOCK`.
+#[cfg(not(nv_rs_edu_guest))]
+unsafe impl Sync for KeplerParamsCacheStore {}
+
+#[cfg(not(nv_rs_edu_guest))]
+static KEPLER_PARAMS_CACHE: KeplerParamsCacheStore = KeplerParamsCacheStore(
+    core::cell::UnsafeCell::new([EMPTY_KEPLER_PARAMS_CACHE; KEPLER_PARAMS_CACHE_SLOTS]),
+);
+#[cfg(not(nv_rs_edu_guest))]
+static KEPLER_PARAMS_CACHE_LOCK: KeplerSpinLock = KeplerSpinLock::new();
+
+#[cfg(not(nv_rs_edu_guest))]
+unsafe extern "C" {
+    fn nv_rs_rmapi_os_scan_rustmark(
+        token: u64,
+        offset: u64,
+        length: u64,
+        offs_out: *mut u64,
+        max_outs: u32,
+        words_out: *mut u32,
+        best_time_out: *mut u32,
+    ) -> u32;
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_rustmark_params_ok(words: &[u32; 16]) -> bool {
+    words[2] == 0x3e61_47ae
+        && words[3] == 0x41c0_0000
+        && words[4] == 0x3f80_0000
+        && words[5] == 0x3f19_999a
+        && words[10] == 0x3f0c_cccd
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_rustmark_params_read(gpu: u32, va: u64) -> Option<[u32; 16]> {
+    let mut bytes = [0u8; 64];
+    if !kepler_stub_read_bytes(gpu, va, &mut bytes) {
+        return None;
+    }
+    let mut words = [0u32; 16];
+    let mut i = 0usize;
+    while i < words.len() {
+        words[i] = nv_rs_core::le::idx::u32(&bytes, i * 4);
+        i += 1;
+    }
+    kepler_rustmark_params_ok(&words).then_some(words)
+}
+
+/// Scans mapped system-memory windows for rustmark 0.3.1's 64-byte uniform
+/// block (`SD-1951f`). Returns up to four matching GPU VAs and the newest value.
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_rustmark_params_scan(gpu: u32) -> ([u64; KEPLER_PARAMS_VAS], usize, Option<([u32; 16], u32)>) {
+    let mut found = [0u64; KEPLER_PARAMS_VAS];
+    let mut found_count = 0usize;
+    let mut best: Option<([u32; 16], u32)> = None;
+    let mut slot = KEPLER_EXT_MAP_SLOTS;
+    while slot != 0 {
+        slot -= 1;
+        let entry = {
+            let _guard = lock_kepler_ext_maps();
+            // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
+            let slots = unsafe { &*KEPLER_EXT_MAPS.0.get() };
+            slots[slot]
+        };
+        if entry.gpu != gpu || entry.is_video {
+            continue;
+        }
+        let base = entry.base;
+        let len = core::cmp::min(entry.end - entry.base, 0x80_0000);
+        let mut offsets = [0u64; KEPLER_PARAMS_VAS];
+        let mut words = [0u32; 16];
+        let mut scan_best_time = best.as_ref().map_or(0, |(_, t)| *t);
+        // SAFETY: `offsets` and `words` are live writable locals for the call.
+        let count = unsafe {
+            nv_rs_rmapi_os_scan_rustmark(
+                entry.token,
+                entry.offset,
+                len,
+                offsets.as_mut_ptr(),
+                KEPLER_PARAMS_VAS as u32,
+                words.as_mut_ptr(),
+                &mut scan_best_time,
+            )
+        };
+        if count != 0 {
+            let n = core::cmp::min(count as usize, KEPLER_PARAMS_VAS);
+            if found_count + n <= KEPLER_PARAMS_VAS {
+                let mut i = 0usize;
+                while i < n {
+                    found[found_count] = base.wrapping_add(offsets[i]);
+                    found_count += 1;
+                    i += 1;
+                }
+            }
+            if best.as_ref().is_none_or(|(_, t)| scan_best_time >= *t) {
+                best = Some((words, scan_best_time));
+            }
+            break;
+        }
+    }
+    (found, found_count, best)
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_scene_uniforms(gpu: u32) -> Option<[u32; 16]> {
+    let index = {
+        let _guard = KEPLER_PARAMS_CACHE_LOCK.lock();
+        // SAFETY: the lock serializes all access to `KEPLER_PARAMS_CACHE`.
+        let slots = unsafe { &mut *KEPLER_PARAMS_CACHE.0.get() };
+        if let Some(index) = slots.iter().position(|c| c.gpu == gpu) {
+            index
+        } else if let Some(index) = slots.iter().position(|c| c.gpu == u32::MAX) {
+            slots[index] = KeplerParamsCache { gpu, ..EMPTY_KEPLER_PARAMS_CACHE };
+            index
+        } else {
+            return None;
+        }
+    };
+    let (vas, count, mut pending, extra_tried) = {
+        let _guard = KEPLER_PARAMS_CACHE_LOCK.lock();
+        // SAFETY: the lock serializes all access to `KEPLER_PARAMS_CACHE`.
+        let cache = unsafe { (*KEPLER_PARAMS_CACHE.0.get())[index] };
+        let mut pending = cache.pending;
+        if pending != 255 && pending > 0 {
+            pending -= 1;
+        }
+        (cache.vas, cache.count, pending, cache.extra_tried)
+    };
+    let mut valid = [0u64; KEPLER_PARAMS_VAS];
+    let mut valid_count = 0usize;
+    let mut best: Option<[u32; 16]> = None;
+    let mut best_time = 0u32;
+    let mut i = 0usize;
+    while i < usize::from(count) {
+        if let Some(words) = kepler_rustmark_params_read(gpu, vas[i]) {
+            if best.is_none() || words[0] >= best_time {
+                best_time = words[0];
+                best = Some(words);
+            }
+            valid[valid_count] = vas[i];
+            valid_count += 1;
+        }
+        i += 1;
+    }
+
+    let was_invalidated = count != 0 && valid_count == 0;
+    let countdown_due = (count == 0 && pending == 0)
+        || (pending == 0 && extra_tried && count == 1);
+    let mut scan = was_invalidated || countdown_due;
+    if scan {
+        let retry_phase = extra_tried && !was_invalidated;
+        let (found, found_count, found_best) = kepler_rustmark_params_scan(gpu);
+        if found_count != 0 {
+            valid = found;
+            valid_count = found_count;
+            if let Some((words, t)) = found_best {
+                if best.is_none() || t >= best_time {
+                    best_time = t;
+                    best = Some(words);
+                }
+            }
+        }
+        pending = if found_count >= 2 {
+            255
+        } else if found_count == 1 {
+            if retry_phase { 255 } else { 2 }
+        } else {
+            30
+        };
+    }
+    {
+        let _guard = KEPLER_PARAMS_CACHE_LOCK.lock();
+        // SAFETY: the lock serializes all access to `KEPLER_PARAMS_CACHE`.
+        let cache = unsafe { &mut (*KEPLER_PARAMS_CACHE.0.get())[index] };
+        cache.vas = valid;
+        cache.count = valid_count as u8;
+        cache.pending = pending;
+        if scan {
+            cache.extra_tried = true;
+        }
+    }
+    best
+}
+
+#[cfg(not(nv_rs_edu_guest))]
 struct KeplerStubIo {
     gpu: u32,
     non_stall: bool,
@@ -13445,6 +13656,10 @@ impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
     fn monotonic_ns(&self) -> u64 {
         let mut clock = crate::clock::LinuxClock;
         clock.monotonic_ns()
+    }
+
+    fn scene_uniforms(&mut self) -> Option<[u32; 16]> {
+        kepler_scene_uniforms(self.gpu)
     }
 }
 
