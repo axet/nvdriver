@@ -598,6 +598,10 @@ pub const STOCK_GM107_4G_RESERVED_BYTES: u64 = 0x03cc_0000;
 /// one was not measured.
 pub const STOCK_GM107_2G_RESERVED_BYTES: u64 = 0x0365_0000;
 
+/// Stock 470.256.02 on the 2 GiB GK107M (GeForce GT 750M): `HEAP_SIZE` / CUDA
+/// `total_mem` reserves `0x0304_0000`, the same top carveout as its FB region info [O].
+pub const STOCK_GK107_2G_RESERVED_BYTES: u64 = 0x0304_0000;
+
 /// Legacy top guard: the topmost bytes below `vram_bytes` that the internal downward
 /// allocator never uses (placement/PMU/WPR surfaces).
 pub const LEGACY_TOP_GUARD_BYTES: u64 = 48 * 1024 * 1024;
@@ -625,10 +629,13 @@ pub const fn legacy_internal_reserve_bytes(chip: ChipId, vram_bytes: u64) -> u64
     const MIB: u64 = 1 << 20;
     const GIB: u64 = 1 << 30;
     let gm107 = matches!(chip, ChipId::Gm107);
+    let gk107 = matches!(chip, ChipId::Gk107);
     if matches!(chip, ChipId::Gp104) && vram_bytes == 7680 * MIB {
         STOCK_GP104_7680M_RESERVED_BYTES
     } else if vram_bytes == 6 * GIB {
         STOCK_GP106_6G_RESERVED_BYTES
+    } else if gk107 && vram_bytes == 2 * GIB {
+        STOCK_GK107_2G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 8 * GIB {
         STOCK_GM107_8G_RESERVED_BYTES
     } else if gm107 && vram_bytes == 4 * GIB {
@@ -1690,7 +1697,7 @@ mod tests {
             // The guard gives way, not the internal window.
             assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
             assert!(cursor < bytes);
-            // Measured on GM107 only: every other chip of that size keeps the heuristic.
+            // Measured on GM107 (and GK107 below): other chips of that size keep the heuristic.
             for chip in [
                 ChipId::Gm108,
                 ChipId::Gm200,
@@ -1724,6 +1731,28 @@ mod tests {
             legacy_internal_reserve_bytes(ChipId::Gm107, (8 << 30) - 0x1000),
             512 << 20
         );
+    }
+
+    #[test]
+    fn legacy_window_matches_stock_gk107m_total_mem() {
+        let bytes = 2u64 << 30;
+        let (cursor, floor, video_last) = legacy_vram_window(ChipId::Gk107, bytes);
+        let total_mem = bytes - STOCK_GK107_2G_RESERVED_BYTES;
+        assert_eq!(floor, total_mem);
+        assert_eq!(video_last + 1, floor);
+        assert_eq!(bytes - floor, 0x0304_0000);
+        // 1999.75 MiB heap, matching stock 470's 1999 MB CUDA total.
+        assert_eq!(floor >> 10, 2_047_744);
+        assert_eq!(cursor, floor + LEGACY_INTERNAL_WINDOW_MIN_BYTES);
+        assert!(cursor < bytes);
+        // Other Kepler chips keep the heuristic.
+        for chip in [ChipId::Gk104, ChipId::Gk106] {
+            assert_eq!(
+                legacy_internal_reserve_bytes(chip, bytes),
+                (bytes / 8) & !0xfff,
+                "{chip:?}"
+            );
+        }
     }
 
     #[test]

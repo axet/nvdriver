@@ -49755,6 +49755,81 @@ fn kepler_display_fuse_sentinel_is_present() {
     assert!(facts.allows_display_rm_class(0x9170));
 }
 
+/// 470 GK107 CLK public-domain queries (`0x20801009`, `0x2080100a`, `0x20801001`)
+/// match stock 470.256.02 replies observed through hashcat/CUDA [O].
+#[test]
+fn kepler_r470_clk_queries_match_stock() {
+    let mut domains = [0u8; 8];
+    assert_eq!(super::gpu::clk_470_01009(&mut domains), status::OK);
+    assert_eq!(&domains, &[0, 0, 0, 0, 0x0d, 0, 0, 0]);
+
+    let mut info = [0u8; 16];
+    info[4..8].copy_from_slice(&2u32.to_le_bytes());
+    info[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32];
+    nested[0..4].copy_from_slice(&1u32.to_le_bytes());
+    nested[16..20].copy_from_slice(&4u32.to_le_bytes());
+    assert_eq!(
+        super::gpu::clk_470_0100a(&mut info, &mut nested),
+        status::OK
+    );
+    assert_eq!(&info[..4], &[0, 0, 0, 0]);
+    let entry0 = [1, 0, 0, 0, 0, 0x10, 0, 0, 1, 0, 0, 0, 0x32, 0, 0, 0];
+    let entry1 = [4, 0, 0, 0, 0x10, 0, 0, 0, 1, 0, 0, 0, 0x64, 0, 0, 0];
+    assert_eq!(&nested[..16], &entry0);
+    assert_eq!(&nested[16..], &entry1);
+
+    let mut clock = [0u8; 8];
+    assert_eq!(super::gpu::clk_470_01001(&mut clock), status::OK);
+    assert_eq!(
+        u32::from_le_bytes(clock[0..4].try_into().unwrap()),
+        0x001d_f7f0
+    );
+    let mut type1 = [0u8; 8];
+    type1[4..8].copy_from_slice(&1u32.to_le_bytes());
+    assert_eq!(super::gpu::clk_470_01001(&mut type1), status::OK);
+    assert_eq!(
+        u32::from_le_bytes(type1[0..4].try_into().unwrap()),
+        0x001d_f7f0
+    );
+}
+
+/// 470 GK107 PERF replies used by libcuda clock/device enumeration match stock [O].
+#[test]
+fn kepler_r470_perf_queries_match_stock() {
+    let mut info = [0u8; 32];
+    info[0..4].copy_from_slice(&0x400u32.to_le_bytes());
+    info[0x10..0x14].copy_from_slice(&2u32.to_le_bytes());
+    info[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32];
+    nested[0..4].copy_from_slice(&0x1000u32.to_le_bytes());
+    nested[16..20].copy_from_slice(&0x10u32.to_le_bytes());
+    assert_eq!(
+        super::gpu::perf_470_2016(&mut info, &mut nested),
+        status::OK
+    );
+    assert_eq!(
+        u32::from_le_bytes(nested[8..12].try_into().unwrap()),
+        1_851_000
+    );
+    assert_eq!(
+        u32::from_le_bytes(nested[16 + 8..16 + 12].try_into().unwrap()),
+        2_508_000
+    );
+    assert_eq!(u32::from_le_bytes(nested[4..8].try_into().unwrap()), 0);
+    assert_eq!(
+        u32::from_le_bytes(nested[16 + 12..16 + 16].try_into().unwrap()),
+        0
+    );
+
+    let mut flags = [0xaau8; 4];
+    assert_eq!(super::gpu::perf_470_2084(&mut flags), status::OK);
+    assert_eq!(flags, [0; 4]);
+    let mut mode = [0xaau8; 4];
+    assert_eq!(super::gpu::perf_470_2209(&mut mode), status::OK);
+    assert_eq!(u32::from_le_bytes(mode), 5);
+}
+
 /// 470 `0x104` chipset info on the MacBook Pro: PCI scan ids of the HM87 LPC and
 /// Crystal Well host bridge, with the 470 vendor/chipset names [O].
 #[test]

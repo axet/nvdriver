@@ -244,6 +244,12 @@ pub const CMD_GPU_INFO_V1: u32 = 0x2080_0101;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_BYTE_TABLE_470: u32 = 0x2080_0159;
 pub const CMD_GPU_470_0161: u32 = 0x2080_0161;
+pub const CMD_CLK_470_01001: u32 = 0x2080_1001;
+pub const CMD_CLK_470_01009: u32 = 0x2080_1009;
+pub const CMD_CLK_470_0100A: u32 = 0x2080_100a;
+pub const CMD_PERF_470_2016: u32 = 0x2080_2016;
+pub const CMD_PERF_470_2084: u32 = 0x2080_2084;
+pub const CMD_PERF_470_2209: u32 = 0x2080_2209;
 pub const CMD_CE_GET_CAPS_470: u32 = 0x2080_2a01;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
@@ -5866,6 +5872,116 @@ fn fb_region_info_470(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         return status::NOT_SUPPORTED;
     }
     ctrl_ext3::fb_region_info_470(params, total - 0x0304_0000 - 1, 2)
+}
+
+/// 470 GK107 `0x20801009` (`CLK_GET_PUBLIC_DOMAINS`, 8 B): the handler clears the
+/// reply, then queries its HAL for public domains 1, 2, 4 and 8 and reports the
+/// supported bitmask at +4. Stock 470 answers `{ 0, 0x0d }` on GK107 [O].
+pub(super) fn clk_470_01009(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    clear(&mut params[..8]);
+    put(params, 4, 0x0d);
+    status::OK
+}
+
+/// 470 GK107 `0x2080100a` (`CLK_GET_PUBLIC_DOMAIN_INFO`, 16 B): `count` at +4 and a
+/// user pointer at +8 to `count` 16-byte domain records. Each record's first word is
+/// the public domain id; the handler clears the reply word at +0 and fills the HAL
+/// fields `+4`, `+8`, `+0xc`. Stock 470 on GK107 answers id 1 with
+/// `(0x1000, 1, 0x32)` and id 4 with `(0x10, 1, 0x64)` [O].
+pub(super) fn clk_470_0100a(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 4) as usize;
+    put(params, 0, 0);
+    if count == 0 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if nested.len() < count * 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    for index in 0..count {
+        let base = index * 16;
+        let (field4, field8, fieldc) = match get(nested, base) {
+            1 => (0x1000, 1, 0x32),
+            4 => (0x10, 1, 0x64),
+            _ => (0, 0, 0),
+        };
+        put(nested, base + 4, field4);
+        put(nested, base + 8, field8);
+        put(nested, base + 12, fieldc);
+    }
+    status::OK
+}
+
+/// 470 GK107 `0x20801001` (`CLK_GET_...`, 8 B): `selector` at +4 selects one of the
+/// two clock-domain masks; stock 470 on GK107 returns `0x1df7f0` for selector 0 [O].
+/// Selector values above 1 are logged by stock and leave the reply unchanged.
+pub(super) fn clk_470_01001(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    match get(params, 4) {
+        0 | 1 => put(params, 0, 0x001d_f7f0),
+        _ => {}
+    }
+    status::OK
+}
+
+/// 470 GK107 `0x20802016` (`PERF_GET_...`, 32 B): `query` at +0, three byte
+/// outputs at +4/+8/+0xc, `count` at +0x10 and a pointer at +0x18 to `count`
+/// 16-byte clock-domain records. The non-GSP path fills the records' maximum-clock
+/// field at +8: mask `0x1000` -> 1851000 kHz and mask `0x10` -> 2508000 kHz on
+/// GK107 [O]. Stock 470 returns OK with the byte outputs zero for query `0x400`.
+pub(super) fn perf_470_2016(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() < 32 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 0x10) as usize;
+    params[4] = 0;
+    params[8] = 0;
+    params[0xc] = 0;
+    if count == 0 || nested.len() < count * 16 {
+        return status::OK;
+    }
+    for index in 0..count {
+        let base = index * 16;
+        let mask = get(nested, base);
+        let clock = if mask & 0x1000 != 0 {
+            1_851_000
+        } else if mask & 0x10 != 0 {
+            2_508_000
+        } else {
+            0
+        };
+        put(nested, base + 4, 0);
+        put(nested, base + 8, clock);
+        put(nested, base + 12, 0);
+    }
+    status::OK
+}
+
+/// 470 GK107 `0x20802084` (`PERF_GET_...`, 4 B): stock 470 returns four zero
+/// bytes on GK107 (`_nv039147rm` reads the perf object's zeroed flags) [O].
+pub(super) fn perf_470_2084(params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    clear(&mut params[..4]);
+    status::OK
+}
+
+/// 470 GK107 `0x20802209` (`PERF_GET_...`, 4 B): stock 470 zeroes the word and
+/// ORs the supported flags, answering `5` on GK107 [O] (`_nv039297rm`).
+pub(super) fn perf_470_2209(params: &mut [u8]) -> NvStatus {
+    if params.len() < 4 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    put(params, 0, 5);
+    status::OK
 }
 
 /// 470 `0x20802a01` `NV2080_CTRL_CMD_CE_GET_CAPS` (16 bytes): `engineType` (+0),
@@ -20153,6 +20269,12 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 );
                 status::OK
             }
+            CMD_CLK_470_01001 if gpu.is_r470_gk107() => clk_470_01001(params),
+            CMD_CLK_470_01009 if gpu.is_r470_gk107() => clk_470_01009(params),
+            CMD_CLK_470_0100A if gpu.is_r470_gk107() => clk_470_0100a(params, &mut *self.nested),
+            CMD_PERF_470_2016 if gpu.is_r470_gk107() => perf_470_2016(params, &mut *self.nested),
+            CMD_PERF_470_2084 if gpu.is_r470_gk107() => perf_470_2084(params),
+            CMD_PERF_470_2209 if gpu.is_r470_gk107() => perf_470_2209(params),
             CMD_CE_GET_CAPS_470 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
                 ce_get_caps_470(params, self.nested)
             }
