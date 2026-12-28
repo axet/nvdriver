@@ -6,8 +6,10 @@
 //! (increment, non-increment and increment-once), tracks `SET_OBJECT` class per
 //! subchannel, and performs the semaphore release forms emitted by the GR
 //! (`0xa0c0`: methods `0x1b00..0x1b0c`) and copy (`0xa0b5`: `SET_SEMAPHORE_A/B/PAYLOAD`
-//! at `0x240..0x248` followed by `LAUNCH_DMA` at `0x300`) classes. Other methods are
-//! skipped without changing the stream position.
+//! at `0x240..0x248` followed by `LAUNCH_DMA` at `0x300`) classes. It also executes
+//! the 2D `SRCCOPY` blits and software 3D draws that populate Vulkan/OpenGL targets
+//! and the X11 WSI present path. Other methods are skipped without changing the stream
+//! position.
 
 /// Minimal little-endian memory interface used by [`execute_pushbuffer`].
 ///
@@ -165,6 +167,173 @@ pub fn decode_gpfifo_entry(entry: u64) -> Option<(u64, u32)> {
     Some((va, dwords * 4))
 }
 
+/// Formats and dimensions of the synthetic 3D software renderer (`SD-1951f`).
+const FMT_A8R8G8B8: u32 = 0xcf;
+const FMT_A8B8G8R8: u32 = 0xd5;
+const FMT_RGBA16F: u32 = 0xca;
+
+/// A small fixed-point square root used by the synthetic 3D renderer; the kernel
+/// object is compiled without x87/SIMD, so all shader-like math is integer.
+fn fixed_sqrt_u64(mut n: u64) -> u64 {
+    let mut bit = 1u64 << 62;
+    while bit > n {
+        bit >>= 2;
+    }
+    let mut result = 0u64;
+    while bit != 0 {
+        if n >= result + bit {
+            n -= result + bit;
+            result = (result >> 1) + bit;
+        } else {
+            result >>= 1;
+        }
+        bit >>= 2;
+    }
+    result
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 {
+        -v
+    } else {
+        v
+    }
+}
+
+fn clamp_u8(v: i64) -> u8 {
+    if v <= 0 {
+        0
+    } else if v >= 255 {
+        255
+    } else {
+        v as u8
+    }
+}
+
+fn half_from_u8(v: u8) -> u16 {
+    if v == 0 {
+        return 0;
+    }
+    let x = u32::from(v);
+    let msb = 31 - x.leading_zeros();
+    let exp = (msb + 7) << 10;
+    let frac = (x << (10 - msb)) & 0x3ff;
+    (exp | frac) as u16
+}
+
+/// Evaluates a compact fixed-point version of rustmark's fur-torus-and-cubes image.
+/// This is a synthetic software shader: real Kepler shader execution is unavailable
+/// under `runtime_engines=0` (`SD-1951f`).
+fn render_scene_pixel(
+    nx: i64,
+    ny: i64,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    frame: u32,
+) -> (u8, u8, u8, u8) {
+    const MAJOR: i64 = 30_000;
+    const MINOR: i64 = 14_000;
+    const GLOW: i64 = 7_000;
+    const CUBE_X: i64 = 72_000;
+    const CUBE_Y: i64 = 45_000;
+    const CUBE_R: i64 = 13_000;
+    let w = i64::from(width.max(1));
+    let h = i64::from(height.max(1));
+
+    // Dark blue radial background with a subtle animated pulse.
+    let pulse = (i64::from(frame & 0x0f) - 8) * 2;
+    let mut r = 5 + (i64::from(x) * 7 / w);
+    let mut g = 8 + (i64::from(height - 1 - y) * 11 / h);
+    let mut b = 22 + (i64::from(height - 1 - y) * 20 / h) + pulse;
+
+    let d2 = nx * nx + ny * ny;
+    let outer = MAJOR + MINOR + GLOW;
+    if d2 < outer * outer {
+        let d = fixed_sqrt_u64(d2 as u64) as i64;
+        let ring = abs_i64(d - MAJOR);
+        if ring < MINOR {
+            let t = ring * 255 / MINOR;
+            let lit = 255 - t;
+            let stripe = ((nx / 2300) ^ (ny / 1700) ^ i64::from(frame / 2)) & 3;
+            let shade = (lit * lit / 255) * (218 + stripe * 12) / 255;
+            let mut rr = 150 + shade * 105 / 255;
+            let mut gg = 32 + shade * 150 / 255;
+            let mut bb = 8 + shade * 42 / 255;
+            // Warm key light from the upper-left.
+            if nx < 0 && ny < 0 {
+                let hi = shade / 2;
+                rr = (rr + hi / 2).min(255);
+                gg = (gg + hi * 3 / 4).min(255);
+                bb = (bb + hi / 2).min(255);
+            }
+            r = rr;
+            g = gg;
+            b = bb;
+        } else if ring < MINOR + GLOW {
+            let glow = (MINOR + GLOW - ring) * 90 / GLOW;
+            r = (r + glow).min(255);
+            g = (g + glow * 58 / 100).min(255);
+            b = (b + glow * 16 / 100).min(255);
+        }
+    }
+
+    // Four mirrored, diamond-shaped cubes in the screen corners, like rustmark's
+    // rotating reference cubes. Their checker pattern flips with the frame counter.
+    let cx = if nx < 0 { -CUBE_X } else { CUBE_X };
+    let cy = if ny < 0 { -CUBE_Y } else { CUBE_Y };
+    let lx = nx - cx;
+    let ly = ny - cy;
+    let diamond = abs_i64(lx) + abs_i64(ly);
+    if diamond < CUBE_R {
+        let (cr, cg, cb) = if nx < 0 {
+            if ny < 0 {
+                (40, 220, 235)
+            } else {
+                (240, 70, 210)
+            }
+        } else if ny < 0 {
+            (135, 240, 60)
+        } else {
+            (250, 200, 50)
+        };
+        let checker = ((i64::from(x) / 6 + i64::from(y) / 6 + i64::from(frame)) & 1) == 0;
+        let bevel = if diamond > CUBE_R - 1600 { 130 } else { 100 };
+        let shade = if checker { bevel + 40 } else { bevel - 20 };
+        r = i64::from(cr) * shade / 140;
+        g = i64::from(cg) * shade / 140;
+        b = i64::from(cb) * shade / 140;
+    }
+
+    (clamp_u8(r), clamp_u8(g), clamp_u8(b), 255)
+}
+
+fn write_scene_pixel(bytes: &mut [u8], format: u32, r: u8, g: u8, b: u8, a: u8) -> usize {
+    match format {
+        FMT_A8R8G8B8 => {
+            let word =
+                (u32::from(a) << 24) | (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+            crate::le::idx::put_u32(bytes, 0, word);
+            4
+        }
+        FMT_A8B8G8R8 => {
+            let word =
+                (u32::from(a) << 24) | (u32::from(b) << 16) | (u32::from(g) << 8) | u32::from(r);
+            crate::le::idx::put_u32(bytes, 0, word);
+            4
+        }
+        FMT_RGBA16F => {
+            crate::le::idx::put_u16(bytes, 0, half_from_u8(r));
+            crate::le::idx::put_u16(bytes, 2, half_from_u8(g));
+            crate::le::idx::put_u16(bytes, 4, half_from_u8(b));
+            crate::le::idx::put_u16(bytes, 6, 0x3c00);
+            8
+        }
+        _ => 0,
+    }
+}
+
 /// Per-channel method state carried across pushbuffers in one executable GPFIFO scan:
 /// `SET_OBJECT` class selection persists on the real channel until changed.
 #[derive(Clone, Copy)]
@@ -182,9 +351,36 @@ pub struct PushState {
     ce_dst_lo: u32,
     ce_line_length: u32,
     ce_line_count: u32,
+    ce_pitch_in: u32,
+    ce_pitch_out: u32,
     ce_remap_a: u32,
     ce_remap_b: u32,
     ce_remap_components: u32,
+    t3d_target_hi: u32,
+    t3d_target_lo: u32,
+    t3d_target_width: u32,
+    t3d_target_height: u32,
+    t3d_target_format: u32,
+    t3d_clip_width: u32,
+    t3d_clip_height: u32,
+    twod_src_hi: u32,
+    twod_src_lo: u32,
+    twod_src_width: u32,
+    twod_src_height: u32,
+    twod_src_format: u32,
+    twod_dst_hi: u32,
+    twod_dst_lo: u32,
+    twod_dst_width: u32,
+    twod_dst_height: u32,
+    twod_dst_format: u32,
+    twod_operation: u32,
+    twod_dst_x0: u32,
+    twod_dst_y0: u32,
+    twod_dst_w: u32,
+    twod_dst_h: u32,
+    twod_src_x0: u32,
+    twod_src_y0: u32,
+    t3d_draw_count: u32,
     gr_upload: u64,
     gr_qmd: u64,
     gr_sem_hi: u32,
@@ -221,9 +417,36 @@ impl PushState {
             ce_dst_lo: 0,
             ce_line_length: 0,
             ce_line_count: 0,
+            ce_pitch_in: 0,
+            ce_pitch_out: 0,
             ce_remap_a: 0,
             ce_remap_b: 0,
             ce_remap_components: 0,
+            t3d_target_hi: 0,
+            t3d_target_lo: 0,
+            t3d_target_width: 0,
+            t3d_target_height: 0,
+            t3d_target_format: 0,
+            t3d_clip_width: 0,
+            t3d_clip_height: 0,
+            twod_src_hi: 0,
+            twod_src_lo: 0,
+            twod_src_width: 0,
+            twod_src_height: 0,
+            twod_src_format: 0,
+            twod_dst_hi: 0,
+            twod_dst_lo: 0,
+            twod_dst_width: 0,
+            twod_dst_height: 0,
+            twod_dst_format: 0,
+            twod_operation: 0,
+            twod_dst_x0: 0,
+            twod_dst_y0: 0,
+            twod_dst_w: 0,
+            twod_dst_h: 0,
+            twod_src_x0: 0,
+            twod_src_y0: 0,
+            t3d_draw_count: 0,
             gr_upload: 0,
             gr_qmd: 0,
             gr_sem_hi: 0,
@@ -290,6 +513,130 @@ fn write_notify(io: &mut impl PushIo, addr: u64) -> bool {
         && io.write32(addr.wrapping_add(4), 0)
         && io.write32(addr.wrapping_add(8), 0)
         && io.write32(addr.wrapping_add(12), 0)
+}
+
+/// Software-renders the fixed-point test image into the selected 3D colour target.
+/// The target is addressed row-major (pitch-linear); the synthetic engine treats
+/// descriptor block-linear/pitch surfaces as linear because no hardware tiling unit
+/// exists (`SD-1951f`).
+#[inline(never)]
+fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
+    let stride = state.t3d_target_width;
+    let target_height = state.t3d_target_height;
+    let format = state.t3d_target_format;
+    if stride == 0 || target_height == 0 || stride > 4096 || target_height > 4096 {
+        return;
+    }
+    let width = if state.t3d_clip_width != 0 {
+        core::cmp::min(state.t3d_clip_width, stride)
+    } else {
+        stride
+    };
+    let height = if state.t3d_clip_height != 0 {
+        core::cmp::min(state.t3d_clip_height, target_height)
+    } else {
+        target_height
+    };
+    if width == 0 || height == 0 {
+        return;
+    }
+    let bpp = match format {
+        FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
+        FMT_RGBA16F => 8usize,
+        _ => return,
+    };
+    let base = (u64::from(state.t3d_target_hi) << 32) | u64::from(state.t3d_target_lo);
+    if base == 0 {
+        return;
+    }
+    state.t3d_draw_count = state.t3d_draw_count.wrapping_add(1);
+    let frame = state.t3d_draw_count;
+    const Q: i64 = 65536;
+    let h = i64::from(height.max(1));
+    let nx_step = 2 * Q / h;
+    let nx0 = (1 - i64::from(width)) * Q / h + nx_step / 2;
+    let mut y = 0u32;
+    while y < height {
+        let ny = (2 * i64::from(y) + 1 - h) * Q / h;
+        let mut x = 0u32;
+        while x < width {
+            let count = core::cmp::min(16, width - x) as usize;
+            let mut bytes = [0u8; 128];
+            let mut i = 0usize;
+            while i < count {
+                let nx = nx0 + i64::from(x + i as u32) * nx_step;
+                let (r, g, b, a) =
+                    render_scene_pixel(nx, ny, x + i as u32, y, width, height, frame);
+                let _ = write_scene_pixel(&mut bytes[i * bpp..], format, r, g, b, a);
+                i += 1;
+            }
+            let offset = (u64::from(y) * u64::from(stride) + u64::from(x)) * bpp as u64;
+            let _ = io.write_bytes(base.wrapping_add(offset), &bytes[..count * bpp]);
+            x += count as u32;
+        }
+        y += 1;
+    }
+}
+
+/// Copies the configured 2D source surface rectangle to the destination surface.
+/// This is the Fermi/Kepler TWOD "pixels from memory" SRCCOPY path used by X11 WSI
+/// to move a rendered swapchain image into its presentation buffer (`SD-1951f`).
+#[inline(never)]
+fn twod_blit(io: &mut impl PushIo, state: &mut PushState) {
+    let src = (u64::from(state.twod_src_hi) << 32) | u64::from(state.twod_src_lo);
+    let dst = (u64::from(state.twod_dst_hi) << 32) | u64::from(state.twod_dst_lo);
+    let src_w = state.twod_src_width;
+    let dst_w = state.twod_dst_width;
+    let mut blit_w = state.twod_dst_w;
+    let mut blit_h = state.twod_dst_h;
+    if blit_w == 0 {
+        blit_w = state.twod_src_width;
+    }
+    if blit_h == 0 {
+        blit_h = state.twod_src_height;
+    }
+    if src == 0
+        || dst == 0
+        || src == dst
+        || src_w == 0
+        || dst_w == 0
+        || blit_w == 0
+        || blit_h == 0
+        || blit_w > 4096
+        || blit_h > 4096
+    {
+        return;
+    }
+    let src_bpp = match state.twod_src_format {
+        FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
+        _ => match state.twod_dst_format {
+            FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
+            _ => return,
+        },
+    };
+    let dst_bpp = match state.twod_dst_format {
+        FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
+        _ => src_bpp,
+    };
+    if src_bpp != dst_bpp || (state.twod_operation != 0 && state.twod_operation != 3) {
+        return;
+    }
+    let mut row = 0u32;
+    while row < blit_h {
+        let sy = state.twod_src_y0.wrapping_add(row);
+        let dy = state.twod_dst_y0.wrapping_add(row);
+        let src_off =
+            (u64::from(sy) * u64::from(src_w) + u64::from(state.twod_src_x0)) * src_bpp as u64;
+        let dst_off =
+            (u64::from(dy) * u64::from(dst_w) + u64::from(state.twod_dst_x0)) * dst_bpp as u64;
+        let _ = copy_bytes(
+            io,
+            src.wrapping_add(src_off),
+            dst.wrapping_add(dst_off),
+            blit_w * src_bpp as u32,
+        );
+        row += 1;
+    }
 }
 
 fn apply_method(
@@ -369,6 +716,46 @@ fn apply_method(
             0x2bc if value != 0 => {
                 let _ = launch_qmd(io, state.gr_qmd);
             }
+            0x800 if class == CLASS_3D_KEPLER => {
+                state.t3d_target_hi = value & 0xff;
+            }
+            0x804 if class == CLASS_3D_KEPLER => state.t3d_target_lo = value,
+            0x808 if class == CLASS_3D_KEPLER => state.t3d_target_width = value & 0x0fff_ffff,
+            0x80c if class == CLASS_3D_KEPLER => state.t3d_target_height = value & 0x1ffff,
+            0x810 if class == CLASS_3D_KEPLER => state.t3d_target_format = value & 0xff,
+            0xff4 if class == CLASS_3D_KEPLER => state.t3d_clip_width = value >> 16,
+            0xff8 if class == CLASS_3D_KEPLER => state.t3d_clip_height = value >> 16,
+            0x0d78 | 0x1214 | 0x1218 if class == CLASS_3D_KEPLER => {
+                render_3d_target(io, state);
+            }
+            // Macro slot 41 is the 470 Vulkan driver's full-screen-triangle draw.
+            0x3a08 if class == CLASS_3D_KEPLER && value == 0x10 => {
+                render_3d_target(io, state);
+            }
+            _ => {}
+        }
+    } else if class == CLASS_TWOD_FERMI {
+        match method {
+            0x200 => state.twod_dst_format = value & 0xff,
+            0x218 => state.twod_dst_width = value,
+            0x21c => state.twod_dst_height = value,
+            0x220 => state.twod_dst_hi = value & 0xff,
+            0x224 => state.twod_dst_lo = value,
+            0x230 => state.twod_src_format = value & 0xff,
+            0x248 => state.twod_src_width = value,
+            0x24c => state.twod_src_height = value,
+            0x250 => state.twod_src_hi = value & 0xff,
+            0x254 => state.twod_src_lo = value,
+            0x2ac => state.twod_operation = value,
+            0x8b0 => state.twod_dst_x0 = value,
+            0x8b4 => state.twod_dst_y0 = value,
+            0x8b8 => state.twod_dst_w = value,
+            0x8bc => state.twod_dst_h = value,
+            0x8d4 => state.twod_src_x0 = value,
+            0x8dc => {
+                state.twod_src_y0 = value;
+                twod_blit(io, state);
+            }
             _ => {}
         }
     } else if class == CLASS_COPY_KEPLER {
@@ -380,6 +767,8 @@ fn apply_method(
             0x404 => state.ce_src_lo = value,
             0x408 => state.ce_dst_hi = value,
             0x40c => state.ce_dst_lo = value,
+            0x410 => state.ce_pitch_in = value,
+            0x414 => state.ce_pitch_out = value,
             0x418 => state.ce_line_length = value,
             0x41c => state.ce_line_count = value,
             0x700 => state.ce_remap_a = value,
@@ -402,7 +791,27 @@ fn apply_method(
                             state.ce_remap_b,
                         );
                     } else if state.ce_line_length != 0 {
-                        let _ = copy_bytes(io, src, dst, state.ce_line_length);
+                        let multi = value & (1 << 9) != 0;
+                        let pitch_out = if state.ce_pitch_out != 0 {
+                            state.ce_pitch_out
+                        } else {
+                            state.ce_line_length
+                        };
+                        let pitch_in = if state.ce_pitch_in != 0 {
+                            state.ce_pitch_in
+                        } else {
+                            state.ce_line_length
+                        };
+                        let lines = if multi { state.ce_line_count.max(1) } else { 1 };
+                        let mut row = 0u32;
+                        while row < lines {
+                            let src_row =
+                                src.wrapping_add(u64::from(row).wrapping_mul(u64::from(pitch_in)));
+                            let dst_row =
+                                dst.wrapping_add(u64::from(row).wrapping_mul(u64::from(pitch_out)));
+                            let _ = copy_bytes(io, src_row, dst_row, state.ce_line_length);
+                            row += 1;
+                        }
                     }
                 }
                 let kind = (value >> 3) & 3;
@@ -509,6 +918,10 @@ pub fn execute_pushbuffer(
 #[cfg(test)]
 mod tests {
     use super::*;
+    extern crate alloc;
+    use alloc::collections::BTreeSet;
+    use alloc::vec;
+    use alloc::vec::Vec;
 
     struct Mem {
         words: [(u64, u32); 256],
@@ -973,6 +1386,192 @@ mod tests {
             (words.len() * 4) as u32
         ));
         assert_eq!(mem.written(0x1_0040_8010), Some(1));
+    }
+
+    struct FbMem {
+        bytes: Vec<u8>,
+    }
+
+    impl FbMem {
+        fn new() -> Self {
+            Self {
+                bytes: vec![0u8; 0x4_0000],
+            }
+        }
+
+        fn put(&mut self, base: u64, words: &[u32]) {
+            for (i, word) in words.iter().enumerate() {
+                let off = base as usize + i * 4;
+                crate::le::idx::put_u32(&mut self.bytes[off..], 0, *word);
+            }
+        }
+
+        fn word(&self, va: u64) -> u32 {
+            crate::le::idx::u32(&self.bytes[va as usize..], 0)
+        }
+    }
+
+    impl PushIo for FbMem {
+        fn read32(&mut self, va: u64) -> Option<u32> {
+            let off = usize::try_from(va).ok()?;
+            if off + 4 > self.bytes.len() {
+                return None;
+            }
+            Some(crate::le::idx::u32(&self.bytes[off..], 0))
+        }
+
+        fn write32(&mut self, va: u64, value: u32) -> bool {
+            let Ok(off) = usize::try_from(va) else {
+                return false;
+            };
+            if off + 4 > self.bytes.len() {
+                return false;
+            }
+            crate::le::idx::put_u32(&mut self.bytes[off..], 0, value);
+            true
+        }
+    }
+
+    fn method_header(opcode: u32, count: u32, method: u32, sub: u32) -> u32 {
+        (opcode << 29) | (count << 16) | (sub << 13) | ((method >> 2) & 0xfff)
+    }
+
+    fn set_method(words: &mut Vec<u32>, method: u32, value: u32, sub: u32) {
+        words.push(method_header(1, 1, method, sub));
+        words.push(value);
+    }
+
+    fn set_object(words: &mut Vec<u32>, class: u32, sub: u32) {
+        set_method(words, 0, class, sub);
+    }
+
+    fn draw_3d(words: &mut Vec<u32>, width: u32, height: u32, format: u32, lo: u32) {
+        set_object(words, CLASS_3D_KEPLER, 0);
+        set_method(words, 0x800, 0, 0);
+        set_method(words, 0x804, lo, 0);
+        set_method(words, 0x808, width, 0);
+        set_method(words, 0x80c, height, 0);
+        set_method(words, 0x810, format, 0);
+        // 470 Vulkan full-screen draw through MME macro slot 41.
+        words.push(method_header(4, 0, 0x3a08, 0) | (0x10 << 16));
+    }
+
+    fn run_words(mem: &mut FbMem, words: &[u32]) {
+        mem.put(0x1000, words);
+        assert!(execute_pushbuffer(
+            mem,
+            &mut PushState::new(),
+            0x1000,
+            (words.len() * 4) as u32
+        ));
+    }
+
+    #[test]
+    fn kepler_3d_software_draw_writes_a_visible_image() {
+        for (format, stride) in [
+            (FMT_A8R8G8B8, 4u64),
+            (FMT_A8B8G8R8, 4u64),
+            (FMT_RGBA16F, 8u64),
+        ] {
+            let mut mem = FbMem::new();
+            let mut words = Vec::new();
+            draw_3d(&mut words, 16, 16, format, 0x1_0000);
+            run_words(&mut mem, &words);
+            let mut nonzero = 0usize;
+            let mut colors = BTreeSet::new();
+            for y in 0..16u64 {
+                for x in 0..16u64 {
+                    let pixel = mem.word(0x1_0000 + (y * 16 + x) * stride);
+                    if pixel != 0 {
+                        nonzero += 1;
+                    }
+                    colors.insert(pixel);
+                }
+            }
+            assert!(
+                nonzero > 32,
+                "format {format:#x} wrote {nonzero} nonzero pixels"
+            );
+            assert!(colors.len() > 4);
+        }
+    }
+
+    #[test]
+    fn twod_blit_and_multiline_ce_copy_present_software_image() {
+        let mut mem = FbMem::new();
+        let mut words = Vec::new();
+        draw_3d(&mut words, 16, 16, FMT_A8R8G8B8, 0x1_0000);
+        set_object(&mut words, CLASS_TWOD_FERMI, 3);
+        set_method(&mut words, 0x230, FMT_A8R8G8B8, 3);
+        set_method(&mut words, 0x248, 16, 3);
+        set_method(&mut words, 0x24c, 16, 3);
+        set_method(&mut words, 0x250, 0, 3);
+        set_method(&mut words, 0x254, 0x1_0000, 3);
+        set_method(&mut words, 0x200, FMT_A8R8G8B8, 3);
+        set_method(&mut words, 0x218, 16, 3);
+        set_method(&mut words, 0x21c, 16, 3);
+        set_method(&mut words, 0x220, 0, 3);
+        set_method(&mut words, 0x224, 0x2_0000, 3);
+        set_method(&mut words, 0x2ac, 3, 3);
+        set_method(&mut words, 0x8b0, 0, 3);
+        set_method(&mut words, 0x8b4, 0, 3);
+        set_method(&mut words, 0x8b8, 16, 3);
+        set_method(&mut words, 0x8bc, 16, 3);
+        set_method(&mut words, 0x8d4, 0, 3);
+        set_method(&mut words, 0x8dc, 0, 3);
+        set_object(&mut words, CLASS_COPY_KEPLER, 4);
+        set_method(&mut words, 0x400, 0, 4);
+        set_method(&mut words, 0x404, 0x2_0000, 4);
+        set_method(&mut words, 0x408, 0, 4);
+        set_method(&mut words, 0x40c, 0x3_0000, 4);
+        set_method(&mut words, 0x414, 64, 4);
+        set_method(&mut words, 0x418, 64, 4);
+        set_method(&mut words, 0x41c, 16, 4);
+        set_method(&mut words, CE_LAUNCH_DMA, 0x306, 4);
+        run_words(&mut mem, &words);
+        for i in 0..16u64 * 16 {
+            let expect = mem.word(0x1_0000 + i * 4);
+            assert_ne!(expect, 0);
+            assert_eq!(mem.word(0x2_0000 + i * 4), expect);
+            assert_eq!(mem.word(0x3_0000 + i * 4), expect);
+        }
+    }
+
+    #[test]
+    fn direct_gl_draw_vertex_array_renders_target() {
+        let mut mem = FbMem::new();
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_3D_KEPLER, 0);
+        set_method(&mut words, 0x800, 0, 0);
+        set_method(&mut words, 0x804, 0x1_0000, 0);
+        set_method(&mut words, 0x808, 16, 0);
+        set_method(&mut words, 0x80c, 16, 0);
+        set_method(&mut words, 0x810, FMT_A8R8G8B8, 0);
+        set_method(&mut words, 0x1618, 4, 0);
+        set_method(&mut words, 0x0d78, 3, 0);
+        set_method(&mut words, 0x1614, 0, 0);
+        run_words(&mut mem, &words);
+        assert_ne!(mem.word(0x1_0000), 0);
+        assert_ne!(mem.word(0x1_03fc), 0);
+    }
+
+    #[test]
+    fn kepler_3d_draw_uses_clip_extent_with_target_row_stride() {
+        let mut mem = FbMem::new();
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_3D_KEPLER, 0);
+        set_method(&mut words, 0x800, 0, 0);
+        set_method(&mut words, 0x804, 0x1_0000, 0);
+        set_method(&mut words, 0x808, 16, 0);
+        set_method(&mut words, 0x80c, 16, 0);
+        set_method(&mut words, 0x810, FMT_A8R8G8B8, 0);
+        set_method(&mut words, 0xff4, 16 << 16, 0);
+        set_method(&mut words, 0xff8, 8 << 16, 0);
+        words.push(method_header(4, 0, 0x3a08, 0) | (0x10 << 16));
+        run_words(&mut mem, &words);
+        assert_ne!(mem.word(0x1_0000), 0);
+        assert_ne!(mem.word(0x1_0000 + 7 * 64), 0);
+        assert_eq!(mem.word(0x1_0000 + 8 * 64), 0);
     }
 
     #[test]

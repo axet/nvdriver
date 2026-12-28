@@ -19,10 +19,6 @@
       824
     ],
     [
-      "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      728
-    ],
-    [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
       632
     ],
@@ -31,11 +27,15 @@
       504
     ],
     [
-      "nv_rs_codegen_audit::native_program::constants",
-      408
+      "<nv_rs_codegen_audit::pci::LinuxPci>::service_pmu_irq",
+      488
     ],
     [
       "<nv_rs_codegen_audit::ga10x_mem::Ga10xMem>::unmap4k_range_seen",
+      408
+    ],
+    [
+      "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
@@ -71,11 +71,15 @@
       328
     ],
     [
-      "nv_rs_codegen_audit::native_program::qmd",
-      312
+      "<nv_rs_core::gpu::pmu_init::Receiver>::receive::<nv_rs_core::gpu::pmu_dmem::BootstrapPort<nv_rs_codegen_audit::pci::IrqRegisters>>",
+      328
     ],
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::push_with",
+      312
+    ],
+    [
+      "nv_rs_codegen_audit::native_program::qmd",
       312
     ],
     [
@@ -85,13 +89,9 @@
     [
       "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
       296
-    ],
-    [
-      "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover_for::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
-      296
     ]
   ],
-  "object_sha256": "85f958aaa1942855d39def5a71f6fa94832c569cc02bb26f5424e1d3cd14a24a",
+  "object_sha256": "2fa311ae04e11e47377efba89b125a833d7806e6263c05923959a543a75f0287",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
