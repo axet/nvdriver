@@ -2631,9 +2631,14 @@ Existing entries keep their original numbers.
 - **nvdriver:** `nv_rs_gem_vmap_locked` refuses direct BAR1 kernel `vmap` (`-EOPNOTSUPP`) on userspace and untagged GEM
   objects (#1525). Only the DRM device's registered `drm_fbdev_ttm` `drm_fb_helper` client (`nv_rs_is_fbdev_ttm_client`,
   whose damage worker copies from a `vzalloc` shadow buffer via transient `vmap_local`/`vunmap_local` pairs) is tagged
-  `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation waits for
-  in-flight blits to drain before `iounmap`, and retries `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation
-  returns `-ENOMEM`, lands behind a dynamic BAR1 window (`bar1_cookie != 0`), or returns unscannable system memory.
+  `is_fbdev_client`: it refuses PRIME export (`-EOPNOTSUPP`), tracks `fbdev_vmap_active` so BAR1 revocation and
+  `nv_rs_gem_release_kms()` wait for in-flight blits to drain before `iounmap`, and retries
+  `NV_RS_KMS_ALLOC_FORCE_SYSMEM` when the initial allocation returns `-ENOMEM`, lands behind a dynamic BAR1 window
+  (`bar1_cookie != 0`), or returns unscannable system memory. The full-dirty fbdev path and cursor-shadow save/restore
+  instead use the KMS-private scoped mapping (`nv_kms.fbdev_vmap`/`fbdev_vunmap`, `kms_fbdev_vmap`/`kms_fbdev_vunmap`),
+  which accepts only pre-GSP static BAR1 video memory, counts holders in `bar1_vmap_count`, and is drained by
+  `kms_zap_mem_bar1_revokers()` before `free_memory()` or `kms_revoke_bar1()` unmaps or frees the aperture. Neither
+  scoped path times out or frees BAR1 while a holder is still active.
   Non-`fbdev_ttm` in-kernel DRM clients (such as `drm_log`, or `drm_fbdev_generic` on older kernels) allocate directly
   with `NV_RS_KMS_ALLOC_FORCE_SYSMEM` and `is_fbdev_client = false` so persistent kernel `vmap`s stay on page-backed
   system memory. On `C97E+` display GPUs, forced-sysmem scanout fails closed before GEM initialization if a
@@ -2649,7 +2654,9 @@ Existing entries keep their original numbers.
   (`bar1_cookie != 0`).
 - **Code:** `kernel-open/nvidia-drm/nvidia_rs_drm.c` (`nv_rs_has_c97e_window`, `nv_rs_free_fbdev_sgt`,
   `nv_rs_gem_create_nvkms_ext`, `nv_rs_fbdev_unmap_bar1`, `nv_rs_gem_vmap_locked`, `nv_rs_gem_prime_export`,
-  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`).
+  `nv_rs_is_fbdev_ttm_client`, `nv_rs_fbdev_mem_needs_sysmem`, `nv_rs_dumb_create`),
+  `kernel-open/nvidia-modeset/nvidia_rs_modeset.c` (`kms_fbdev_vmap`, `kms_fbdev_vunmap`,
+  `kms_zap_mem_bar1_revokers`).
 - **Status:** open.
 
 ### SD-88: from window class C97E on, the primary plane scans out an imported buffer with one DMA segment

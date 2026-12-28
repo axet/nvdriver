@@ -2844,6 +2844,7 @@ int run_tests(void) {
                 extract_function(source, "static void *nv_rs_kms_pages_vmap("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
+                extract_function(source, "static void nv_rs_gem_release_kms("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),
                 extract_function(source, "static bool nv_rs_has_window("),
@@ -2879,6 +2880,8 @@ typedef unsigned int pgprot_t;
 #define DRM_FBDEV_TTM_DRIVER_OPS 1
 #define NV_RS_HAVE_DRM_IOSYS_MAP 1
 #define READ_ONCE(x) (x)
+#define pr_info_ratelimited(...) ((void)0)
+#define pr_debug(...) ((void)0)
 #define container_of(ptr, type, member) ((type *)((char *)(ptr) - offsetof(type, member)))
 #define ERR_PTR(err) ((void *)(intptr_t)(err))
 #define PTR_ERR(ptr) ((long)(intptr_t)(ptr))
@@ -2971,11 +2974,11 @@ static pgprot_t nv_rs_kms_pages_prot(const struct nv_rs_kms_memory *m, pgprot_t 
     return p;
 }
 
-enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0 };
-struct drm_gem_object { int refs; const void *funcs; };
+enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_PRIME_FENCE_CTX = 1 };
+struct drm_gem_object { int refs; const void *funcs; u64 size; };
 static const int nv_rs_gem_object_funcs = 0;
 struct drm_device;
-struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; };
+struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; u8 is_gsp_rm; };
 struct nv_rs_drm_device {
     struct drm_device *dev;
     struct pci_dev *pdev;
@@ -3016,6 +3019,7 @@ static int iounmap_calls = 0;
 static int zap_calls = 0;
 static int prime_export_calls = 0;
 static int live_kms_mems = 0;
+static int free_memory_calls = 0;
 static int tracked_gems = 0;
 static int dma_mapped_count = 0;
 static int mock_sgt_alloc_err = 0;
@@ -3062,6 +3066,12 @@ static void nv_rs_gem_zap_mappings(struct drm_gem_object *obj) {
     zap_calls++;
 }
 static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+}
+static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+}
+static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem) {
     (void)nv_gem;
 }
 static struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flags) {
@@ -3175,6 +3185,7 @@ static void mock_kms_free_memory(struct nv_rs_kms_device *kms,
     mutex_destroy(&m->bar1_lock);
     free(m);
     live_kms_mems--;
+    free_memory_calls++;
 }
 
 static struct {
@@ -3187,8 +3198,9 @@ static struct {
 
 static int drm_gem_object_init(struct drm_device *dev, struct drm_gem_object *obj,
                                size_t size) {
-    (void)dev; (void)size;
+    (void)dev;
     obj->refs = 1;
+    obj->size = size;
     return 0;
 }
 
@@ -3264,11 +3276,26 @@ static void *revoke_worker(void *arg) {
     return NULL;
 }
 
+struct release_thread_arg {
+    struct nv_rs_gem_object *gem;
+    struct nv_rs_kms_device *kms;
+    volatile int release_started;
+    volatile int release_finished;
+};
+
+static void *release_worker(void *arg) {
+    struct release_thread_arg *a = (struct release_thread_arg *)arg;
+    a->release_started = 1;
+    nv_rs_gem_release_kms(a->gem, a->kms);
+    a->release_finished = 1;
+    return NULL;
+}
+
 int run_fbdev_ttm_tests(void) {
     struct pci_dev mock_pdev = { .dev = { .dummy = 1 } };
     struct nv_rs_drm_device nv_dev = {
         .pdev = &mock_pdev,
-        .caps = { .display_present = true, .window_channel_class = 0xc67eU },
+        .caps = { .display_present = true, .window_channel_class = 0xc67eU, .is_gsp_rm = 1 },
     };
     struct drm_file kernel_fp = { .filp = NULL };
     struct drm_file other_kernel_fp = { .filp = NULL };
@@ -3603,9 +3630,76 @@ int run_fbdev_ttm_tests(void) {
     return 0;
 }
 
+static int run_release_kms_drain_test(void)
+{
+    struct pci_dev mock_pdev = { .dev = { .dummy = 1 } };
+    struct nv_rs_drm_device nv_dev = {
+        .pdev = &mock_pdev,
+        .caps = { .display_present = true, .window_channel_class = 0xc67eU, .is_gsp_rm = 1 },
+    };
+    struct drm_file kernel_fp = { .filp = NULL };
+    struct drm_fb_helper fbh = { .client = { .file = &kernel_fp } };
+    struct drm_device dev = { .dev_private = &nv_dev, .fb_helper = &fbh };
+    struct drm_mode_create_dumb args;
+    struct nv_rs_gem_object *gem;
+    struct nv_rs_kms_device *kms = (struct nv_rs_kms_device *)(uintptr_t)0x1ULL;
+    struct iosys_map map;
+    struct release_thread_arg rarg;
+    struct timespec ts;
+    pthread_t th;
+    int wait_rc = 0, prev_frees = free_memory_calls, prev_unmaps = iounmap_calls;
+    bool blocked;
+
+    nv_dev.dev = &dev;
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&kernel_fp, &dev, &args) != 0)
+        return 1;
+    gem = last_created_gem;
+    if (!gem || !gem->is_fbdev_client || !gem->kms_mem->is_vidmem)
+        return 2;
+    memset(&map, 0, sizeof(map));
+    if (nv_rs_gem_vmap_locked(gem, &map) != 0 || gem->fbdev_vmap_active != 1U)
+        return 3;
+
+    memset(&rarg, 0, sizeof(rarg));
+    rarg.gem = gem;
+    rarg.kms = kms;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0)
+        return 4;
+    if (pthread_create(&th, NULL, release_worker, &rarg) != 0)
+        return 5;
+    ts.tv_sec += 5;
+    pthread_mutex_lock(&nv_rs_fbdev_vmap_wq.m);
+    while (nv_rs_fbdev_vmap_wq.waiters == 0U && wait_rc == 0)
+        wait_rc = pthread_cond_timedwait(&nv_rs_fbdev_vmap_wq.waiting_c,
+                                         &nv_rs_fbdev_vmap_wq.m, &ts);
+    pthread_mutex_unlock(&nv_rs_fbdev_vmap_wq.m);
+    blocked = rarg.release_started && !rarg.release_finished &&
+              free_memory_calls == prev_frees && gem->kms_mem != NULL;
+    nv_rs_gem_vunmap(&gem->base, &map);
+    pthread_join(th, NULL);
+    if (wait_rc != 0 || !blocked || !rarg.release_finished)
+        return 6;
+    if (free_memory_calls != prev_frees + 1 || gem->kms_mem != NULL ||
+        gem->fbdev_vmap_active != 0U || gem->fbdev_bar1_io != NULL ||
+        iounmap_calls != prev_unmaps + 1)
+        return 7;
+    drm_gem_object_put(&gem->base);
+    if (live_kms_mems != 0 || tracked_gems != 0)
+        return 8;
+    return 0;
+}
+
 int main(void)
 {
-    return run_fbdev_ttm_tests();
+    int rc = run_fbdev_ttm_tests();
+    if (rc != 0)
+        return rc;
+    rc = run_release_kms_drain_test();
+    return rc == 0 ? 0 : 100 + rc;
 }
 """
         )
