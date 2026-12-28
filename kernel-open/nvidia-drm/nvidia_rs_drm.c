@@ -7023,12 +7023,19 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 				commit.cursor_mem = READ_ONCE(cur_fb->nv_gem->kms_mem);
 		}
 		{
+			struct drm_plane_state *new_ps = crtc->primary ?
+				drm_atomic_get_new_plane_state(state, crtc->primary) : NULL;
+			struct drm_plane_state *new_cs = crtc->cursor ?
+				drm_atomic_get_new_plane_state(state, crtc->cursor) : NULL;
 			int tries;
 
-			if (ps && ps->fb)
+			/* Only the plane whose state changed in this commit needs its
+			 * shadow refreshed in BAR1: cursor moves leave the primary
+			 * surface alone and must not recopy the whole 1440x900 frame. */
+			if (new_ps && ps && ps->fb)
 				commit_rc = nv_rs_gem_kepler_shadow_sync_bar1(
 					to_nv_fb(ps->fb)->nv_gem);
-			if (!commit_rc && cs && cs->fb && cs->visible)
+			if (!commit_rc && new_cs && cs && cs->fb && cs->visible)
 				commit_rc = nv_rs_gem_kepler_shadow_sync_bar1(
 					to_nv_fb(cs->fb)->nv_gem);
 			for (tries = 0; !commit_rc && tries < 3; tries++) {
