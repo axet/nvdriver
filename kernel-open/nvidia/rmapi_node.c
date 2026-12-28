@@ -4159,6 +4159,8 @@ void nv_rs_rmapi_os_kernel_unmap_video(u64 address);
 void *nv_rs_rmapi_os_kernel_address(u64 token);
 u32 nv_rs_rmapi_os_kernel_write(u32 gpu_id, u64 token, u64 offset, const u8 *bytes, size_t length);
 u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, size_t length);
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u64(u32 gpu_id, u64 token, u64 offset,
                                       u64 expected, u64 desired, u64 *prev_out);
 u32 nv_rs_rmapi_os_kernel_cmpxchg_u32(u32 gpu_id, u64 token, u64 offset,
@@ -7532,6 +7534,59 @@ u32 nv_rs_rmapi_os_kernel_read(u32 gpu_id, u64 token, u64 offset, u8 *bytes, siz
     }
     mutex_unlock(&nv_rs_rmapi_alloc_lock);
     return rc;
+}
+
+/* Finds up to max_outs rustmark 0.3.1 64-byte uniform blocks in a mapped system
+ * memory allocation range and returns their offsets from the range start, plus
+ * the newest matching block's 16 words. Used by the synthetic Kepler renderer
+ * (`SD-1951f`) to read pick/zoom and VRAM-cube state without a per-byte copy. */
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out)
+{
+    struct nv_rs_rmapi_alloc *alloc;
+    u64 total;
+    u64 i;
+    u32 count = 0;
+
+    if (!offs_out || !words_out || !best_time_out || max_outs == 0)
+        return 0;
+    mutex_lock(&nv_rs_rmapi_alloc_lock);
+    alloc = nv_rs_rmapi_alloc_find(token);
+    if (!alloc || alloc->external_dma) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    total = alloc->count << PAGE_SHIFT;
+    if (offset > total || length > total - offset) {
+        mutex_unlock(&nv_rs_rmapi_alloc_lock);
+        return 0;
+    }
+    if (nv_rs_rmapi_kernel_mapped_locked(alloc) == 0 && length >= 64) {
+        const u8 *base = (const u8 *)alloc->kernel + offset;
+
+        for (i = 0; i + 64 <= length;) {
+            const u32 *w = (const u32 *)(base + i);
+
+            if (READ_ONCE(w[2]) == 0x3e6147aeU && READ_ONCE(w[3]) == 0x41c00000U &&
+                READ_ONCE(w[4]) == 0x3f800000U && READ_ONCE(w[5]) == 0x3f19999aU &&
+                READ_ONCE(w[10]) == 0x3f0ccccdU) {
+                if (count < max_outs)
+                    offs_out[count++] = i;
+                if (READ_ONCE(w[0]) >= *best_time_out) {
+                    u32 j;
+
+                    for (j = 0; j < 16; j++)
+                        words_out[j] = READ_ONCE(w[j]);
+                    *best_time_out = READ_ONCE(w[0]);
+                }
+                i += 64;
+            } else {
+                i += 4;
+            }
+        }
+    }
+    mutex_unlock(&nv_rs_rmapi_alloc_lock);
+    return count;
 }
 
 struct nv_rs_dma_check_ctx {

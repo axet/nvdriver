@@ -669,6 +669,18 @@ u32 nv_rs_rmapi_os_kernel_read_u64_status(u32 gpu, u64 token, u64 offset, u64 *v
     *value = fake_sem_value;
     return 0;
 }
+u32 nv_rs_rmapi_os_scan_rustmark(u64 token, u64 offset, u64 length, u64 *offs_out,
+                                 u32 max_outs, u32 *words_out, u32 *best_time_out)
+{
+    (void)token;
+    (void)offset;
+    (void)length;
+    (void)offs_out;
+    (void)max_outs;
+    (void)words_out;
+    (void)best_time_out;
+    return 0;
+}
 u32 nv_rs_rmapi_os_kernel_write(u32, u64 token, u64 offset, const uint8_t *bytes, size_t length)
 {
     if (shared_sem_matches(token)) {
