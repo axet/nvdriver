@@ -1844,6 +1844,17 @@ struct nv_rs_kms_device {
 	bool kep_head_submitted[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_done[NV_RS_KMS_MAX_HEADS];
 	bool kep_head_logged[NV_RS_KMS_MAX_HEADS];
+	/* Last SOR/timing state B1 brought up; page flips and cursor moves keep
+	 * the live link instead of re-running SOR power/route every commit. */
+	bool kep_b1_mode_valid;
+	struct nv_rs_kms_mode_timings kep_b1_mode;
+	u32 kep_b1_mode_sor;
+	u32 kep_b1_mode_sor_head;
+	u32 kep_b1_mode_sor_proto;
+	u32 kep_b1_mode_sor_clock;
+	u32 kep_b1_mode_or;
+	u32 kep_b1_mode_out_w;
+	u32 kep_b1_mode_out_h;
 	/* Last cursor Core state logged with kep_cursor_log=1. */
 	bool kep_cursor_log_valid;
 	u32 kep_cursor_log_ctrl;
@@ -6895,6 +6906,7 @@ static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev)
 		dev->kep_head_disable_pending[h] = false;
 		dev->kep_head_disable_sync_off[h] = 0;
 	}
+	dev->kep_b1_mode_valid = false;
 
 	if (!q.chan_touched && !q.bus_master_on && !q.bar0 && !q.aux &&
 	    !q.inst && !q.inst_token && !q.crc_va && !q.crc_token &&
@@ -7513,6 +7525,7 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 		      NV_KEP_CURSOR_IMM_FREE) & 0x3fU);
 
 	dev->kep_quiesce_confirmed = false;
+	dev->kep_b1_mode_valid = false;
 	dev->kep_b1_ready = true;
 	pr_info("nvidia_rs_modeset: Kepler B1 ready (inst %#llx, SOR%u head%u proto %u clock %#x, ch ctl %#x/%#x curs ctl %#x)\n",
 		(unsigned long long)dev->kep_inst_vram, dev->kep_sor,
@@ -11083,6 +11096,7 @@ static bool kep_b1_finish_pending_disable(struct nv_rs_kms_device *dev, u32 head
 	dev->kep_head_logged[head] = false;
 	dev->kep_head_disable_pending[head] = false;
 	dev->kep_head_disable_sync_off[head] = 0;
+	dev->kep_b1_mode_valid = false;
 	pr_info("nvidia_rs_modeset: Kepler B1 head%u disable confirmed on retry\n",
 		head);
 	return true;
@@ -14767,6 +14781,52 @@ static void kms_kepler_lut_commit(struct nv_rs_kms_device *dev)
 	dev->kep_lut_pending = false;
 }
 
+/* Whether the live B1 link already carries this head's mode and SOR routing.
+ * A redundant SOR_SET_CONTROL resets the GPU-side DP link, so only a first
+ * bring-up or a mode/route change should re-run SOR power and link setup. */
+static bool kep_b1_sor_mode_matches(const struct nv_rs_kms_device *dev,
+				    const struct nv_rs_kms_head_commit *commit,
+				    u32 or, u32 out_w, u32 out_h)
+{
+	const struct nv_rs_kms_mode_timings *m = &commit->mode;
+	const struct nv_rs_kms_mode_timings *p = &dev->kep_b1_mode;
+
+	if (!dev->kep_b1_mode_valid)
+		return false;
+	return dev->kep_b1_mode_sor == dev->kep_sor &&
+	       dev->kep_b1_mode_sor_head == dev->kep_sor_head &&
+	       dev->kep_b1_mode_sor_proto == dev->kep_sor_proto &&
+	       dev->kep_b1_mode_sor_clock == dev->kep_sor_clock &&
+	       dev->kep_b1_mode_or == or &&
+	       dev->kep_b1_mode_out_w == out_w &&
+	       dev->kep_b1_mode_out_h == out_h &&
+	       p->pixel_clock_khz == m->pixel_clock_khz &&
+	       p->hdisplay == m->hdisplay &&
+	       p->hsync_start == m->hsync_start &&
+	       p->hsync_end == m->hsync_end &&
+	       p->htotal == m->htotal &&
+	       p->vdisplay == m->vdisplay &&
+	       p->vsync_start == m->vsync_start &&
+	       p->vsync_end == m->vsync_end &&
+	       p->vtotal == m->vtotal &&
+	       p->flags == m->flags;
+}
+
+static void kep_b1_store_sor_mode(struct nv_rs_kms_device *dev,
+				  const struct nv_rs_kms_mode_timings *m,
+				  u32 or, u32 out_w, u32 out_h)
+{
+	dev->kep_b1_mode = *m;
+	dev->kep_b1_mode_sor = dev->kep_sor;
+	dev->kep_b1_mode_sor_head = dev->kep_sor_head;
+	dev->kep_b1_mode_sor_proto = dev->kep_sor_proto;
+	dev->kep_b1_mode_sor_clock = dev->kep_sor_clock;
+	dev->kep_b1_mode_or = or;
+	dev->kep_b1_mode_out_w = out_w;
+	dev->kep_b1_mode_out_h = out_h;
+	dev->kep_b1_mode_valid = true;
+}
+
 /*
  * Kepler head commit (REA §B9.1.6). Rebuilds the head timing/control, the core
  * dummy surface, and the base scanout surface every commit. The core channel
@@ -14801,6 +14861,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	u32 cursor_ctxdma = 0U;
 	int link_rc;
 	int validate_rc;
+	bool sor_reinit;
 
 	if (!dev->kep_bar0 || !core_pb->cpu_va || !base_pb->cpu_va ||
 	    !dev->kep_sync_ready || !dev->kep_sync_va)
@@ -14915,6 +14976,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		dev->kep_head_logged[head] = false;
 		dev->kep_head_disable_pending[head] = false;
 		dev->kep_head_disable_sync_off[head] = 0;
+		dev->kep_b1_mode_valid = false;
 		return 0;
 	}
 
@@ -15089,12 +15151,19 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	if (validate_rc != 0)
 		return validate_rc;
 
-	/* Core channel: SOR route + head flush order. Not kicked yet. */
-	if (kms_kepler_sor_up(dev, true) != 0)
-		return -EBUSY;
-	link_rc = kep_sor_restore_regs(dev);
-	if (link_rc != 0)
-		return link_rc;
+	/* Core channel: SOR route + head flush order. Not kicked yet. Only a new
+	 * mode/route re-powers and re-restores SOR; ordinary flips and cursor
+	 * updates leave the live DP link alone (no per-flip flicker). */
+	sor_reinit = !kep_b1_sor_mode_matches(dev, commit, or, out_w, out_h);
+	if (sor_reinit) {
+		if (kms_kepler_sor_up(dev, true) != 0)
+			return -EBUSY;
+		link_rc = kep_sor_restore_regs(dev);
+		if (link_rc != 0)
+			return link_rc;
+	} else {
+		link_rc = 0;
+	}
 	/* kep_dump_ranges=2: which of the steps below disturbs the head's live
 	 * 0x616000 block? Site order follows the writes. */
 	kep_b1_dump_step(dev, "step-sorup");
@@ -15115,11 +15184,13 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	/* sor907d_ctrl: proto << 8 | BIT(head), the inherited DP protocol and the head
-	 * this commit actually drives (the SOR's head bit is the only head->SOR link). */
-	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
-			NV_KEP_CORE_SOR_SET_CTRL(dev->kep_sor),
-			(dev->kep_sor_proto ? dev->kep_sor_proto : NVDISP_SOR_PROTO_DP_A) << 8 |
-			((u32)1U << head));
+	 * this commit actually drives (the SOR's head bit is the only head->SOR link).
+	 * The method resets the GPU-side link, so push it only on SOR/mode bring-up. */
+	if (sor_reinit)
+		nvdisp_pb_push1(core_pb, &dev->kep_core_put,
+				NV_KEP_CORE_SOR_SET_CTRL(dev->kep_sor),
+				(dev->kep_sor_proto ? dev->kep_sor_proto : NVDISP_SOR_PROTO_DP_A) << 8 |
+				((u32)1U << head));
 
 	nvdisp_pb_push1(core_pb, &dev->kep_core_put,
 			hbase + NV_KEP_HEAD_SCALER, 0U);
@@ -15283,7 +15354,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 	 * the SOR_SET_CONTROL method reset the GPU-side link window. Rewrite it
 	 * after the kick, when the routing is live, to test whether the
 	 * interlocked apply or the link retrain is what clears it. */
-	{
+	if (sor_reinit) {
 		int reassert_rc = 0;
 
 		if (kep_sor_reassert || kep_sor_full_restore) {
@@ -15324,7 +15395,7 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 
 	/* Run-38: the kicked SOR_SET_CONTROL has reset the GPU-side link by now,
 	 * so re-power/re-clock the SOR and bring the sink up from this point. */
-	{
+	if (sor_reinit) {
 		int link_up_rc = kep_b1_link_up(dev, head);
 
 		if (link_rc == 0)
@@ -15350,6 +15421,8 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 		return link_rc;
 	}
 	dev->kep_head_done[head] = true;
+	if (sor_reinit)
+		kep_b1_store_sor_mode(dev, m, or, out_w, out_h);
 
 	/* Latch the cursor screen position through the CursorImm PIO window
 	 * (cl917a SET_CURSOR_HOT_SPOT_POINTS_OUT +0x84, UPDATE +0x80) now that
