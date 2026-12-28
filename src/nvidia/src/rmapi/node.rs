@@ -1355,6 +1355,30 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 len: 2,
             });
         }
+        // 470 display caps queries take a user pointer in a 16-byte block and write
+        // the caps bytes through it (0x50700701: 1 byte; 0x00730101: 2 bytes).
+        if cmd == crate::rmapi::ctrl_ext8::CMD_DISP50_0701
+            && params.len() == 16
+            && word(params, 4) == 1
+        {
+            let ptr = quad(params, 8);
+            return (ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 1,
+            });
+        }
+        if cmd == crate::rmapi::ctrl_ext9::CMD_DISP73_0101
+            && params.len() == 16
+            && word(params, 0) == 2
+        {
+            let ptr = quad(params, 8);
+            return (ptr != 0).then_some(Nested {
+                input: ptr,
+                output: ptr,
+                len: 2,
+            });
+        }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
             return (count != 0 && count <= CHANNEL_LIST_MAX).then(|| Nested {
@@ -1914,6 +1938,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     ) -> NvStatus {
         let sent = word(top, 44);
         let result = self.map_memory_580(os, caller, top);
+        if result == status::OK && crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            // 470 returns the caller's NVOS33 flags unchanged [O].
+            set_word(top, 44, sent);
+        }
         if self.userspace_from_r620_for(file_owner, caller.owner) {
             set_word(
                 top,
@@ -2881,10 +2909,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
     }
 
     /// The stand-in memory object that lets `NV_ESC_RM_MAP_MEMORY_DMA` map a compute object
-    /// (`*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as stock 580.196.07
-    /// `_nv041217rm` (`kgrobjSetComputeMmio`) -> `_nv041180rm` and `_nv041209rm`
-    /// (`kgrobjGetMemInterMapParams`) allow on MMU-v2 GPUs: one 4 KiB page of kind
-    /// SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
+    /// (`0xa0c0` Kepler and `*_COMPUTE_A/B`, class `0xc0c0`/`0xc1c0` and `0xc3c0..=0xcfc0`), as
+    /// stock `kgrobjSetComputeMmio` (`_nv041217rm` in 580.196.07) allows: one 4 KiB page of
+    /// kind SMSKED_MESSAGE whose address the GPU ignores. The object owns no video memory, so its
     /// backing has zero bytes and nothing is pinned, scrubbed or released for it. `None` for
     /// every other handle, which keeps `INVALID_OBJECT_HANDLE`.
     pub fn compute_mmio_object(
@@ -3944,8 +3971,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     return status::OK;
                 }
                 match self.classes.record_dma_map(record) {
-                    Ok(Some(old)) => {
-                        if let Some(old_backing) = old.phys_backing {
+                    Ok(old) => {
+                        if let Some(old) = old
+                            && let Some(old_backing) = old.phys_backing
+                        {
                             self.classes.unpin_and_release_backing(
                                 os,
                                 engine,
@@ -3954,8 +3983,14 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                                 old_backing,
                             );
                         }
+                        engine.kepler_dma_map(
+                            plan.gpu,
+                            plan.va_aligned,
+                            plan.map_len_aligned,
+                            plan.mem_off_aligned,
+                            backing,
+                        );
                     }
-                    Ok(None) => {}
                     Err(rec_st) => {
                         let undo = if !engine.has_engine() {
                             status::OK
@@ -4148,6 +4183,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .consume_dma_map(client, dma, rec.memory, va, unmap_size)
         {
+            engine.kepler_dma_unmap(rec.gpu, va, unmap_size);
             if removed_full {
                 if let Some(b) = removed_rec.phys_backing {
                     self.classes.unpin_and_release_backing(
@@ -4164,6 +4200,17 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             self.classes.retry_pending_native_root_releases(engine);
         }
         status::OK
+    }
+
+    /// The active interface's allocation parameter block for `class`, clipped to `block`.
+    /// 470's `NV_MEMORY_ALLOCATION_PARAMS` is 120 bytes (no `numaNode`) where 580's is 128,
+    /// and its `0xc2` block is 8 bytes where 580's is 24; internal 128-byte builders pass the
+    /// exact slice `Server::alloc` checks.
+    fn active_alloc_params(class: u32, block: &mut [u8]) -> &mut [u8] {
+        match crate::rmapi::abi::parameter_size(class, true) {
+            Ok(len) if (len as usize) <= block.len() => &mut block[..len as usize],
+            _ => block,
+        }
     }
 
     /// `NV_ESC_RM_VID_HEAP_CONTROL` (`0x4a`, `NVOS32_PARAMETERS` 0xb8 bytes, status at `+0x14`):
@@ -4308,9 +4355,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
+                let params = Self::active_alloc_params(class, &mut block);
                 let st = self
                     .server
-                    .alloc(caller, &mut req, true, &mut block, &mut bound);
+                    .alloc(caller, &mut req, true, params, &mut bound);
                 let out_attr = word(&block, 24);
                 let mut out_fmt = word(&block, 32);
                 // On Turing+ (GSP-RM) GPUs, choose exact uncompressed VRAM PTE kind matching
@@ -4588,8 +4636,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                     engine,
                     nested: &mut [],
                 };
+                let params = Self::active_alloc_params(0xc2, &mut p);
                 self.server
-                    .alloc(caller, &mut alloc, true, &mut p, &mut bound)
+                    .alloc(caller, &mut alloc, true, params, &mut bound)
             };
             if result == status::OK {
                 set_word(top, 8, alloc.new);
@@ -4678,9 +4727,10 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             engine,
             nested: &mut [],
         };
+        let params = Self::active_alloc_params(class, &mut block);
         let result = self
             .server
-            .alloc(caller, &mut alloc, true, &mut block, &mut bound);
+            .alloc(caller, &mut alloc, true, params, &mut bound);
         if result != status::OK {
             return result;
         }
@@ -7527,9 +7577,16 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 .display_fuse
                 .filter(|_| failed(values[0]))
                 .map(|old| old.jtag);
+            // Kepler (GK107) has no fuse block: 0x21c04 reads the unimplemented sentinel
+            // 0xbadf_1000 while 470's display HAL treats the display as present [O].
+            let fuse = if facts.is_kepler() && values[1] == 0xbadf_1000 {
+                0
+            } else {
+                values[1]
+            };
             facts.display_fuse = Some(DisplayFuse {
                 jtag: jtag.unwrap_or(values[0]),
-                fuse: values[1],
+                fuse,
             });
         }
         facts.attach_regs_attempted = true;

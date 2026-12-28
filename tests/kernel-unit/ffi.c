@@ -289,6 +289,7 @@ struct nv_rs_pci *nv_rs_rmapi_kepler_pci_get(u32 gpu_id)
 
 void nv_rs_rmapi_kepler_scrub_lock(void) {}
 void nv_rs_rmapi_kepler_scrub_unlock(void) {}
+void nv_rs_kepler_stub_kick(void) {}
 
 int nv_rs_uvm_alloc_pt_page(uint64_t *phys, void **cpu)
 {

@@ -243,6 +243,7 @@ pub const CMD_PERF_SET_CUDA_LIMIT: u32 = 0x80_1909;
 pub const CMD_GPU_INFO_V1: u32 = 0x2080_0101;
 pub const CMD_GPU_INFO_V2: u32 = 0x2080_0102;
 pub const CMD_GPU_BYTE_TABLE_470: u32 = 0x2080_0159;
+pub const CMD_GPU_470_0161: u32 = 0x2080_0161;
 pub const CMD_CE_GET_CAPS_470: u32 = 0x2080_2a01;
 pub const CMD_GPU_NAME_STRING: u32 = 0x2080_0110;
 pub const CMD_GPU_SHORT_NAME_STRING: u32 = 0x2080_0111;
@@ -3850,13 +3851,13 @@ impl GpuFacts {
             .map_or(MmuFormat::Ver2, ArchFamily::mmu_format)
     }
     /// Big page size of a space that names none on this chip (`vaspace::default_big_page`).
-    /// GM10x (arch 0x11: GM107, GM108) is the family whose instance block has no
-    /// per-space big page bit (`ChipProfile::supports_per_vas_big_page`).
+    /// Kepler and GM10x (arch 0x0e/0x0f/0x10/0x11) have no per-space big page bit
+    /// (`ChipProfile::supports_per_vas_big_page`) and answer 128 KiB [O on GK107 0x801806].
     pub fn default_big_page(&self) -> u32 {
         let family = ArchFamily::from_boot42_arch(self.arch()[0] >> 4);
         vaspace::default_big_page(
             self.mmu_format(),
-            !matches!(family, Some(ArchFamily::Maxwell1)),
+            !matches!(family, Some(ArchFamily::Kepler | ArchFamily::Maxwell1)),
         )
     }
     /// Total usable framebuffer size, including the driver's existing 512 MiB fallback
@@ -4005,6 +4006,13 @@ impl GpuFacts {
     pub fn is_gv100(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         (architecture, implementation) == (0x140, 0)
+    }
+    /// GK107 (`arch 0x0e0`, implementation 7) under the R470 interface.
+    pub fn is_r470_gk107(&self) -> bool {
+        let [architecture, implementation, _] = self.arch();
+        crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+            && architecture == 0x0e0
+            && implementation == 7
     }
     /// Does this driver hold the GPU to the power limit of `nvidia-smi -pl`? Only the runtime
     /// engine of GV100 does (`PowerCapGovernor`), so not with `runtime_engines=0`. A chip that
@@ -4376,6 +4384,10 @@ impl GpuFacts {
             tpc_masks: [0x7f, 0x7f, 0x7f, 0x7f, 0x3f, 0x3f, 0, 0],
         };
         self.gr_fs.or(self.uses_gsp_rm().then_some(layout))
+    }
+    /// Kepler GK10x/GK11x (`arch()[0]` `0x0e0..=0x100`).
+    pub fn is_kepler(&self) -> bool {
+        matches!(self.arch()[0], 0x0e0..=0x100)
     }
     /// Any pre-GSP GPU (Kepler GK10x, Maxwell GM10x/GM20x, Pascal GP100..GP108,
     /// Volta GV100, Xavier GV11B).
@@ -5097,7 +5109,7 @@ pub fn put_virtualization_mode(params: &mut [u8], mode: u32, grid_supported: boo
 /// 0x800289 `NV0080_CTRL_CMD_GPU_GET_VIRTUALIZATION_MODE` (8 bytes): mode word and the GRID
 /// byte; the three bytes after it are not written. Modes 3 and 4 need a vGPU hypervisor
 /// host, which Linux bare metal is not (`os_is_vgx_hyper` is false).
-pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
+pub fn virtualization_mode(grid_supported: bool, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
     if params.len() < 4 {
         return status::INVALID_PARAM_STRUCT;
     }
@@ -5108,7 +5120,7 @@ pub fn virtualization_mode(system: &SystemProps, gpu: &GpuProps, params: &mut [u
     } else {
         0
     };
-    put_virtualization_mode(params, mode, system.grid_supported);
+    put_virtualization_mode(params, mode, grid_supported);
     status::OK
 }
 
@@ -5225,6 +5237,10 @@ pub fn gpu_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     };
     let name: &[u8] = if gsp_name_len > 0 {
         &gpu.gpu_name[..gsp_name_len]
+    } else if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 && device == 0x0fe9 {
+        // [O] stock 470.256.02 answers the GT 750M Mac Edition (10de:0fe9) without
+        // the " Mac Edition" suffix.
+        b"NVIDIA GeForce GT 750M"
     } else if let Some(name) = product_name {
         name
     } else {
@@ -5282,6 +5298,8 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     clear(params);
     let arch = (gpu.boot0 >> 20) & 0x1ff;
     let short: &[u8] = match arch {
+        // 470.256.02 on GK107 (10de:0fe9, PMC_BOOT_0 0x0e72_90a2).
+        0x0e7 => b"GK107",
         0x117 if matches!(gpu.pci_device_id >> 16, 0x1380 | 0x1391) => b"GM107-A",
         0x110..=0x11f => b"GM10x",
         0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
@@ -5564,9 +5582,12 @@ fn gpu_info_v1_for_gpu(gpu: &GpuFacts, params: &[u8], nested: &mut [u8]) -> NvSt
     for i in 0..count {
         let entry = &mut nested[i * 8..i * 8 + 8];
         let idx = get(entry, 0);
-        let val = if r470 && matches!(idx, 0x20 | 0x21 | 0x26) {
-            // 470 userspace queries 0x21 and 0x26 on GK107, which 580's V2
-            // rejects; 470's own V1 answers them with zero.
+        let val = if r470 && idx == 0x26 {
+            // 470 userspace queries 0x26 on GK107, which 580's V2 rejects; 470's
+            // own V1 answers it with 0xffffffff [O].
+            u32::MAX
+        } else if r470 && matches!(idx, 0x20 | 0x21) {
+            // 470 userspace queries 0x21 on GK107; 470's own V1 answers it with zero [O].
             0
         } else {
             match gpu_info_lookup(
@@ -5586,22 +5607,135 @@ fn gpu_info_v1_for_gpu(gpu: &GpuFacts, params: &[u8], nested: &mut [u8]) -> NvSt
     status::OK
 }
 
-/// The fixed Kepler CE caps word returned by 470 `0x20802a01` and `0x20802a03` for
-/// COPY0/COPY1 and their decompression counterparts.
-///
-/// stock divergence SD-1951: the Kepler caps value is fixed here rather than queried
-/// from the chip's CE HAL.
-fn ce_caps_470(engine: u32) -> Option<u16> {
+/// The Kepler CE caps word returned by 470 `0x20802a01` and `0x20802a03`: the 470
+/// handler `_nv038650rm` accepts copy engine types 9..=18, then resolves the CE object
+/// (`_nv000288rm`); only COPY0 and COPY2 exist on GK107, so COPY0 reports 0x0360
+/// (async CE) and COPY2 reports 0x0361 (GRCE). Other CVT values in range answer
+/// NOT_SUPPORTED, and values outside the range INVALID_ARGUMENT, as stock 470.256.02
+/// answers [O] on the GT 750M Mac Edition.
+fn ce_caps_470(engine: u32) -> Result<u16, NvStatus> {
     match engine {
-        9 | 10 | 0x40 | 0x41 => Some(0x0361),
-        _ => None,
+        9 => Ok(0x0360),
+        11 => Ok(0x0361),
+        10 | 12..=18 => Err(status::NOT_SUPPORTED),
+        _ => Err(status::INVALID_ARGUMENT),
     }
 }
 
-/// 470 `0x208002a01` `NV2080_CTRL_CMD_CE_GET_CAPS` (16 bytes): `engineType` (+0),
+/// 470 GK107 `0x00801707` (`FIFO_GET_ENGINE_CONTEXT_PROPERTIES`, 12 B): the
+/// per-engine alignment/size table returned by stock 470.256.02 [O]. An OK query
+/// raises the caller's non-zero alignment/size to at least the chip's values.
+fn engine_context_properties_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 12 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let engine = get(params, 0) & 0x1f;
+    let (alignment, size) = match engine {
+        0 => (0x1000, 0x11c00),
+        8 => (0x1000, 0x10900),
+        9 => (0x1000, 0xf00),
+        10 => (0x1000, 0x100000),
+        16 => (0x1000, 0x1000),
+        17 => (0x1000, 0x3000),
+        18 => (0x1000, 0x8000),
+        19 => (0x1000, 0x2c8c0),
+        24 => (0x1000, 0x80000),
+        1..=7 | 11..=15 => return status::NOT_SUPPORTED,
+        _ => return status::INVALID_ARGUMENT,
+    };
+    put(params, 4, get(params, 4).max(alignment));
+    put(params, 8, get(params, 8).max(size));
+    status::OK
+}
+
+/// 470 GK107 `0x50700701` (`DISPLAY_SYSTEM_GET_CAPS`, 16 B): the handler requires
+/// +4 == 1 and a non-null caps pointer at +8, then writes one caps byte 0x24 [O].
+fn disp50_0701_470(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 4) != 1 || quad(params, 8) == 0 || nested.is_empty() {
+        return status::INVALID_ARGUMENT;
+    }
+    nested[0] = 0x24;
+    status::OK
+}
+
+/// 470 GK107 `0x00730101` (`DISPLAY_SYSTEM_GET_CAPS_V2`, 16 B): the 470 struct has
+/// a caps pointer at +8 (unlike 580's 2-byte inline block), and stock writes the
+/// two caps bytes 0xc1, 0x00 through it [O].
+fn disp73_0101_470(params: &mut [u8], nested: &mut [u8]) -> NvStatus {
+    if params.len() < 16 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if get(params, 0) != 2 || quad(params, 8) == 0 || nested.len() < 2 {
+        return status::INVALID_ARGUMENT;
+    }
+    nested[0] = 0xc1;
+    nested[1] = 0;
+    status::OK
+}
+
+/// 470 GK107 `0x20802a02` (`CE_GET_CE_PCE_MASK`, 8 bytes): the engine type at +0
+/// and the PCE mask at +4. Stock reports COPY0 -> 1 and COPY2 -> 4 on GK107 [O].
+fn ce_pce_mask_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 8 {
+        return status::INVALID_ARGUMENT;
+    }
+    let mask = match get(params, 0) {
+        9 => 1u32,
+        11 => 4,
+        10 | 12..=18 => return status::NOT_SUPPORTED,
+        _ => return status::INVALID_ARGUMENT,
+    };
+    put(params, 4, mask);
+    status::OK
+}
+
+/// 470 GK107 `0x20800147` (`GPU_GET_ENGINE_PARTNERLIST`, 144 bytes): stock answers the
+/// GR0 + Kepler channel GPFIFO query with COPY2 as the partner [O].
+fn gpu_engine_partnerlist_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 144 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let (engine, class) = (get(params, 0), get(params, 4));
+    let partners: &[u32] = match (engine, class) {
+        (1, 0xa06f) => &[11],
+        _ => &[],
+    };
+    put(params, 12, partners.len() as u32);
+    for (index, &partner) in partners.iter().enumerate() {
+        put(params, 16 + index * 4, partner);
+    }
+    status::OK
+}
+
+/// 470 GK107 `0x20801208` (`GR_CTXSW_ZCULL_BIND`, 24 bytes): `_nv039034rm` forwards
+/// to `0x20800a04`; the GK107 request succeeds without changing the buffer [O].
+fn gr_ctxsw_zcull_bind_470(params: &mut [u8]) -> NvStatus {
+    if params.len() < 24 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    status::OK
+}
+
+/// 470 GK107 `0x20801320` (`FB_GET_FB_REGION_INFO`, 776 bytes): stock reports the
+/// single GPU FB region whose limit is `total - 0x03040000 - 1` and performance 2 [O].
+fn fb_region_info_470(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
+    let total = if gpu.vram_total_bytes != 0 {
+        gpu.vram_total_bytes
+    } else {
+        gpu.video.map_or(0, |v| v.last.saturating_add(1))
+    };
+    if total <= 0x0304_0000 {
+        return status::NOT_SUPPORTED;
+    }
+    ctrl_ext3::fb_region_info_470(params, total - 0x0304_0000 - 1, 2)
+}
+
+/// 470 `0x20802a01` `NV2080_CTRL_CMD_CE_GET_CAPS` (16 bytes): `engineType` (+0),
 /// `capsTblSize` (+4, must be 2), and a user pointer (+8) to the two-byte caps word.
-/// The 470 handler fills the caps through that pointer (`_nv038650rm`); on Kepler the
-/// two copy engines report caps 0x0361.
+/// The 470 handler fills the caps through that pointer (`_nv038650rm`).
 fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
     if params.len() != 16 {
         return status::INVALID_PARAM_STRUCT;
@@ -5609,8 +5743,9 @@ fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
     if get(params, 4) != 2 {
         return status::INVALID_ARGUMENT;
     }
-    let Some(cap) = ce_caps_470(get(params, 0)) else {
-        return status::NOT_SUPPORTED;
+    let cap = match ce_caps_470(get(params, 0)) {
+        Ok(cap) => cap,
+        Err(st) => return st,
     };
     if nested.len() < 2 || quad(params, 8) == 0 {
         return status::INVALID_ARGUMENT;
@@ -5639,14 +5774,14 @@ fn disp_sw_notify_on_vblank_470(params: &mut [u8]) -> NvStatus {
 
 /// 470 `0x208002a03` `NV2080_CTRL_CMD_CE_GET_CAPS_V2` (8 bytes): `ceEngineType` (+0)
 /// and the two-byte `capsTbl` (+4). The 470 handler (`_nv038649rm`) looks up the CE
-/// object and copies its caps table; on Kepler the present copy engines report the
-/// same 0x0361 word as `0x20802a01`.
+/// object and copies its caps table with the same answers as `0x20802a01`.
 fn ce_get_caps_v2_470(params: &mut [u8]) -> NvStatus {
     if params.len() < 8 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let Some(cap) = ce_caps_470(get(params, 0)) else {
-        return status::NOT_SUPPORTED;
+    let cap = match ce_caps_470(get(params, 0)) {
+        Ok(cap) => cap,
+        Err(st) => return st,
     };
     crate::le::idx::put_u16(params, 4, cap);
     status::OK
@@ -6886,10 +7021,7 @@ fn kepler_gk107_gr_fs() -> GrFloorsweeping {
 /// covers Volta addresses, so R470 on GK107 uses the chip's fixed one-GPC/two-TPC layout
 /// (stock divergence SD-1951).
 fn effective_gr_fs(gpu: &GpuFacts) -> Option<GrFloorsweeping> {
-    if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
-        && gpu.arch()[0] == 0x0e0
-        && gpu.arch()[1] == 7
-    {
+    if gpu.is_r470_gk107() {
         Some(kepler_gk107_gr_fs())
     } else {
         gpu.gr_fs
@@ -6903,25 +7035,33 @@ fn effective_gr_fs(gpu: &GpuFacts) -> Option<GrFloorsweeping> {
 /// has no live GR engine/HAL to query for them.
 const fn kepler_gk107_gr_info(idx: u32, sm_count: u32) -> Option<u32> {
     Some(match idx {
-        0x07 => 1,              // LITTER_NUM_GPCS
-        0x08 => 2,              // SHADER_PIPE_COUNT
-        0x09 => 2,              // SHADER_PIPE_SUB_COUNT
-        0x0c => 0x300,          // SM_VERSION_3_0
-        0x14 => 1,              // LITTER_NUM_GPCS
-        0x15 => 2,              // LITTER_NUM_FBPS
-        0x17 => 2,              // LITTER_NUM_TPC_PER_GPC
-        0x19 => 4,              // LITTER_NUM_MXBAR_FBP_PORTS
-        0x1b => 2,              // LITTER_NUM_FBPAS
-        0x1c => 2,              // LITTER_NUM_PES_PER_GPC
+        0x00 => 1,     // MAXCLIPS
+        0x07 => 1,     // LITTER_NUM_GPCS
+        0x08 => 2,     // SHADER_PIPE_COUNT
+        0x09 => 2,     // SHADER_PIPE_SUB_COUNT
+        0x0c => 0x300, // SM_VERSION_3_0
+        0x14 => 4,     // LITTER_NUM_GPCS
+        0x15 => 4,     // LITTER_NUM_FBPS
+        0x16 => 4,     // LITTER_NUM_PES_PER_GPC? (stock 470 GK107)
+        0x17 => 2,     // LITTER_NUM_TPC_PER_GPC
+        0x18 => 1,
+        0x19 => 4, // LITTER_NUM_MXBAR_FBP_PORTS
+        0x1a => 1,
+        0x1b => 4,              // LITTER_NUM_FBPAS
+        0x1c => 1,              // LITTER_NUM_PES_PER_GPC
         0x1d => sm_count * 192, // GPU_CORE_COUNT (two SMX of 192 cores)
         0x1e => 2,              // LITTER_NUM_TPCS_PER_PES
         0x1f => 2,              // LITTER_NUM_MXBAR_HUB_PORTS
         0x20 => 1,              // LITTER_NUM_SM_PER_TPC
         0x22 => 0,              // RT_CORE_COUNT
         0x23 => 0,              // TENSOR_CORE_COUNT
-        0x25 => 2,              // LITTER_NUM_LTCS
+        0x25 => 0,              // LITTER_NUM_LTCS
         0x28 => 0,              // LITTER_NUM_LTC_PER_FBP
-        0x2b => 0,              // LITTER_NUM_FBPA_PER_FBP
+        0x2a => 8,
+        0x2b => 0, // LITTER_NUM_FBPA_PER_FBP
+        0x2c => 1, // MAX_SUBCONTEXT_COUNT
+        0x2d => 1,
+        0x2e => 1, // MAX_PER_ENGINE_SUBCONTEXT_COUNT
         _ => return None,
     })
 }
@@ -6995,6 +7135,13 @@ pub const GR_CAPS_TBL_SIZE: usize = 23;
 const GR_CAPS_PRE_GSP: [u8; GR_CAPS_TBL_SIZE] = [
     0xb0, 0x22, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x00, 0x08, 0x00, 0x10,
     0x10, 0x00, 0x00, 0x00, 0x04, 0x80, 0x00,
+];
+
+/// 470.256.02 GR caps table on GK107: `[O]` the 23 bytes stock 470.256.02 returns
+/// through `0x20801227` on the GT 750M Mac Edition.
+const KEPLER_470_GR_CAPS: [u8; GR_CAPS_TBL_SIZE] = [
+    0xb0, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x10, 0x01, 0x08, 0x00, 0x10,
+    0x10, 0x00, 0x04, 0x65, 0x04, 0x80, 0x00,
 ];
 
 /// Pre-GSP GR caps table (`0x801102`, `0x801109`, `0x20801227`) of a Maxwell or Pascal chip
@@ -7707,8 +7854,8 @@ pub fn byte_table(gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
 /// 0xcb330101 `NV_CONF_COMPUTE_CTRL_CMD_SYSTEM_GET_CAPABILITIES` (6 bytes). Byte 0 is the
 /// CPU capability; bytes 1..=5 come from the GPU manager's confidential-computing
 /// capabilities, which stay clear without a ConfidentialCompute engine (a GV100 has none).
-pub fn cc_capabilities(system: &SystemProps, params: &mut [u8]) -> NvStatus {
-    let [enabled, a5, a7, a8] = system.cc;
+pub fn cc_capabilities(cc: [bool; 4], params: &mut [u8]) -> NvStatus {
+    let [enabled, a5, a7, a8] = cc;
     clear(params);
     params[0] = match (enabled, a5, a7, a8) {
         (false, ..) => 0,
@@ -7761,10 +7908,28 @@ pub fn release_reservation(gpu: &mut GpuProps, client: u32) -> NvStatus {
     }
 }
 
+/// Writes the 470 GK107 class list to `list` and returns its count. Both
+/// `0x800201` and `0x800292` answer with the same 43 entries [O].
+fn write_r470_gk107_class_list(list: &mut [u8]) -> u32 {
+    for (index, &class) in class_db::R470_GK107_CLASSES.iter().enumerate() {
+        crate::le::idx::put_u32(list, index * 4, class);
+    }
+    class_db::R470_GK107_CLASSES.len() as u32
+}
+
 /// 0x800292 `NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2` (804 bytes): the handler stores the
 /// capacity 200 in the count word, then `gpuGetClassList` writes the classes and the count.
 /// With more classes than the capacity the status is 0x3a and the count word keeps 200.
 pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
+    if gpu.is_r470_gk107() {
+        let need = 4 + 4 * class_db::R470_GK107_CLASSES.len();
+        if params.len() < need {
+            return status::INVALID_PARAM_STRUCT;
+        }
+        let count = write_r470_gk107_class_list(&mut params[4..need]);
+        put(params, 0, count);
+        return status::OK;
+    }
     put(params, 0, class_db::CLASS_LIST_CAPACITY);
     let (head, list) = params.split_at_mut(4);
     match gpu.write_classes(stage, class_db::CLASS_LIST_CAPACITY, Some(list)) {
@@ -7777,10 +7942,10 @@ pub fn class_list(gpu: &GpuFacts, stage: Stage, params: &mut [u8]) -> NvStatus {
 }
 
 /// 0x801402 `NV0080_CTRL_CMD_HOST_GET_CAPS_V2` (3 bytes) of a one-GPU device.
-pub fn host_caps(system: &SystemProps, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
+pub fn host_caps(chipset: &kernel_bus::Chipset, gpu: &GpuProps, params: &mut [u8]) -> NvStatus {
     crate::le::idx::copy(
         &mut params[..kernel_bus::HOST_CAPS_BYTES],
-        &kernel_bus::host_caps(&system.chipset, gpu.byte_93f),
+        &kernel_bus::host_caps(chipset, gpu.byte_93f),
     );
     status::OK
 }
@@ -14933,15 +15098,19 @@ impl<const N: usize, A: RmAlloc> Bound<'_, N, A> {
             Err(status) => return status,
         };
         // The class database of the GPU says which engines still own the class.
-        let Some((arch, stage)) = self
-            .gpus
-            .facts_mut(device.gpu_id)
-            .and_then(|facts| facts.class_stage().map(|s| (facts.arch(), s)))
+        let Some((arch, stage, r470_gk107)) =
+            self.gpus.facts_mut(device.gpu_id).and_then(|facts| {
+                facts
+                    .class_stage()
+                    .map(|s| (facts.arch(), s, facts.is_r470_gk107()))
+            })
         else {
             return status::NOT_SUPPORTED;
         };
         let class_on = |class: u32, descriptor: u32| {
-            class_db::records_for_arch(arch, stage).any(|record| record == (class, descriptor))
+            (r470_gk107 && class == channel::CLASS_I2M_A && descriptor == channel::ENGDESC_GR0)
+                || class_db::records_for_arch(arch, stage)
+                    .any(|record| record == (class, descriptor))
         };
         let classes = &mut *self.classes;
         let view = View {
@@ -16454,6 +16623,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             | channel::CLASS_GRAPHICS_KEPLER
             | channel::CLASS_3D_VOLTA
             | channel::CLASS_TWOD
+            | channel::CLASS_I2M_A
             | channel::CLASS_I2M
             | channel::CLASS_COPY
             | channel::CLASS_COPY_KEPLER
@@ -17090,9 +17260,11 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
         let Some(entry) = self.classes.find(object.client, object.handle) else {
             return status::NOT_SUPPORTED;
         };
-        let system = self.gpus.props;
+        let cc = self.gpus.props.cc;
+        let grid_supported = self.gpus.props.grid_supported;
+        let chipset = self.gpus.props.chipset;
         if method.id == CMD_CC_CAPABILITIES {
-            return cc_capabilities(&system, params);
+            return cc_capabilities(cc, params);
         }
         if let Some(st) = cc_system_query(method.id, params) {
             return st;
@@ -17265,7 +17437,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 12, NVLINK_MASK);
                 status::OK
             }
-            CMD_VIRTUALIZATION_MODE => virtualization_mode(&system, &gpu.props, params),
+            CMD_VIRTUALIZATION_MODE => virtualization_mode(grid_supported, &gpu.props, params),
             CMD_SIMULATION_INFO => simulation_info(&gpu.props, params),
             CMD_QUERY_COMPUTE_MODE_RULES => {
                 put(params, 0, gpu.props.compute_mode_rules);
@@ -18110,6 +18282,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             {
                 crate::gpu::nvlink::encode_status_without_kernel_nvlink(params)
             }
+            // 470.256.02 on GK107 has no NVLink: `_nv038631rm` zeroes the 5896-byte
+            // 470 NVLINK_STATUS reply and returns OK [O].
+            CMD_NVLINK_STATUS
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                    && gpu.arch()[1] == 7
+                    && params.len() == 5896 =>
+            {
+                clear(params);
+                status::OK
+            }
             // These handlers return NV_ERR_NOT_SUPPORTED when the GPU has no Nvlink child
             // (GPU+0x2328) or, for 0x20803087 (and 0x20803088, `nvlink_local_device_info`), no
             // KernelNvlink child (GPU+0x2320) [D]. The original builds both children on the same
@@ -18511,8 +18694,21 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 0, 0x3);
                 status::OK
             }
-            // 0x20801315 `_nv057665rm` [A]: NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO (16 bytes).
+            // 0x20801315 `_nv057665rm` [A]: NV2080_CTRL_CMD_FB_GET_GPU_CACHE_INFO
+            // (16 bytes on 580; 24 bytes on 470, where GK107 returns all zeros and
+            // two 0xffffffff tail words [O]).
             CMD_FB_GET_GPU_CACHE_INFO => {
+                if gpu.is_r470_gk107() {
+                    if params.len() < 24 {
+                        return NvStatus(0x3a);
+                    }
+                    for index in 0..4 {
+                        put(params, index * 4, 0);
+                    }
+                    put(params, 16, u32::MAX);
+                    put(params, 20, u32::MAX);
+                    return status::OK;
+                }
                 if params.len() < 16 {
                     return NvStatus(0x3a);
                 }
@@ -18549,6 +18745,41 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             CMD_CE_GET_CAPS_470 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
                 ce_get_caps_470(params, self.nested)
+            }
+            ctrl_ext7::CMD_SUBDEV_0122
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                    && gpu.arch()[1] == 7 =>
+            {
+                // 470 GPU_EXEC_REG_OPS (`_nv038867rm`) accepts the userspace list and
+                // returns OK; the traced GK107 CUDA context creation sends one op.
+                status::OK
+            }
+            ctrl_ext3::CMD_GPU_0147 if gpu.is_r470_gk107() => gpu_engine_partnerlist_470(params),
+            ctrl_ext6::CMD_GR_1208 if gpu.is_r470_gk107() => gr_ctxsw_zcull_bind_470(params),
+            ctrl_ext3::CMD_CE_2A02 if gpu.is_r470_gk107() => ce_pce_mask_470(params),
+            ctrl_ext3::CMD_FB_1320 if gpu.is_r470_gk107() => fb_region_info_470(gpu, params),
+            ctrl_ext5::CMD_DEV_FIFO17_1707 if gpu.is_r470_gk107() => {
+                engine_context_properties_470(params)
+            }
+            ctrl_ext8::CMD_DISP50_0701 if gpu.is_r470_gk107() => {
+                disp50_0701_470(params, &mut *self.nested)
+            }
+            ctrl_ext9::CMD_DISP73_0101 if gpu.is_r470_gk107() => {
+                disp73_0101_470(params, &mut *self.nested)
+            }
+            CMD_GPU_470_0161
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && gpu.arch()[0] == 0x0e0
+                    && gpu.arch()[1] == 7 =>
+            {
+                // `_nv038896rm`: zero the 952-byte reply, then on GK107 (GPU+0x28fc == 0)
+                // return OK with no entries. [O] stock 470 zeroes all 952 bytes.
+                if params.len() < 952 {
+                    return status::INVALID_PARAM_STRUCT;
+                }
+                clear(&mut params[..952]);
+                status::OK
             }
             ctrl_ext6::CMD_CE_2A03
                 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
@@ -18930,13 +19161,13 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
                     && gpu.arch()[0] == 0x0e0 =>
             {
-                gr_caps_v1(params, self.nested, status::OK, &GR_CAPS_PRE_GSP)
+                gr_caps_v1(params, self.nested, status::OK, &KEPLER_470_GR_CAPS)
             }
             ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
                 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
                     && gpu.arch()[0] == 0x0e0 =>
             {
-                gr_caps_v2_pre_gsp(&GR_CAPS_PRE_GSP, params)
+                gr_caps_v2_pre_gsp(&KEPLER_470_GR_CAPS, params)
             }
             // Maxwell/Pascal (580.196.07 `_nv022239rm`, `_nv022238rm`, `_nv058167rm` [A]).
             ctrl_ext3::CMD_DEV_GR_1102 | ctrl_ext5::CMD_DEV_GR_CAPS_V2 | CMD_GR_CAPS_V2
@@ -19036,6 +19267,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_MC_SET_GMMU_200 => status::OK,
             // 0x2080182c `_nv057466rm` -> `_nv039109rm` [A]: unconditionally returns NOT_SUPPORTED (0x56).
             CMD_BUS_SET_KBIF_PCIE_GEN => status::NOT_SUPPORTED,
+            // 0x20801206 `_nv039055rm` [O]: GK107's fixed ZCULL geometry record.
+            ctrl_ext3::CMD_GR12_1206 if gpu.is_r470_gk107() => ctrl_ext3::gr_1206_gk107(params),
             // 0x2080122a `_nv058170rm` [D]: active GPC mask at +0x10.
             CMD_GR_GPC_MASK => match effective_gr_fs(gpu) {
                 Some(fs) => {
@@ -19130,6 +19363,19 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             },
             0x80_0201 => match gpu.class_stage() {
                 Some(stage) => {
+                    if gpu.is_r470_gk107() {
+                        let capacity = get(params, 0);
+                        if quad(params, 8) != 0 {
+                            if (capacity as usize) < class_db::R470_GK107_CLASSES.len()
+                                || self.nested.len() < 4 * class_db::R470_GK107_CLASSES.len()
+                            {
+                                return status::INVALID_PARAM_STRUCT;
+                            }
+                            write_r470_gk107_class_list(self.nested);
+                        }
+                        put(params, 0, class_db::R470_GK107_CLASSES.len() as u32);
+                        return status::OK;
+                    }
                     // Without a list the reply is only the count.
                     let list = (quad(params, 8) != 0).then_some(&mut *self.nested);
                     match gpu.write_classes(stage, get(params, 0), list) {
@@ -19241,10 +19487,10 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 put(params, 4, 100);
                 status::OK
             }
-            CMD_HOST_CAPS => host_caps(&system, &gpu.props, params),
+            CMD_HOST_CAPS => host_caps(&chipset, &gpu.props, params),
             ctrl_ext3::CMD_DEV_HOST_1401 => {
                 match legacy_caps_table(params, self.nested, kernel_bus::HOST_CAPS_BYTES) {
-                    Some(table) => host_caps(&system, &gpu.props, table),
+                    Some(table) => host_caps(&chipset, &gpu.props, table),
                     None => status::INVALID_ARGUMENT,
                 }
             }
@@ -19255,6 +19501,17 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 // fails for a GPU that gpumgrGetGpu no longer returns.
                 if self.gpus.instance_of(entry.gpu_id).is_none() {
                     return status::INVALID_DEVICE;
+                }
+                if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
+                    && arch[0] == 0x0e0
+                    && arch[1] == 7
+                {
+                    let types = kernel_ce::R470_GK107_ENGINES.iter().copied();
+                    return if method.id == CMD_ENGINES {
+                        kernel_ce::engines_inline(types, params)
+                    } else {
+                        kernel_ce::engines_v1(types, params, self.nested)
+                    };
                 }
                 match stage {
                     Some(stage) if method.id == CMD_ENGINES => {

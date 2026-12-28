@@ -60,7 +60,10 @@ pub const CLASS_FAULT_BUFFER_MAXWELL: u32 = 0xb069;
 pub const CLASS_3D_VOLTA: u32 = 0xc397;
 pub const CLASS_GRAPHICS_KEPLER: u32 = 0xa097;
 pub const CLASS_TWOD: u32 = 0x902d;
-/// `KEPLER_INLINE_TO_MEMORY_B`: a graphics engine class, as `0x902d` (stock class database, `ENG_GR`).
+/// `KEPLER_INLINE_TO_MEMORY_A` (470 GK107 lists `0xa040`) and
+/// `KEPLER_INLINE_TO_MEMORY_B` (`0xa140`): graphics engine classes, as `0x902d`
+/// (stock class database, `ENG_GR`).
+pub const CLASS_I2M_A: u32 = 0xa040;
 pub const CLASS_I2M: u32 = 0xa140;
 pub const CLASS_NVDEC_GM107: u32 = 0xa0b0;
 pub const CLASS_NVENC_GM107: u32 = 0xc0b7;
@@ -84,15 +87,18 @@ pub const fn is_compute_class(class: u32) -> bool {
     )
 }
 
-/// Compute classes from Pascal (`0xc0c0`/`0xc1c0`) through Blackwell (`0xc3c0..=0xcfc0`):
-/// the MMU-v2 compute classes stock 580.196.07 `_nv041217rm` (`kgrobjSetComputeMmio`) ->
-/// `_nv041180rm` (`kgrobjGetClassType == 3`) gives a DMA-mappable 4 KiB `SMSKED_MESSAGE`
-/// MMIO page. Maxwell (`0xb0c0`/`0xb1c0`) stays excluded until `LiveEngine` supports
+/// Compute classes from Kepler (`0xa0c0`) and Pascal (`0xc0c0`/`0xc1c0`) through Blackwell
+/// (`0xc3c0..=0xcfc0`): the compute classes stock gives a DMA-mappable 4 KiB `SMSKED_MESSAGE`
+/// MMIO page. 470 userspace maps a Kepler `0xa0c0` object this way while creating a Vulkan
+/// device (`[O]` `vkCreateDevice` issues `NV_ESC_RM_MAP_MEMORY_DMA` with `hMemory` = its
+/// `0xa0c0` handle). Maxwell (`0xb0c0`/`0xb1c0`) stays excluded until `LiveEngine` supports
 /// MMU-v1 VRAM mappings (`map_space_vram_with_flags`).
 #[inline]
 pub const fn is_compute_mmio_class(class: u32) -> bool {
-    matches!(class, CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B)
-        || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
+    matches!(
+        class,
+        CLASS_COMPUTE_KEPLER | CLASS_COMPUTE_PASCAL_A | CLASS_COMPUTE_PASCAL_B
+    ) || (class & 0xff == 0xc0 && class >= 0xc3c0 && class <= 0xcfc0)
 }
 
 #[inline]
@@ -100,7 +106,7 @@ pub const fn is_gr_class(class: u32) -> bool {
     is_compute_class(class)
         || matches!(
             class,
-            CLASS_3D_VOLTA | CLASS_GRAPHICS_KEPLER | CLASS_TWOD | CLASS_I2M
+            CLASS_3D_VOLTA | CLASS_GRAPHICS_KEPLER | CLASS_TWOD | CLASS_I2M_A | CLASS_I2M
         )
 }
 
@@ -361,6 +367,21 @@ pub trait Engine {
     /// made. Precondition for `true`: level 6 (KernelFifo and OBJFIFO loaded: CHID
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
+
+    /// Notifies the engine that a DMA mapping now covers `[va, va + length)` backed by
+    /// `backing` at `offset` within that backing (`SD-1951f` synthetic Kepler execution).
+    fn kepler_dma_map(
+        &mut self,
+        _gpu: u32,
+        _va: u64,
+        _length: u64,
+        _offset: u64,
+        _backing: Backing,
+    ) {
+    }
+
+    /// Notifies the engine that the DMA mapping of `[va, va + length)` was removed.
+    fn kepler_dma_unmap(&mut self, _gpu: u32, _va: u64, _length: u64) {}
 
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap
