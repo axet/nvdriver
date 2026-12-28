@@ -533,6 +533,9 @@ struct nv_rs_gem_object {
 	bool kms_disowned;
 	/* NVKMS memory backing */
 	struct nv_rs_kms_memory *kms_mem;
+	/* Synthetic Kepler VRAM shadow: one kernel VA per 4 KiB page (SD-1951f). */
+	u64 *kepler_shadow_vaddrs;
+	u64 kepler_shadow_pages;
 	struct nv_rs_kms_bar1_revoker bar1_revoker;
 	bool bar1_revoker_attached;
 	/* Active bounded CPU zap work item (protected by nv_rs_gem_zap_lock). */
@@ -1586,6 +1589,8 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 		nv_gem->kms_mem = NULL;
 	}
 
+	kvfree(nv_gem->kepler_shadow_vaddrs);
+	nv_gem->kepler_shadow_vaddrs = NULL;
 	if (nv_gem->kind == NV_RS_GEM_USERMEMORY && nv_gem->user_pages) {
 		unpin_user_pages(nv_gem->user_pages, nv_gem->user_pages_count);
 		kvfree(nv_gem->user_pages);
@@ -1681,6 +1686,51 @@ extern long long nv_rs_modeset_kepler_shadow_vaddrs(u32 gpu_id, u64 vram_offset,
                                                     u64 size, u64 *out,
                                                     u32 max_pages);
 
+static struct page *nv_rs_kepler_shadow_vaddr_page(u64 vaddr)
+{
+	void *va = (void *)(uintptr_t)vaddr;
+
+	return is_vmalloc_addr(va) ? vmalloc_to_page(va) : virt_to_page(va);
+}
+
+/* Ensures the 4 KiB shadow page VAs covering the GEM object exist and caches them on
+ * the object (SD-1951f). The array is stable for the device's lifetime. */
+static int nv_rs_gem_kepler_shadow_prepare(struct nv_rs_gem_object *nv_gem,
+					   struct nv_rs_kms_memory *mem)
+{
+	struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
+	u64 count64 = (nv_gem->base.size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+	u64 *vaddrs;
+	long long got;
+	int ret = 0;
+
+	if (READ_ONCE(nv_gem->kepler_shadow_vaddrs))
+		return 0;
+	if (!nv_dev || !mem || count64 == 0 || count64 > UINT_MAX)
+		return -EINVAL;
+	mutex_lock(&nv_dev->gem_lock);
+	if (!nv_gem->kepler_shadow_vaddrs) {
+		vaddrs = kvmalloc_array((size_t)count64, sizeof(*vaddrs), GFP_KERNEL);
+		if (!vaddrs) {
+			ret = -ENOMEM;
+		} else {
+			got = nv_rs_modeset_kepler_shadow_vaddrs(nv_dev->gpu_id,
+								 mem->vram_offset,
+								 nv_gem->base.size,
+								 vaddrs, (u32)count64);
+			if (got != (long long)count64) {
+				kvfree(vaddrs);
+				ret = got < 0 ? (int)got : -EIO;
+			} else {
+				WRITE_ONCE(nv_gem->kepler_shadow_pages, count64);
+				WRITE_ONCE(nv_gem->kepler_shadow_vaddrs, vaddrs);
+			}
+		}
+	}
+	mutex_unlock(&nv_dev->gem_lock);
+	return ret;
+}
+
 /* A synthetic Kepler VRAM allocation has no RAM-backed `pages[]`; its contents live in the
  * sparse 64 KiB shadow the stub engine reads and writes. Export those ordinary kernel pages
  * through the DMA-BUF sg_table so a Wayland compositor can import the buffer (stock divergence
@@ -1691,31 +1741,21 @@ static struct sg_table *nv_rs_gem_kepler_shadow_sg_table(struct drm_gem_object *
 {
 	u64 count64 = (obj->size + PAGE_SIZE - 1) >> PAGE_SHIFT;
 	struct page **pages;
-	u64 *vaddrs;
 	struct sg_table *sgt;
-	long long got;
 	u32 i;
+	int ret;
 
-	if (count64 == 0 || count64 > UINT_MAX || !nv_gem->nv_dev)
+	if (count64 == 0 || count64 > UINT_MAX)
 		return ERR_PTR(-EINVAL);
-	vaddrs = kvmalloc_array((size_t)count64, sizeof(*vaddrs), GFP_KERNEL);
+	ret = nv_rs_gem_kepler_shadow_prepare(nv_gem, mem);
+	if (ret)
+		return ERR_PTR(ret);
 	pages = kvmalloc_array((size_t)count64, sizeof(*pages), GFP_KERNEL);
-	if (!vaddrs || !pages) {
-		kvfree(vaddrs);
-		kvfree(pages);
+	if (!pages)
 		return ERR_PTR(-ENOMEM);
-	}
-	got = nv_rs_modeset_kepler_shadow_vaddrs(nv_gem->nv_dev->gpu_id,
-						 mem->vram_offset, obj->size,
-						 vaddrs, (u32)count64);
-	if (got != (long long)count64) {
-		sgt = ERR_PTR(got < 0 ? (int)got : -EIO);
-		goto out;
-	}
 	for (i = 0; i < (u32)count64; i++) {
-		void *va = (void *)(uintptr_t)vaddrs[i];
-
-		pages[i] = is_vmalloc_addr(va) ? vmalloc_to_page(va) : virt_to_page(va);
+		pages[i] = nv_rs_kepler_shadow_vaddr_page(
+			READ_ONCE(nv_gem->kepler_shadow_vaddrs[i]));
 		if (!pages[i]) {
 			sgt = ERR_PTR(-EFAULT);
 			goto out;
@@ -1723,11 +1763,65 @@ static struct sg_table *nv_rs_gem_kepler_shadow_sg_table(struct drm_gem_object *
 	}
 	sgt = drm_prime_pages_to_sg(obj->dev, pages, (unsigned int)count64);
 out:
-	kvfree(vaddrs);
 	kvfree(pages);
 	return sgt;
 }
 
+/* The synthetic Kepler GPU writes video memory into the sparse shadow, while the real
+ * display engine fetches pixels through BAR1. Copy the committed buffers into BAR1
+ * before programming the head/cursor (stock divergence SD-1951f). fbdev keeps its own
+ * BAR1 mapping and is left untouched (SD-241). */
+static int nv_rs_gem_kepler_shadow_sync_bar1(struct nv_rs_gem_object *nv_gem)
+{
+	struct nv_rs_kms_memory *mem;
+	struct nv_rs_drm_device *nv_dev;
+	void __iomem *io;
+	u64 i, pages, size;
+	int ret;
+
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS || nv_gem->is_fbdev_client)
+		return 0;
+	nv_dev = nv_gem->nv_dev;
+	if (!nv_dev || nv_dev->caps.disp_class != 0x9170U)
+		return 0;
+	if (!READ_ONCE(nv_gem->kepler_shadow_vaddrs) &&
+	    !nv_rs_modeset_kepler_shadow_supported(nv_dev->gpu_id))
+		return 0;
+	mem = READ_ONCE(nv_gem->kms_mem);
+	if (!mem || !mem->is_vidmem || !mem->bar1_phys)
+		return 0;
+	ret = nv_rs_gem_kepler_shadow_prepare(nv_gem, mem);
+	if (ret == -EOPNOTSUPP)
+		return 0;
+	if (ret)
+		return ret;
+	size = nv_gem->base.size;
+	pages = READ_ONCE(nv_gem->kepler_shadow_pages);
+	mutex_lock(&mem->bar1_lock);
+	if (mem->bar1_revoked || !mem->bar1_phys) {
+		mutex_unlock(&mem->bar1_lock);
+		return 0;
+	}
+	if (!nv_gem->bar1_wc) {
+		nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
+		if (!nv_gem->bar1_wc) {
+			mutex_unlock(&mem->bar1_lock);
+			return -ENOMEM;
+		}
+	}
+	io = nv_gem->bar1_wc;
+	for (i = 0; i < pages; i++) {
+		u64 off = i << PAGE_SHIFT;
+		u32 len = (u32)min_t(u64, PAGE_SIZE, size - off);
+
+		memcpy_toio(io + off,
+			    (void *)(uintptr_t)READ_ONCE(nv_gem->kepler_shadow_vaddrs[i]),
+			    len);
+	}
+	mutex_unlock(&mem->bar1_lock);
+	mb();
+	return 0;
+}
 
 /* Runs when another device attaches to the exported DMA-BUF. Memory without system pages is refused here, where the
  * importer's import fails: refused later, in nv_rs_gem_get_sg_table(), it fails the GPU work of a compositor that had
@@ -1904,11 +1998,20 @@ static vm_fault_t nv_rs_gem_vm_fault(struct vm_fault *vmf)
 		 * (615.71.09 nvidia-drm-gem-nvkms-memory.c:141-147), the page goes in by its PFN on the VM_PFNMAP VMA
 		 * nv_rs_gem_mmap() set up, which also takes an anonymous page of a UserPages import (vm_insert_page()
 		 * refuses those). */
-		if (nv_rs_kms_enter(nv_gem->nv_dev, &idx) && nv_gem->kms_mem &&
-		    nv_gem->kms_mem->pages &&
-		    page_offset < nv_gem->kms_mem->page_count)
-			ret = vmf_insert_pfn(vma, vmf->address,
-					     page_to_pfn(nv_gem->kms_mem->pages[page_offset]));
+		if (nv_rs_kms_enter(nv_gem->nv_dev, &idx) && nv_gem->kms_mem) {
+			struct page *kpage = NULL;
+
+			if (nv_gem->kms_mem->pages &&
+			    page_offset < nv_gem->kms_mem->page_count)
+				kpage = nv_gem->kms_mem->pages[page_offset];
+			else if (READ_ONCE(nv_gem->kepler_shadow_vaddrs) &&
+				 page_offset < READ_ONCE(nv_gem->kepler_shadow_pages))
+				kpage = nv_rs_kepler_shadow_vaddr_page(
+					READ_ONCE(nv_gem->kepler_shadow_vaddrs[page_offset]));
+			if (kpage)
+				ret = vmf_insert_pfn(vma, vmf->address,
+						     page_to_pfn(kpage));
+		}
 		nv_rs_kms_exit(idx);
 		return ret;
 	} else if (nv_gem->kind == NV_RS_GEM_USERMEMORY &&
@@ -2006,6 +2109,7 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 		struct nv_rs_kms_memory *mem;
 		pgprot_t prot = vma->vm_page_prot;
 		bool bar1 = false;
+		bool kepler_shadow = false;
 		int idx, ret = 0;
 
 		/* an mmap of the DRM file runs outside an nv_rs ioctl's drm_dev_enter() */
@@ -2014,9 +2118,12 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			goto nvkms_out;
 		}
 		mem = nv_gem->kms_mem;
+		if (mem && mem->is_vidmem && mem->bar1_phys &&
+		    nv_gem->nv_dev->caps.disp_class == 0x9170U)
+			kepler_shadow = nv_rs_modeset_kepler_shadow_supported(nv_gem->nv_dev->gpu_id);
 		if (!mem) {
 			ret = -EINVAL;
-		} else if (mem->is_vidmem && mem->bar1_phys) {
+		} else if (mem->is_vidmem && mem->bar1_phys && !kepler_shadow) {
 			unsigned long node_start = drm_vma_node_start(&obj->vma_node);
 			unsigned long rel_pgoff;
 			unsigned long size = vma->vm_end - vma->vm_start;
@@ -2058,10 +2165,15 @@ static int nv_rs_gem_mmap(struct drm_gem_object *obj, struct vm_area_struct *vma
 			 * matching stock 580 `__nv_drm_gem_nvkms_handle_vma_fault` (#1525). */
 			vma->vm_ops = &nv_rs_gem_bar1_vm_ops;
 			bar1 = true;
-		} else if (!mem->pages) {
+		} else if (!mem->pages && !kepler_shadow) {
 			ret = -EINVAL;
 		} else {
 			prot = nv_rs_kms_pages_prot(mem, vm_get_page_prot(vma->vm_flags));
+			if (kepler_shadow) {
+				ret = nv_rs_gem_kepler_shadow_prepare(nv_gem, mem);
+				if (ret)
+					goto nvkms_out;
+			}
 		}
 nvkms_out:
 		nv_rs_kms_exit(idx);
@@ -6913,7 +7025,13 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 		{
 			int tries;
 
-			for (tries = 0; tries < 3; tries++) {
+			if (ps && ps->fb)
+				commit_rc = nv_rs_gem_kepler_shadow_sync_bar1(
+					to_nv_fb(ps->fb)->nv_gem);
+			if (!commit_rc && cs && cs->fb && cs->visible)
+				commit_rc = nv_rs_gem_kepler_shadow_sync_bar1(
+					to_nv_fb(cs->fb)->nv_gem);
+			for (tries = 0; !commit_rc && tries < 3; tries++) {
 				commit_rc = nv_kms.commit_head(kms, &commit);
 				if (commit_rc != -EBUSY)
 					break;
