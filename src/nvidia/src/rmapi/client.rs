@@ -834,13 +834,10 @@ pub trait SystemView {
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         None
     }
-    /// PCI IDs `(vendor, device, subsystem vendor, subsystem device)` of an attached GPU.
-    fn gpu_pci_ids(&self, _gpu_id: u32) -> Option<(u16, u16, u16, u16)> {
-        None
-    }
-    /// `(vendor, device)` IDs of the first host bridge, for 0x104.
-    fn host_bridge_ids(&self) -> (u16, u16) {
-        (0xffff, 0xffff)
+    /// 0x104 chipset IDs: chipset vendor/device, chipset subsystem vendor/device,
+    /// host-bridge vendor/device, and host-bridge subsystem vendor/device.
+    fn chipset_ids(&self) -> [u16; 8] {
+        [0xffff; 8]
     }
     /// System property +0x7e (RM test-only code enabled).
     fn test_only_code(&self) -> bool {
@@ -1485,6 +1482,8 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     let Some(info) = system.cpu_info() else {
         return status::NOT_SUPPORTED;
     };
+    // stock divergence SD-1951h: 470 stock returns its core CPUID table values,
+    // while nvdriver reports the host OS probe facts in the 470 layout.
     crate::le::idx::zero(&mut params[..len]);
     put(params, 0x00, info.cpu_type);
     put(params, 0x04, info.capabilities);
@@ -1494,12 +1493,9 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     put(params, 0x14, info.data_cache_line_bytes);
     put(params, 0x18, info.num_logical_cpus);
     put(params, 0x1c, info.num_physical_cpus);
-    if r470 {
-        // `_nv014818rm` zeroes the 52-byte name field and stops at `family`.
-        put(params, 0x54, info.family);
-    } else {
-        crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
-        put(params, 0x54, info.family);
+    crate::le::idx::copy(&mut params[0x20..0x54], &info.name);
+    put(params, 0x54, info.family);
+    if !r470 {
         put(params, 0x58, info.model);
         params[0x5c] = info.stepping;
         put(params, 0x60, info.cores_on_die);
@@ -1507,30 +1503,49 @@ pub fn system_cpu_info<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus
     status::OK
 }
 
+/// PCI vendor name as 470's `_nv040465rm` table gives it; unknown vendors use the
+/// 470 fallback string truncated to seven bytes by `_nv035336rm` ("Unknow" [O]).
+fn chipset_vendor_name(vendor: u16) -> &'static [u8] {
+    match vendor {
+        0x8086 => b"Intel",
+        0x10de => b"NVIDIA",
+        0x1002 | 0x1022 => b"AMD",
+        _ => b"Unknow",
+    }
+}
+
+/// Chipset name as 470's `_nv014456rm` table gives it; other IDs use the same 470
+/// fallback ("Unknow" [O]).
+fn chipset_name(vendor: u16, device: u16) -> &'static [u8] {
+    match (vendor, device) {
+        (0x8086, 0x8c4b) => b"SharkBay-HM87",
+        _ => b"Unknow",
+    }
+}
+
+/// Writes `text` and its terminating NUL at `offset`, leaving the remaining bytes of
+/// the 32-byte field as the caller sent them (`_nv000801rm`).
+fn put_chipset_string(params: &mut [u8], offset: usize, text: &[u8]) {
+    let len = text.len().min(31);
+    crate::le::idx::copy(&mut params[offset..offset + len], &text[..len]);
+    params[offset + len] = 0;
+}
+
 /// 470 `0x104` `NV0000_CTRL_SYSTEM_GET_CHIPSET_INFO` (148 bytes, `_nv014815rm`):
-/// the GPU PCI IDs, the host-bridge IDs, `sliBondId` and four name strings.
+/// the chipset and host-bridge PCI IDs, `sliBondId` and four name strings.
 pub fn chipset_info_r470<S: SystemView>(system: &S, params: &mut [u8]) -> NvStatus {
     if params.len() < 148 {
         return status::INVALID_PARAM_STRUCT;
     }
-    let gpu_id = system.attached(0).map(|gpu| gpu.gpu_id);
-    let (vendor, device, subvendor, subdevice) = gpu_id
-        .and_then(|id| system.gpu_pci_ids(id))
-        .unwrap_or((0xffff, 0xffff, 0xffff, 0xffff));
-    let (hb_vendor, hb_device) = system.host_bridge_ids();
-    crate::le::idx::put_u16(params, 0, vendor);
-    crate::le::idx::put_u16(params, 2, device);
-    crate::le::idx::put_u16(params, 4, subvendor);
-    crate::le::idx::put_u16(params, 6, subdevice);
-    crate::le::idx::put_u16(params, 8, hb_vendor);
-    crate::le::idx::put_u16(params, 10, hb_device);
-    crate::le::idx::put_u16(params, 12, 0xffff);
-    crate::le::idx::put_u16(params, 14, 0xffff);
-    put(params, 16, 0);
-    let unk = b"Unknown\0";
-    for base in [20usize, 52, 84, 116] {
-        crate::le::idx::copy(&mut params[base..base + unk.len()], unk);
+    let ids = system.chipset_ids();
+    for (index, &id) in ids.iter().enumerate() {
+        crate::le::idx::put_u16(params, index * 2, id);
     }
+    put(params, 16, 0);
+    put_chipset_string(params, 20, chipset_vendor_name(ids[0]));
+    put_chipset_string(params, 52, chipset_vendor_name(ids[2]));
+    put_chipset_string(params, 84, chipset_name(ids[0], ids[1]));
+    put_chipset_string(params, 116, b"Unknow");
     status::OK
 }
 

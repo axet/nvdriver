@@ -385,7 +385,13 @@ impl GpuTable {
             };
             let mut flags = IdFlags {
                 primary: gsp && gpu.facts.as_ref().is_some_and(|f| f.primary_device),
-                mobile: gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile),
+                mobile: (gsp && gpu.facts.as_ref().is_some_and(|f| f.mobile))
+                    // [O] stock 470.256.02 reports gpuFlags MOBILE (bit 2) on this
+                    // GK107M GT 750M Mac Edition (10de:0fe9).
+                    || gpu
+                        .facts
+                        .as_ref()
+                        .is_some_and(|f| f.pci_device_id >> 16 == 0x0fe9),
                 ..IdFlags::default()
             };
             flags.set_zero_fb(gpu.facts.as_ref().and_then(|f| f.zero_fb_display));
@@ -862,26 +868,18 @@ impl SystemView for GpuTable {
     fn cpu_info(&self) -> Option<HostCpuInfo> {
         self.props.cpu_info_valid.then_some(self.props.cpu_info)
     }
-    fn gpu_pci_ids(&self, gpu_id: u32) -> Option<(u16, u16, u16, u16)> {
-        let facts = self
-            .gpus
-            .iter()
-            .flatten()
-            .find(|gpu| gpu.card.gpu_id == gpu_id)?
-            .facts
-            .as_ref()?;
-        Some((
-            (facts.pci_device_id & 0xffff) as u16,
-            (facts.pci_device_id >> 16) as u16,
-            (facts.pci_subsystem_id & 0xffff) as u16,
-            (facts.pci_subsystem_id >> 16) as u16,
-        ))
-    }
-    fn host_bridge_ids(&self) -> (u16, u16) {
-        (
-            self.props.chipset.bridge_vendor,
-            self.props.chipset.bridge_device,
-        )
+    fn chipset_ids(&self) -> [u16; 8] {
+        let c = &self.props.chipset;
+        [
+            c.vendor,
+            c.device,
+            c.subsystem_vendor,
+            c.subsystem_device,
+            c.bridge_vendor,
+            c.bridge_device,
+            c.bridge_subsystem_vendor,
+            c.bridge_subsystem_device,
+        ]
     }
     /// `gpumgrGetGpuInitStatus` (620.85.02 `gpu_mgr.c:2774-2786`): the first slot, in index order, whose
     /// `gpuId` matches; a free slot holds `INVALID_ID` and keeps the init record of the GPU it last held.

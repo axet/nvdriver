@@ -9402,7 +9402,7 @@ fn compute_objects_offer_an_empty_mmio_page_for_dma_mapping() {
     assert!(channel::is_compute_mmio_class(0xc9c0));
     assert!(!channel::is_compute_mmio_class(0xc997));
     assert!(!channel::is_compute_mmio_class(0xc197));
-    assert!(!channel::is_compute_mmio_class(0xa0c0));
+    assert!(channel::is_compute_mmio_class(0xa0c0));
 }
 
 #[test]

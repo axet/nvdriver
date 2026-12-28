@@ -189,7 +189,9 @@ struct nv_rs_rmapi_cpu_info {
     u32 cores_on_die;
 };
 extern int nv_rs_rmapi_set_cpu_info(void *node, const struct nv_rs_rmapi_cpu_info *info);
-extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device);
+extern int nv_rs_rmapi_set_host_bridge(void *node, u16 vendor, u16 device, u16 subsystem_vendor,
+                                       u16 subsystem_device, u16 bridge_vendor, u16 bridge_device,
+                                       u16 bridge_subsystem_vendor, u16 bridge_subsystem_device);
 extern int nv_rs_rmapi_set_force_p2p(void *node, u32 force_p2p_mask);
 extern bool nv_rs_rmapi_set_gsp_abi(u32 gsp_abi_ver);
 extern void nv_rs_rmapi_set_strict_version_check(bool strict);
@@ -575,6 +577,36 @@ static void nv_rs_rusd_work_fn(struct work_struct *work)
     mutex_unlock(&nv_rs_rmapi_lock);
     if (ms)
         nv_rs_rusd_schedule(ms);
+}
+
+/* Synthetic Kepler channel service (`runtime_engines=0`, SD-1951f): 470 userspace polls
+ * completion semaphores written by GPU pushbuffers; while a stub channel exists, run its
+ * pending GPFIFO entries every few milliseconds. */
+extern bool nv_rs_kepler_stub_service_all(void);
+static atomic_t nv_rs_kepler_stopping = ATOMIC_INIT(0);
+static void nv_rs_kepler_service_work_fn(struct work_struct *work);
+static DECLARE_WORK(nv_rs_kepler_service_work, nv_rs_kepler_service_work_fn);
+
+void nv_rs_kepler_stub_kick(void);
+void nv_rs_kepler_stub_kick(void)
+{
+    if (nv_rs_rmapi_state && !atomic_read(&nv_rs_kepler_stopping))
+        queue_work(NV_RS_SYSTEM_DFL_WQ, &nv_rs_kepler_service_work);
+}
+
+static void nv_rs_kepler_service_work_fn(struct work_struct *work)
+{
+    for (;;) {
+        bool any;
+
+        nv_rs_rmapi_lock_acquire();
+        any = nv_rs_rmapi_state && !atomic_read(&nv_rs_kepler_stopping) &&
+              nv_rs_kepler_stub_service_all();
+        mutex_unlock(&nv_rs_rmapi_lock);
+        if (!any || atomic_read(&nv_rs_kepler_stopping))
+            break;
+        usleep_range(1000, 2000);
+    }
 }
 
 /* gtt_evict_mapped: which programs are idle shows only over time, so their channels are sampled once a second while
@@ -18426,13 +18458,26 @@ int nv_rs_rmapi_node_init(void)
                                     1,
                                     false);
     {
-        /* The chipset input of the host capabilities: the first host bridge the PCI core
-         * lists (configuration ids only; nothing of a GPU is touched). */
+        /* The chipset input of the host capabilities and 0x104: the first host bridge and
+         * ISA/LPC bridge the PCI core lists (configuration ids only; nothing of a GPU is
+         * touched). */
         struct pci_dev *bridge = pci_get_class(PCI_CLASS_BRIDGE_HOST << 8, NULL);
-        if (bridge) {
-            nv_rs_rmapi_set_host_bridge(state, bridge->vendor, bridge->device);
-            pci_dev_put(bridge);
+        struct pci_dev *isa = pci_get_class(PCI_CLASS_BRIDGE_ISA << 8, NULL);
+        if (bridge || isa) {
+            nv_rs_rmapi_set_host_bridge(state,
+                                        isa ? isa->vendor : 0xffffu,
+                                        isa ? isa->device : 0xffffu,
+                                        isa ? isa->subsystem_vendor : 0xffffu,
+                                        isa ? isa->subsystem_device : 0xffffu,
+                                        bridge ? bridge->vendor : 0u,
+                                        bridge ? bridge->device : 0u,
+                                        bridge ? bridge->subsystem_vendor : 0xffffu,
+                                        bridge ? bridge->subsystem_device : 0xffffu);
         }
+        if (isa)
+            pci_dev_put(isa);
+        if (bridge)
+            pci_dev_put(bridge);
         nv_rs_rmapi_probe_cpu_info(state);
         nv_rs_rmapi_set_force_p2p(state, force_p2p);
         if (!nv_rs_rmapi_set_gsp_abi(gsp_abi))
@@ -18660,6 +18705,8 @@ void nv_rs_rmapi_node_exit(void)
     cancel_work_sync(&nv_rs_pgraph_rc_work);
     atomic_set(&nv_rs_rusd_stopping, 1);
     cancel_delayed_work_sync(&nv_rs_rusd_work);
+    atomic_set(&nv_rs_kepler_stopping, 1);
+    cancel_work_sync(&nv_rs_kepler_service_work);
     cancel_delayed_work_sync(&nv_rs_channel_sample_work);
 #endif
     nv_rs_rmapi_stop_backing_reclaim();

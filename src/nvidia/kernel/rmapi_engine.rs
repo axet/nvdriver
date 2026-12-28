@@ -14249,7 +14249,7 @@ impl LiveEnginePool {
         }
     }
 
-    fn kepler_stub(&self, gpu_id: u32) -> bool {
+    pub(crate) fn kepler_stub(&self, gpu_id: u32) -> bool {
         let mut i = 0;
         while i < MAX_LIVE_GPUS {
             if self.kepler_stubs[i] == gpu_id {
@@ -14258,6 +14258,14 @@ impl LiveEnginePool {
             i += 1;
         }
         false
+    }
+
+    /// Returns the stub GPU at `index` in registration order, stopping at the first empty slot.
+    pub(crate) fn kepler_stub_gpu(&self, index: usize) -> Option<u32> {
+        self.kepler_stubs
+            .get(index)
+            .copied()
+            .filter(|&gpu| gpu != u32::MAX)
     }
 
     /// Registers `gpu_id` as a Kepler GPU whose RM API has no live engine; caller
@@ -16471,6 +16479,10 @@ impl LiveEnginePool {
             if let Some(eng) = self.by_gpu_mut(gpu_id) {
                 issued = true;
                 completed = eng.flush_tlb(pdb_phys);
+            } else if self.kepler_stub(gpu_id) {
+                // No live Kepler engine is attached to the stub; there are no hardware TLB
+                // entries to invalidate, so the synthetic path reports completion (`SD-1951f`).
+                issued = true;
             }
         } else {
             for eng in self.engines.iter_mut() {
@@ -16479,8 +16491,23 @@ impl LiveEnginePool {
                     completed &= eng.flush_tlb(pdb_phys);
                 }
             }
+            if self.kepler_stubs.iter().any(|&gpu| gpu != u32::MAX) {
+                issued = true;
+            }
         }
         (issued, completed)
+    }
+
+    /// Checked per-GPU TLB invalidate, including the Kepler no-engine stub (`SD-1951f`).
+    #[inline(never)]
+    pub fn flush_gpu_tlb_checked(&mut self, gpu_id: u32, pdb_phys: u64) -> Result<(), NvStatus> {
+        if let Some(eng) = self.by_gpu_mut(gpu_id) {
+            eng.flush_tlb_checked(pdb_phys)
+        } else if self.kepler_stub(gpu_id) {
+            Ok(())
+        } else {
+            Err(status::INVALID_STATE)
+        }
     }
 }
 
@@ -16627,12 +16654,47 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some() || self.kepler_stub(gpu)
     }
 
+    fn kepler_dma_map(
+        &mut self,
+        gpu: u32,
+        va: u64,
+        length: u64,
+        offset: u64,
+        backing: nv_rs_core::rmapi::memory::Backing,
+    ) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            use nv_rs_core::rmapi::memory::Backing;
+            let (token, is_video) = match backing {
+                Backing::System { pages, .. } | Backing::UserPages { pages, .. } => (pages, false),
+                Backing::Video { offset, .. } => (offset, true),
+                _ => return,
+            };
+            crate::rmapi_node::kepler_external_map_record(
+                gpu, va, length, offset, token, is_video,
+            );
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, va, length, offset, backing);
+    }
+
+    fn kepler_dma_unmap(&mut self, gpu: u32, va: u64, length: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            crate::rmapi_node::kepler_external_map_forget(gpu, va, length);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, va, length);
+    }
+
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.kernel_ids(gpu),
             None if stub => KernelIds {
-                channel_blocks: 0,
+                // The first channel block belongs to RM's own channels: stock 470
+                // gives the first client channel id 8 [O].
+                channel_blocks: 1,
                 groups: 0,
                 channels: KEPLER_STUB_CHANNELS,
             },
@@ -16916,7 +16978,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.bind(gpu, channel, word),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -16925,7 +16987,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.enable(gpu, channel),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -16983,7 +17045,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_begin(gpu, runlist),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -16992,7 +17054,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_wait(gpu, runlist),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -17017,7 +17079,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_group(gpu, header),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -17026,7 +17088,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_channel(gpu, entry),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -17035,7 +17097,7 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.runlist_submit(gpu, runlist),
-            None if stub => status::NOT_SUPPORTED,
+            None if stub => status::OK,
             None => status::INVALID_STATE,
         }
     }
@@ -17223,7 +17285,14 @@ impl Engine for LiveEnginePool {
         let stub = self.kepler_stub(gpu);
         match self.by_gpu_mut(gpu) {
             Some(e) => e.gr_context_buffers(gpu, group, buffers),
-            None if stub => Err(status::NOT_SUPPORTED),
+            None if stub => {
+                // 470.256.02 on GK107 reports 0x198000 through 0x20801218 [O].
+                buffers[0] = ContextBuffer {
+                    size: 0x198000,
+                    alignment: 0,
+                };
+                Ok(1)
+            }
             None => Err(status::INVALID_STATE),
         }
     }
@@ -32560,21 +32629,27 @@ mod tests {
     }
 
     #[test]
-    fn kepler_stub_enumerates_but_fails_channel_execution_closed() {
+    fn kepler_stub_enumerates_and_reports_schedule_success() {
         use nv_rs_core::rmapi::channel::Engine;
         let mut pool = LiveEnginePool::new();
         const GPU: u32 = 0x100;
         pool.enable_kepler_stub(GPU);
         assert!(pool.present(GPU));
         assert_eq!(pool.kernel_ids(GPU).channels, KEPLER_STUB_CHANNELS);
+        assert_eq!(pool.kernel_ids(GPU).channel_blocks, 1);
         assert_eq!(pool.engine_runlist(GPU, 11), Some(0));
-        assert_eq!(pool.bind(GPU, 1, 0), status::NOT_SUPPORTED);
-        assert_eq!(pool.enable(GPU, 1), status::NOT_SUPPORTED);
-        assert_eq!(pool.runlist_begin(GPU, 0), status::NOT_SUPPORTED);
-        assert_eq!(pool.runlist_group(GPU, [0; 4]), status::NOT_SUPPORTED);
-        assert_eq!(pool.runlist_channel(GPU, [0; 4]), status::NOT_SUPPORTED);
-        assert_eq!(pool.runlist_submit(GPU, 0), status::NOT_SUPPORTED);
-        assert_eq!(pool.runlist_wait(GPU, 0), status::NOT_SUPPORTED);
+        assert_eq!(pool.bind(GPU, 1, 0), status::OK);
+        assert_eq!(pool.enable(GPU, 1), status::OK);
+        assert_eq!(pool.runlist_begin(GPU, 0), status::OK);
+        assert_eq!(pool.runlist_group(GPU, [0; 4]), status::OK);
+        assert_eq!(pool.runlist_channel(GPU, [0; 4]), status::OK);
+        assert_eq!(pool.runlist_submit(GPU, 0), status::OK);
+        assert_eq!(pool.runlist_wait(GPU, 0), status::OK);
+        assert_eq!(pool.flush_gpu_tlb_checked(GPU, 0x1000), Ok(()));
+        assert_eq!(pool.flush_gpu_tlb_completed(GPU, 0x1000), (true, true));
+        let mut contexts = [ContextBuffer::default(); CONTEXT_BUFFERS];
+        assert_eq!(pool.gr_context_buffers(GPU, 0, &mut contexts), Ok(1));
+        assert_eq!(contexts[0].size, 0x198000);
         pool.disable_kepler_stub(GPU);
         assert!(!pool.present(GPU));
     }

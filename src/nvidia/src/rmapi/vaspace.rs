@@ -298,7 +298,14 @@ pub fn construct(
         _ => return Err(status::INVALID_STATE),
     };
     put_quad(params, 40, space.start);
-    put_quad(params, 8, space.size());
+    // 470.256.02's VaSpaceApi constructor writes `vaSize = vasLimit + 1` (the limit
+    // getter at +0xb0 plus one), not the span from `vasStart`; 580 writes the span.
+    let size = if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+        space.limit.wrapping_add(1)
+    } else {
+        space.size()
+    };
+    put_quad(params, 8, size);
     Ok(bound)
 }
 
@@ -499,6 +506,24 @@ mod tests {
         abi::set_thread_override(None);
         assert!(matches!(r470, Ok(Constructed::New(_))));
         assert_eq!(r580_short.err(), Some(status::INVALID_ARGUMENT));
+    }
+
+    #[test]
+    fn r470_vaspaces_report_limit_plus_one_as_size() {
+        use crate::rmapi::abi::{self, Abi};
+        abi::set_thread_override(Some(Abi::R470));
+        for flags in [0u32, FLAG_EXTERNALLY_OWNED] {
+            let mut params = block(0, flags, 0, 0x500_0000);
+            let Ok(Constructed::New(space)) =
+                construct(&mut params, 2, None, MmuFormat::Ver1, BIG_PAGE_128K)
+            else {
+                panic!("refused");
+            };
+            assert_eq!(space.start, 0x500_0000);
+            assert_eq!(space.limit, 0xff_ffff_ffff);
+            assert_eq!(quad(&params, 8), 0x100_0000_0000);
+        }
+        abi::set_thread_override(None);
     }
 
     #[test]

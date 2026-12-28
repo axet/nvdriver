@@ -343,7 +343,7 @@ fn deliver_matched_event<A: nv_rs_core::rmapi::slab::RmAlloc>(
 /// repeat this control in a loop, so a listener holds one slot at most. A callback the full
 /// queue refuses is marked on its event and queued by the next deferred pass
 /// ([`retry_host_engine_notifications`]).
-fn notify_host_engine_list(
+pub(crate) fn notify_host_engine_list(
     events: &mut nv_rs_core::rmapi::event::Table<impl nv_rs_core::rmapi::slab::RmAlloc>,
     gpu: u32,
     h_event: u32,
