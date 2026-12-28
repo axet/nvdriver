@@ -97,6 +97,7 @@
 #define NV_RS_DRM_FBDEV_FULL_DIRTY 1
 #endif
 #elif defined(NV_RS_HAVE_DRM_FBDEV_GENERIC_H)
+#include <drm/drm_fb_helper.h>
 #include <drm/drm_fbdev_generic.h>
 #endif
 
@@ -492,7 +493,8 @@ struct nv_rs_drm_device {
 	 * one list entry and reference per FB with a per-head/plane slot mask. */
 	struct mutex retained_lock;
 	struct list_head retained_fbs;
-	/* Completed once the removal has taken every GEM object off its KMS memory (nv_rs_drm_detach_kms). */
+	/* Completed once the removal has detached every GEM object's KMS memory, closed KMS, and
+	 * drained release_video (nv_rs_drm_detach_kms). */
 	struct completion kms_detached;
 	/* Semaphore-surface fences of this device taken off nv_rs_active_fences whose RM waiter is still being cancelled
 	 * (nv_rs_semsurf_cancel_hold), under nv_rs_active_fences_lock; the removal waits for none to be left. */
@@ -1027,14 +1029,16 @@ static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *nv_gem)
 	mutex_unlock(&nv_gem->kms_mem->bar1_revoke_lock);
 }
 
-/* The confirmed KMS close has already freed the memory owning the revoker list, so
- * only clear the object's revoker state without touching nv_gem->kms_mem. */
-static void nv_rs_gem_forget_bar1_revoker(struct nv_rs_gem_object *nv_gem)
+/* Detaches the DRM BAR1 callbacks and releases every CPU/kernel mapping of `nv_gem` while its KMS allocation
+ * metadata is still alive. The allocation itself stays with KMS until close_device() confirms quiescence. */
+static void nv_rs_gem_detach_bar1_mappings(struct nv_rs_gem_object *nv_gem)
 {
-	if (!nv_gem || !nv_gem->bar1_revoker_attached)
-		return;
-	INIT_LIST_HEAD(&nv_gem->bar1_revoker.link);
-	nv_gem->bar1_revoker_attached = false;
+	nv_rs_gem_detach_bar1_revoker(nv_gem);
+	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
+		nv_rs_prime_fence_unmap_bar1(nv_gem);
+	if (nv_gem->is_fbdev_client)
+		nv_rs_fbdev_unmap_bar1(nv_gem);
+	nv_rs_gem_unmap_bar1_wc(nv_gem);
 }
 
 /* Gives back the KMS memory the GEM object holds on `kms` (NVKMS, imported DMA-BUF and PRIME fence context objects).
@@ -1043,12 +1047,7 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 {
 	if (!nv_gem->kms_mem)
 		return;
-	nv_rs_gem_detach_bar1_revoker(nv_gem);
-	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
-		nv_rs_prime_fence_unmap_bar1(nv_gem);
-	if (nv_gem->is_fbdev_client)
-		nv_rs_fbdev_unmap_bar1(nv_gem);
-	nv_rs_gem_unmap_bar1_wc(nv_gem);
+	nv_rs_gem_detach_bar1_mappings(nv_gem);
 	nv_kms.free_memory(kms, nv_gem->kms_mem);
 	nv_gem->kms_mem = NULL;
 }
@@ -1076,17 +1075,15 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	struct nv_rs_gem_object *nv_gem = to_nv_gem(obj);
 	struct nv_rs_drm_device *nv_dev = nv_gem->nv_dev;
 	struct nv_rs_kms_device *kms;
-	bool tracked, disowned;
+	bool disowned;
 	int idx;
 
-	/* `tracked` and `kms_disowned` are written by the removal under gem_lock (nv_rs_drm_detach_kms), so they are
-	 * read under it too. */
+	/* `kms_disowned` is written by the removal under gem_lock (nv_rs_drm_detach_kms), so it is
+	 * read under it too. Once the removal cleared kms_dev, wait for its entire walk and close
+	 * to finish; this destructor's own reference already reached zero and only the completion
+	 * keeps the object valid for the removal's raw release_video pointers. */
 	kms = nv_rs_kms_enter(nv_dev, &idx);
-	mutex_lock(&nv_dev->gem_lock);
-	tracked = nv_gem->tracked;
-	mutex_unlock(&nv_dev->gem_lock);
-	if (!kms && tracked) {
-		/* The GPU is being removed: its removal takes this object off its KMS memory. */
+	if (!kms) {
 		nv_rs_kms_exit(idx);
 		wait_for_completion(&nv_dev->kms_detached);
 		idx = srcu_read_lock(&nv_rs_kms_srcu);
@@ -6790,12 +6787,13 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		if (nv_gem->kms_mem)
 			nv_rs_gem_zap_mappings(&nv_gem->base);
 		if (nv_gem->kms_mem && nv_gem->kms_mem->is_vidmem) {
-			/* Do not return video memory before the KMS close has
-			 * confirmed the display stopped. Keep the object off the
-			 * tracked list but hold a temporary DRM reference so a
-			 * concurrent final put cannot free it while close_device
-			 * or the release_video loop still reads it. */
-			drm_gem_object_get(&nv_gem->base);
+			/* Detach the DRM BAR1 callbacks and release their mappings
+			 * while the allocation metadata is alive, but leave the
+			 * allocation itself for close_device() to free only after
+			 * it confirms display quiescence. The object stays alive
+			 * on release_video until complete_all() below; a concurrent
+			 * final put waits on kms_detached. */
+			nv_rs_gem_detach_bar1_mappings(nv_gem);
 			list_move_tail(&nv_gem->dev_link, &release_video);
 			nv_gem->tracked = false;
 			continue;
@@ -6812,30 +6810,23 @@ static void nv_rs_drm_detach_kms(struct nv_rs_drm_device *nv_dev)
 		nv_gem->tracked = false;
 	}
 	mutex_unlock(&nv_dev->gem_lock);
-	/* a GEM object freed meanwhile waited for this before it looked at its KMS memory */
-	complete_all(&nv_dev->kms_detached);
 	/* The KMS close quiesces the display and quarantines any VRAM it cannot
 	 * confirm stopped; only then may DRM drop the retained reference that can
 	 * free a framebuffer still selected by hardware. */
 	close_rc = nv_kms.close_device(kms);
-	if (close_rc) {
+	if (close_rc)
 		nv_rs_drm_retain_unconfirmed(nv_dev);
-		list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
-			list_del_init(&nv_gem->dev_link);
-			drm_gem_object_put(&nv_gem->base);
-		}
-		return;
-	}
+	/* A confirmed close freed every mem_list entry, including the KMS device
+	 * itself. On a failed close the KMS side owns the retained entries on its
+	 * module retention lists. Either way the GEM no longer owns kms_mem, and
+	 * the completion may only run after every release_video dev_link access. */
 	list_for_each_entry_safe(nv_gem, next, &release_video, dev_link) {
 		list_del_init(&nv_gem->dev_link);
-		/* A confirmed close freed every mem_list entry, including the KMS
-		 * device itself and the revoker list. Only drop the DRM-side reference;
-		 * free_memory(kms, ...) or detaching from kms_mem now would touch freed
-		 * memory. */
-		nv_rs_gem_forget_bar1_revoker(nv_gem);
 		nv_gem->kms_mem = NULL;
-		drm_gem_object_put(&nv_gem->base);
 	}
+	complete_all(&nv_dev->kms_detached);
+	if (close_rc)
+		return;
 	nv_rs_drm_retained_clear(nv_dev);
 }
 

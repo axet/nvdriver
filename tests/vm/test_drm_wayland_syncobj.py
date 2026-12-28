@@ -2844,6 +2844,7 @@ int run_tests(void) {
                 extract_function(source, "static void *nv_rs_kms_pages_vmap("),
                 extract_function(source, "static int nv_rs_gem_vmap_locked("),
                 extract_function(source, "static void nv_rs_gem_vunmap("),
+                extract_function(source, "static void nv_rs_gem_detach_bar1_mappings("),
                 extract_function(source, "static void nv_rs_gem_release_kms("),
                 extract_function(source, "static struct dma_buf *nv_rs_gem_prime_export("),
                 extract_function(source, "static struct nv_rs_gem_object *nv_rs_gem_create_nvkms_ext("),

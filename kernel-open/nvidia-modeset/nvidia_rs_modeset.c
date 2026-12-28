@@ -2907,6 +2907,7 @@ struct kep_gpu_snapshot {
 	bool used;
 	bool have_boot;
 	void *buf[ARRAY_SIZE(kep_gpu_reg_regions)];
+	struct nv_rs_modeset_dma_buf sysmem_flush;
 };
 
 /* A gpu_id is a PCI domain/bus/device/function word, not an index. */
@@ -3033,12 +3034,54 @@ static void kep_gpu_state_restore(u32 gpu_id, u64 bar0_phys, u32 restore_mask)
 	}
 }
 
+/* Whether B1 may still have a channel using this GPU's sysmem flush buffer. */
+static bool kep_gpu_has_unresolved_kepler(u32 gpu_id)
+{
+	struct nv_rs_kms_kepler_quarantine *q;
+	struct nv_rs_kms_retained_session *s;
+	bool unresolved = false;
+
+	mutex_lock(&nv_rs_kep_quarantine_lock);
+	list_for_each_entry(q, &nv_rs_kep_quarantine_list, link) {
+		if (q->gpu_id == gpu_id) {
+			unresolved = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kep_quarantine_lock);
+	if (unresolved)
+		return true;
+	mutex_lock(&nv_rs_kms_lock);
+	list_for_each_entry(s, &nv_rs_retained_session_list, link) {
+		if (s->gpu_id == gpu_id) {
+			unresolved = true;
+			break;
+		}
+	}
+	mutex_unlock(&nv_rs_kms_lock);
+	return unresolved;
+}
+
+static void kep_sysmem_flush_release_gpu(u32 gpu_id)
+{
+	struct kep_gpu_snapshot *s = kep_gpu_snapshot_find(gpu_id);
+
+	if (!s || !s->sysmem_flush.os_handle)
+		return;
+	if (kep_gpu_has_unresolved_kepler(gpu_id))
+		nv_rs_modeset_dma_park(&s->sysmem_flush, gpu_id, 0U);
+	else
+		nv_rs_modeset_dma_free(&s->sysmem_flush);
+	memset(&s->sysmem_flush, 0, sizeof(s->sysmem_flush));
+}
+
 static void kep_gpu_state_free_gpu(u32 gpu_id)
 {
 	struct kep_gpu_snapshot *s = kep_gpu_snapshot_find(gpu_id);
 
 	if (!s)
 		return;
+	kep_sysmem_flush_release_gpu(gpu_id);
 	kep_gpu_snapshot_free_bufs(s);
 	s->gpu_id = 0;
 	s->used = false;
@@ -3053,26 +3096,26 @@ static void kep_gpu_state_free_all(void)
 			kep_gpu_state_free_gpu(kep_gpu_snapshots[i].gpu_id);
 }
 
-static struct nv_rs_modeset_dma_buf kep_sysmem_flush_buf;
-static u32 kep_sysmem_flush_gpu;
-
 static void kep_program_sysmem_flush(struct nv_rs_kms_device *dev)
 {
+	struct kep_gpu_snapshot *s;
 	void __iomem *map;
 	u32 val, rb;
 
 	if (!dev || !dev->caps.bar0_phys)
 		return;
-	if (!kep_sysmem_flush_buf.os_handle) {
+	s = kep_gpu_snapshot_get(dev->gpu_id);
+	if (!s)
+		return;
+	if (!s->sysmem_flush.os_handle) {
 		int rc = nv_rs_modeset_dma_alloc(dev->gpu_id, 4096,
-						 &kep_sysmem_flush_buf);
+						 &s->sysmem_flush);
 		if (rc != 0) {
 			pr_warn("nvidia_rs_modeset: sysmem flush DMA alloc failed (%d)\n", rc);
 			return;
 		}
-		kep_sysmem_flush_gpu = dev->gpu_id;
 	}
-	val = (u32)(kep_sysmem_flush_buf.dma_addr >> 8);
+	val = (u32)(s->sysmem_flush.dma_addr >> 8);
 	map = ioremap(dev->caps.bar0_phys + 0x00100000U, 0x1000U);
 	if (!map)
 		return;
@@ -3080,7 +3123,7 @@ static void kep_program_sysmem_flush(struct nv_rs_kms_device *dev)
 	rb = readl(map + 0x0c10U);
 	iounmap(map);
 	pr_info("nvidia_rs_modeset: sysmem flush page dma %#llx programmed %#x readback %#x\n",
-		(unsigned long long)kep_sysmem_flush_buf.dma_addr, val, rb);
+		(unsigned long long)s->sysmem_flush.dma_addr, val, rb);
 }
 
 
@@ -7929,6 +7972,28 @@ static void kms_kepler_clear_hw_ref(struct nv_rs_kms_mem_entry *entry)
 {
 	if (entry)
 		atomic_set(&entry->kep_hw_ref, 0);
+}
+
+/* Record the confirmed primary/cursor set for `head`. Both planes may share one allocation or swap
+ * allocations, so clear an old reference only when neither new plane still names it. */
+static void kms_kepler_commit_active_planes(struct nv_rs_kms_device *dev, u32 head,
+					    struct nv_rs_kms_mem_entry *new_primary,
+					    struct nv_rs_kms_mem_entry *new_cursor)
+{
+	struct nv_rs_kms_mem_entry *old_primary = dev->kep_active_primary[head];
+	struct nv_rs_kms_mem_entry *old_cursor = dev->kep_active_cursor[head];
+
+	if (new_primary)
+		kms_kepler_mark_hw_ref(&new_primary->mem);
+	if (new_cursor)
+		kms_kepler_mark_hw_ref(&new_cursor->mem);
+	if (old_primary && old_primary != new_primary && old_primary != new_cursor)
+		kms_kepler_clear_hw_ref(old_primary);
+	if (old_cursor && old_cursor != old_primary &&
+	    old_cursor != new_primary && old_cursor != new_cursor)
+		kms_kepler_clear_hw_ref(old_cursor);
+	dev->kep_active_primary[head] = new_primary;
+	dev->kep_active_cursor[head] = new_cursor;
 }
 
 static bool kms_bar1_vmap_idle(struct nv_rs_kms_memory *mem)
@@ -15585,12 +15650,8 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *dev,
 			(commit->cursor_mem && commit->cursor_w > 0U) ?
 			kms_mem_entry(commit->cursor_mem) : NULL;
 
-		if (dev->kep_active_primary[head] != new_primary)
-			kms_kepler_clear_hw_ref(dev->kep_active_primary[head]);
-		if (dev->kep_active_cursor[head] != new_cursor)
-			kms_kepler_clear_hw_ref(dev->kep_active_cursor[head]);
-		dev->kep_active_primary[head] = new_primary;
-		dev->kep_active_cursor[head] = new_cursor;
+		kms_kepler_commit_active_planes(dev, head, new_primary,
+						new_cursor);
 	}
 	if (sor_reinit)
 		kep_b1_store_sor_mode(dev, m, or, out_w, out_h);
@@ -22900,8 +22961,6 @@ static int __init nv_rs_modeset_init(void)
 
 static void __exit nv_rs_modeset_exit(void)
 {
-	bool kep_unresolved_kepler;
-
 	nv_rs_modeset_register_bar1_revoke(NULL);
 	nv_rs_modeset_set_callbacks(NULL);
 	/* Buffers and scanout backings whose client free never confirmed stay parked in the core
@@ -22911,8 +22970,9 @@ static void __exit nv_rs_modeset_exit(void)
 		nv_rs_sysfs_nvidia_modeset_linked = false;
 	}
 	kms_retire_retained_sessions(0U, false);
-	kep_unresolved_kepler = !list_empty(&nv_rs_retained_session_list) ||
-				!list_empty(&nv_rs_kep_quarantine_list);
+	/* Per-GPU snapshot buffers and sysmem flush buffers park/free while the unresolved-session
+	 * and quarantine lists are still present to judge ownership. */
+	kep_gpu_state_free_all();
 	/* A session whose root free never confirmed still owns buffers the firmware may be writing
 	 * through.  Upstream leaves them on this module's list, which the unload then destroys while
 	 * their retention slots stay consumed in the core module.  Parking hands them to that module
@@ -22949,16 +23009,6 @@ static void __exit nv_rs_modeset_exit(void)
 		kfree(s);
 	}
 	kms_kepler_quarantine_exit();
-	kep_gpu_state_free_all();
-	if (kep_sysmem_flush_buf.os_handle) {
-		if (kep_unresolved_kepler && kep_sysmem_flush_gpu)
-			nv_rs_modeset_dma_park(&kep_sysmem_flush_buf,
-					       kep_sysmem_flush_gpu, 0U);
-		else
-			nv_rs_modeset_dma_free(&kep_sysmem_flush_buf);
-		memset(&kep_sysmem_flush_buf, 0, sizeof(kep_sysmem_flush_buf));
-		kep_sysmem_flush_gpu = 0;
-	}
 	if (nv_rs_modeset_compat_registered) {
 		misc_deregister(&nv_rs_modeset_compat_misc);
 		nv_rs_modeset_compat_registered = false;
