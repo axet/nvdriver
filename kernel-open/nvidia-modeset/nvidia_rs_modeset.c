@@ -968,6 +968,12 @@ static u32 kep_super_verbose = 8U;
 #define NV_GT214_SOR_CFG0(i)            (0x0001c008U + (i) * 0x800U)
 #define NV_GT214_SOR_SEQ(i)             (0x0001c030U + (i) * 0x800U)
 #define NV_GT214_SOR_CLOCK(i)           (0x00014300U + (i) * 0x800U)
+#define NV_GT214_RGPOS_V                0x00016340U /* 0x616340 */
+#define NV_GT214_RGPOS_H                0x00016344U /* 0x616344 */
+#define NV_GT214_LVDS_PCLK_KHZ          119000U
+/* LVDS IED descriptor flags: 24 bpp (bit 1) on the dual-link panel (bit 0). */
+#define NV_GT214_LVDS_IED_FLAGS         0x03U
+#define NV_GT214_RESUME_REG_COUNT       11U
 
 /* Core channel (0x857d) methods. */
 #define NV_GT214_CORE_UPDATE            0x0080U
@@ -2051,6 +2057,9 @@ struct nv_rs_kms_device {
 	unsigned long gt_vram_bitmap[NV_GT214_VRAM_BITMAP_WORDS];
 	bool gt_vram_ready;
 	bool gt_ready;
+	/* The local GT214 path was torn down for system sleep; resume re-runs
+	 * kms_gt214_init before DRM's resume/hotplug commit can submit to it. */
+	bool gt_suspend_restore;
 	bool gt_bus_master_on;
 	bool gt_core_up;
 	bool gt_base_up;
@@ -2076,10 +2085,13 @@ struct nv_rs_kms_device {
 	void __iomem *gt_inst;
 	struct nv_rs_modeset_dma_buf gt_core_pb;
 	struct nv_rs_modeset_dma_buf gt_base_pb;
+	struct nv_rs_modeset_dma_buf gt_sysmem_flush;
 	u32 gt_core_put;
 	u32 gt_base_put;
 	u32 gt_clock_khz;
 	u32 gt_commit_clock_khz;
+	u32 gt_resume_regs[NV_GT214_RESUME_REG_COUNT];
+	bool gt_resume_regs_valid;
 	u32 gt_log_count;
 	struct delayed_work gt_service_work;
 	bool gt_service_run;
@@ -2087,6 +2099,8 @@ struct nv_rs_kms_device {
 
 static int kms_gt214_init(struct nv_rs_kms_device *dev);
 static void kms_gt214_fini(struct nv_rs_kms_device *dev);
+static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
+			       bool keep_vram_bitmap);
 static void kms_gt214_service_work_fn(struct work_struct *work);
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit);
@@ -2991,6 +3005,11 @@ module_param(kep_restore_mask, uint, 0644);
 static unsigned int kep_resume_vbios_post = 24U;
 module_param(kep_resume_vbios_post, uint, 0644);
 
+static bool gt_resume_vbios_post = true;
+module_param(gt_resume_vbios_post, bool, 0644);
+MODULE_PARM_DESC(gt_resume_vbios_post,
+		 "GT214 S3: replay the GT216 VBIOS init tables before display rebuild");
+
 /* ---- Callbacks from nvidia_rs.ko ---- */
 
 static void nv_rs_modeset_revoke_gpu_devices(u32 gpu_id);
@@ -3280,11 +3299,36 @@ static void kep_gpu_state_free_all(void)
 			kep_gpu_state_free_gpu(kep_gpu_snapshots[i].gpu_id);
 }
 
+/* NV50/GT214 stores the FB sysmem flush-page address at 0x100c08; the
+ * GF100+/Kepler path moved it to 0x100c10.  The page is lost across D3hot and
+ * without it the display DMAs only fetch the first 256 bytes of a host
+ * pushbuffer. */
+static bool kms_program_sysmem_flush_page(struct nv_rs_kms_device *dev,
+					  u64 dma_addr, u32 reg_off,
+					  const char *tag)
+{
+	void __iomem *map;
+	u32 val, rb;
+
+	if (!dev || !dev->caps.bar0_phys ||
+	    dma_addr > DMA_BIT_MASK(40))
+		return false;
+	val = (u32)(dma_addr >> 8);
+	map = ioremap(dev->caps.bar0_phys + 0x00100000U, 0x1000U);
+	if (!map)
+		return false;
+	writel(val, map + reg_off);
+	wmb();
+	rb = readl(map + reg_off);
+	iounmap(map);
+	pr_info("nvidia_rs_modeset: %s sysmem flush page dma %#llx programmed %#x readback %#x\n",
+		tag, (unsigned long long)dma_addr, val, rb);
+	return rb == val;
+}
+
 static void kep_program_sysmem_flush(struct nv_rs_kms_device *dev)
 {
 	struct kep_gpu_snapshot *s;
-	void __iomem *map;
-	u32 val, rb;
 
 	if (!dev || !dev->caps.bar0_phys)
 		return;
@@ -3299,27 +3343,36 @@ static void kep_program_sysmem_flush(struct nv_rs_kms_device *dev)
 			return;
 		}
 	}
-	val = (u32)(s->sysmem_flush.dma_addr >> 8);
-	map = ioremap(dev->caps.bar0_phys + 0x00100000U, 0x1000U);
-	if (!map)
-		return;
-	writel(val, map + 0x0c10U);
-	rb = readl(map + 0x0c10U);
-	iounmap(map);
-	pr_info("nvidia_rs_modeset: sysmem flush page dma %#llx programmed %#x readback %#x\n",
-		(unsigned long long)s->sysmem_flush.dma_addr, val, rb);
+	(void)kms_program_sysmem_flush_page(dev, s->sysmem_flush.dma_addr,
+					    0x0c10U, "Kepler");
 }
 
 
 #include "kepler_vbios_rom.h"
+#include "gt216_vbios_rom.h"
 
 #define KEP_VBIOS_SCRIPT0 0x8d26U
 #define KEP_VBIOS_SCRIPT1 0x9592U
-#define KEP_VBIOS_COND_TBL 0x5113U
-#define KEP_VBIOS_IO_COND_TBL 0x530bU
 
 struct kep_vbios_ctx {
+	const u8 *rom;
+	u32 rom_size;
 	void __iomem *bar;
+	u16 init_table;
+	u16 script_table;
+	u16 macro_table;
+	u16 cond_table;
+	u16 io_cond_table;
+	u16 xlat_table;
+	u8 gt215_mmio;
+	u32 r001540;
+	u8 ramcfg_count;
+	u8 ramcfg_valid;
+	u8 ramcfg_index;
+	u8 head;
+	u8 or_idx;
+	u8 link;
+	u8 conn_type;
 	u8 execute;
 	u32 off;
 	u32 stack_off[16];
@@ -3332,11 +3385,11 @@ struct kep_vbios_ctx {
 static u32 kvb_rd32(const struct kep_vbios_ctx *c, u32 off)
 {
 	u32 v = 0;
-	if (off + 4U <= sizeof(kep_vbios_rom))
-		v = (u32)kep_vbios_rom[off] |
-		    ((u32)kep_vbios_rom[off + 1] << 8) |
-		    ((u32)kep_vbios_rom[off + 2] << 16) |
-		    ((u32)kep_vbios_rom[off + 3] << 24);
+	if (c->rom && off + 4U <= c->rom_size)
+		v = (u32)c->rom[off] |
+		    ((u32)c->rom[off + 1] << 8) |
+		    ((u32)c->rom[off + 2] << 16) |
+		    ((u32)c->rom[off + 3] << 24);
 	return v;
 }
 static u16 kvb_rd16(const struct kep_vbios_ctx *c, u32 off)
@@ -3345,7 +3398,122 @@ static u16 kvb_rd16(const struct kep_vbios_ctx *c, u32 off)
 }
 static u8 kvb_rd8(const struct kep_vbios_ctx *c, u32 off)
 {
-	return off < sizeof(kep_vbios_rom) ? kep_vbios_rom[off] : 0;
+	return (c->rom && off < c->rom_size) ? c->rom[off] : 0;
+}
+
+static bool kvb_bit_entry(struct kep_vbios_ctx *c, u8 id, u16 *out_off,
+			  u16 *out_len, u8 *out_ver)
+{
+	u32 bit = 0, i;
+	u8 stride, entries;
+
+	for (i = 0; i + 5U <= c->rom_size; i++) {
+		if (c->rom[i] == 0xffU && c->rom[i + 1] == 0xb8U &&
+		    c->rom[i + 2] == 'B' && c->rom[i + 3] == 'I' &&
+		    c->rom[i + 4] == 'T') {
+			bit = i;
+			break;
+		}
+	}
+	if (!bit || bit + 12U > c->rom_size)
+		return false;
+	stride = kvb_rd8(c, bit + 9U);
+	entries = kvb_rd8(c, bit + 10U);
+	if (!stride || stride < 6U)
+		return false;
+	for (i = 0; i < entries; i++) {
+		u32 ent = bit + 12U + i * stride;
+
+		if (ent + 6U > c->rom_size)
+			break;
+		if (kvb_rd8(c, ent) == id) {
+			if (out_ver)
+				*out_ver = kvb_rd8(c, ent + 1U);
+			if (out_len)
+				*out_len = kvb_rd16(c, ent + 2U);
+			if (out_off)
+				*out_off = kvb_rd16(c, ent + 4U);
+			return true;
+		}
+	}
+	return false;
+}
+
+static u8 kvb_ramcfg_count(struct kep_vbios_ctx *c)
+{
+	u16 off = 0, len = 0;
+	u8 ver = 0;
+
+	if (kvb_bit_entry(c, 'M', &off, &len, &ver)) {
+		if (ver == 1U && len >= 5U)
+			return kvb_rd8(c, off + 2U);
+		if (ver == 2U && len >= 3U)
+			return kvb_rd8(c, off);
+	}
+	return 0;
+}
+
+static u8 kvb_ramcfg_index(struct kep_vbios_ctx *c, u8 strap)
+{
+	u16 off = 0, len = 0;
+	u8 ver = 0, xlat;
+	u32 m0203, i;
+
+	if (kvb_bit_entry(c, 'M', &off, &len, &ver)) {
+		if (ver == 1U && len >= 5U) {
+			xlat = (u8)kvb_rd16(c, off + 3U);
+			if (xlat)
+				return kvb_rd8(c, xlat + strap);
+		}
+		if (ver == 2U && len >= 3U) {
+			if (len >= 7U) {
+				m0203 = kvb_rd16(c, off + 3U);
+				if (m0203 && kvb_rd8(c, m0203) == 0x10U) {
+					u8 hdr = kvb_rd8(c, m0203 + 1U);
+					u8 elen = kvb_rd8(c, m0203 + 2U);
+					u8 cnt = kvb_rd8(c, m0203 + 3U);
+
+					if (kvb_rd8(c, m0203 + 4U) == 0U &&
+					    hdr && elen >= 2U) {
+						for (i = 0; i < cnt; i++) {
+							u32 e = (u32)m0203 + hdr + i * elen;
+
+							if (((kvb_rd8(c, e) >> 4) & 0xfU) ==
+							    strap)
+								return kvb_rd8(c, e + 1U) & 0xfU;
+						}
+					}
+				}
+			}
+			xlat = (u8)kvb_rd16(c, off + 1U);
+			if (xlat)
+				return kvb_rd8(c, xlat + strap);
+		}
+	}
+	return strap;
+}
+
+static int kvb_bios_init(struct kep_vbios_ctx *c, const u8 *rom,
+			 u32 rom_size, void __iomem *bar, bool gt215_mmio)
+{
+	u16 off = 0, len = 0;
+	u8 ver = 0;
+
+	memset(c, 0, sizeof(*c));
+	c->rom = rom;
+	c->rom_size = rom_size;
+	c->bar = bar;
+	c->gt215_mmio = gt215_mmio ? 1U : 0U;
+	if (!kvb_bit_entry(c, 'I', &off, &len, &ver) || len < 0x12U)
+		return -EINVAL;
+	c->init_table = off;
+	c->script_table = kvb_rd16(c, off + 0U);
+	c->macro_table = kvb_rd16(c, off + 4U);
+	c->cond_table = kvb_rd16(c, off + 6U);
+	c->io_cond_table = kvb_rd16(c, off + 8U);
+	c->xlat_table = kvb_rd16(c, off + 0x10U);
+	c->ramcfg_count = kvb_ramcfg_count(c);
+	return 0;
 }
 static bool kvb_exec_(const struct kep_vbios_ctx *c)
 {
@@ -3355,35 +3523,67 @@ static void kvb_set_exec(struct kep_vbios_ctx *c, bool en)
 {
 	if (en) c->execute &= ~2U; else c->execute |= 2U;
 }
-static u32 kvb_reg(u32 r)
-{
-	r &= ~3U;
-	if (r & 0x80000000U) r &= ~0x80000000U;
-	if (r & 0x40000000U) {
-		r &= ~0x40000000U;
-		if (r & 0x20000000U) r += 0x80U;
-		r &= ~0x20000000U;
-	}
-	return r;
-}
 static u32 kvb_virt(struct kep_vbios_ctx *c, u32 r)
 {
-	return kvb_reg(r);
+	static const u32 mmio_part[] = {
+		0x100720U, 0x1008bcU, 4U,
+		0x100a20U, 0x100adcU, 4U,
+		0x100d80U, 0x100ddcU, 4U,
+		0x110000U, 0x110f9cU, 4U,
+		0x111000U, 0x11103cU, 8U,
+		0x111080U, 0x1110fcU, 4U,
+		0x111120U, 0x1111fcU, 4U,
+		0x111300U, 0x1114bcU, 4U,
+		0U,
+	};
+	u32 a = r & ~3U;
+	const u32 *m;
+
+	if (a & 0x80000000U) {
+		a += (u32)c->head * 0x800U;
+		a &= ~0x80000000U;
+	}
+	if (a & 0x40000000U) {
+		a += (u32)c->or_idx * 0x800U;
+		a &= ~0x40000000U;
+		if (a & 0x20000000U) {
+			a += (c->link == 2U) ? 0x80U : 0U;
+			a &= ~0x20000000U;
+		}
+	}
+	if (!c->gt215_mmio)
+		return a;
+	if (!c->r001540 && c->bar)
+		c->r001540 = readl(c->bar + 0x001540U);
+	for (m = mmio_part; m[0]; m += 3) {
+		u32 hw = (c->r001540 >> 16) & 0xffU;
+		u32 count = 0;
+
+		if (a < m[0] || a > m[1])
+			continue;
+		while (hw) {
+			count += hw & 1U;
+			hw >>= 1;
+		}
+		if (((a / m[2]) & 7U) >= count)
+			return ~0U;
+		return a;
+	}
+	return a;
 }
 static u32 kvb_read(struct kep_vbios_ctx *c, u32 r)
 {
 	u32 a;
 	if (!kvb_exec_(c)) return 0;
 	a = kvb_virt(c, r);
-	return (a + 4U <= 0x700000U) ? readl(c->bar + a) : 0;
+	return (a != ~0U && a + 4U <= 0x700000U) ? readl(c->bar + a) : 0;
 }
 static void kvb_write(struct kep_vbios_ctx *c, u32 r, u32 v)
 {
 	u32 a;
 	if (!kvb_exec_(c)) return;
 	a = kvb_virt(c, r);
-	if (a == 0x200U) v |= 1U;
-	if (a + 4U <= 0x700000U) writel(v, c->bar + a);
+	if (a != ~0U && a + 4U <= 0x700000U) writel(v, c->bar + a);
 }
 static void kvb_mask(struct kep_vbios_ctx *c, u32 r, u32 mask_keep, u32 v)
 {
@@ -3430,17 +3630,29 @@ static u8 kvb_vga_rd(struct kep_vbios_ctx *c, u16 port, u8 idx)
 }
 static bool kvb_cond_met(struct kep_vbios_ctx *c, u8 cond)
 {
-	u32 ent = KEP_VBIOS_COND_TBL + (u32)cond * 12U;
-	u32 r = kvb_rd32(c, ent), mask = kvb_rd32(c, ent + 4U), val = kvb_rd32(c, ent + 8U);
-	u32 a = kvb_virt(c, r);
-	if (a + 4U > 0x700000U) return false;
-	return (readl(c->bar + a) & mask) == val;
+	u32 ent, r, mask, val;
+
+	if (!c->cond_table)
+		return false;
+	ent = (u32)c->cond_table + (u32)cond * 12U;
+	r = kvb_rd32(c, ent);
+	mask = kvb_rd32(c, ent + 4U);
+	val = kvb_rd32(c, ent + 8U);
+	return (kvb_read(c, r) & mask) == val;
 }
 static bool kvb_io_cond_met(struct kep_vbios_ctx *c, u8 cond)
 {
-	u32 ent = KEP_VBIOS_IO_COND_TBL + (u32)cond * 5U;
-	u16 port = kvb_rd16(c, ent);
-	u8 idx = kvb_rd8(c, ent + 2U), mask = kvb_rd8(c, ent + 3U), val = kvb_rd8(c, ent + 4U);
+	u32 ent;
+	u16 port;
+	u8 idx, mask, val;
+
+	if (!c->io_cond_table)
+		return false;
+	ent = (u32)c->io_cond_table + (u32)cond * 5U;
+	port = kvb_rd16(c, ent);
+	idx = kvb_rd8(c, ent + 2U);
+	mask = kvb_rd8(c, ent + 3U);
+	val = kvb_rd8(c, ent + 4U);
 	return (kvb_vga_rd(c, port, idx) & mask) == val;
 }
 static u32 kvb_shift(u32 data, u8 sh)
@@ -3478,6 +3690,7 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 	c->execute = 1;
 	c->off = start;
 	c->depth = 0;
+	c->ramcfg_valid = 0;
 	while (c->off && steps++ < 100000U) {
 		u32 o = c->off;
 		u8 op;
@@ -3496,6 +3709,24 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			continue;
 		case 0x72: kvb_set_exec(c, true); n = 1; break;
 		case 0x38: c->execute ^= 2U; n = 1; break;
+		case 0x3a: {
+			u8 cond = kvb_rd8(c, o + 1U);
+			u8 size = kvb_rd8(c, o + 2U);
+
+			if (cond == 0U) {
+				if (c->conn_type != 0x47U)
+					kvb_set_exec(c, false);
+				n = 3; break;
+			}
+			if (cond == 7U) {
+				kvb_set_exec(c, false);
+				n = 3; break;
+			}
+			if (cond == 1U || cond == 2U) {
+				n = 3; break;
+			}
+			n = 3U + size; break;
+		}
 		case 0x33: {
 			u8 cnt = kvb_rd8(c, o + 1U);
 			if (cnt > 1 && c->depth < 16) {
@@ -3531,9 +3762,15 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			n = 6U + 4U * cnt;
 			break;
 		}
-		case 0x7a:
-			kvb_write(c, kvb_rd32(c, o + 1U), kvb_rd32(c, o + 5U));
+		case 0x7a: {
+			u32 addr = kvb_rd32(c, o + 1U);
+			u32 data = kvb_rd32(c, o + 5U);
+
+			if (addr == 0x000200U)
+				data |= 1U;
+			kvb_write(c, addr, data);
 			n = 9; break;
+		}
 		case 0x6e:
 			kvb_mask(c, kvb_rd32(c, o + 1U), kvb_rd32(c, o + 5U),
 				 kvb_rd32(c, o + 9U));
@@ -3555,7 +3792,7 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			u32 daddr = kvb_rd32(c, o + 8U);
 			u32 dmask = kvb_rd32(c, o + 12U);
 			u8 shift = kvb_rd8(c, o + 16U);
-			u16 xtbl = (u16)kvb_rd32(c, 0x2c2U + 0x10U); /* BIT I word8 */
+			u16 xtbl = c->xlat_table;
 			u16 xptr = xtbl ? kvb_rd16(c, xtbl + 2U * index) : 0;
 			u8 dv = xptr ? kvb_rd8(c, xptr + (kvb_shift(kvb_read(c, saddr), sshift) & smask)) : 0;
 			u32 data = (u32)dv << shift;
@@ -3590,9 +3827,35 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			continue;
 		}
 		case 0x5c: c->off = kvb_rd16(c, o + 1U); continue;
+		case 0x37: {
+			u32 reg = kvb_rd32(c, o + 1U);
+			u8 shift = kvb_rd8(c, o + 5U), smask = kvb_rd8(c, o + 6U);
+			u16 port = kvb_rd16(c, o + 7U);
+			u8 index = kvb_rd8(c, o + 9U), mask = kvb_rd8(c, o + 10U);
+			u8 data = kvb_vga_rd(c, port, index) & mask;
+
+			data |= (u8)(kvb_shift(kvb_read(c, reg), shift) & smask);
+			kvb_vga_wr(c, port, index, data);
+			n = 11; break;
+		}
+		case 0x51: {
+			u8 addr0 = kvb_rd8(c, o + 1U), addr1 = kvb_rd8(c, o + 2U);
+			u8 base = kvb_rd8(c, o + 3U), count = kvb_rd8(c, o + 4U);
+			u8 save0 = kvb_vga_rd(c, 0x03d4U, addr0);
+			u32 i;
+
+			for (i = 0; i < count; i++) {
+				kvb_vga_wr(c, 0x03d4U, addr0, (u8)(base + i));
+				kvb_vga_wr(c, 0x03d4U, addr1, kvb_rd8(c, o + 5U + i));
+			}
+			kvb_vga_wr(c, 0x03d4U, addr0, save0);
+			n = 5U + count; break;
+		}
 		case 0x53:
 			kvb_vga_wr(c, 0x03d4U, kvb_rd8(c, o + 1U), kvb_rd8(c, o + 2U));
 			n = 3; break;
+		case 0x63: /* gt215_devinit has no meminit callback */
+			n = 1; break;
 		case 0x52: {
 			u8 idx = kvb_rd8(c, o + 1U), mask = kvb_rd8(c, o + 2U), data = kvb_rd8(c, o + 3U);
 			u8 val = kvb_vga_rd(c, 0x03d4U, idx) & mask;
@@ -3629,14 +3892,14 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 				}
 				if (!met)
 					kvb_set_exec(c, false);
-				pr_info("nvidia_rs_modeset: VBIOS script0 wait cond %#x at %#x met=%u\n",
-					cond, o, met);
+				pr_info_ratelimited("nvidia_rs_modeset: VBIOS wait cond %#x at %#x met=%u\n",
+						    cond, o, met);
 			}
 			n = 3; break;
 		}
 		case 0x6f: {
 			u8 macro = kvb_rd8(c, o + 1U);
-			u16 table = kvb_rd16(c, 0x2c2U + 4U);
+			u16 table = c->macro_table;
 			if (table) {
 				u32 addr = kvb_rd32(c, table + macro * 8U);
 				u32 data = kvb_rd32(c, table + macro * 8U + 4U);
@@ -3648,11 +3911,16 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			u32 addr = kvb_rd32(c, o + 1U);
 			u8 incr = kvb_rd8(c, o + 5U);
 			u8 num = kvb_rd8(c, o + 6U);
-			u8 count = kvb_rd8(c, 0x2d6U); /* BIT M ramcfg count */
-			u8 strap = (c->bar != NULL)
-				? (u8)((readl(c->bar + 0x101000U) & 0x3cU) >> 2) : 0U;
-			u8 idx = kvb_rd8(c, 0x4f42U + strap);
+			u8 count = c->ramcfg_count;
+			u8 strap, idx;
 			u32 p = o + 7U, i, j;
+
+			if (!c->ramcfg_valid) {
+				strap = c->bar ? (u8)((readl(c->bar + 0x101000U) & 0x3cU) >> 2) : 0U;
+				c->ramcfg_index = kvb_ramcfg_index(c, strap);
+				c->ramcfg_valid = 1;
+			}
+			idx = c->ramcfg_index;
 
 			for (i = 0; i < num; i++) {
 				for (j = 0; j < count; j++) {
@@ -3680,7 +3948,7 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 			n = 6U + 4U * cnt; break;
 		}
 		default:
-			pr_warn("nvidia_rs_modeset: VBIOS script0 unknown op %#x at %#x\n",
+			pr_warn("nvidia_rs_modeset: VBIOS unknown op %#x at %#x\n",
 				op, o);
 			c->off = 0;
 			continue;
@@ -3692,15 +3960,18 @@ static void kvb_run_script(struct kep_vbios_ctx *c, u32 start)
 static void kep_vbios_display_init(u32 gpu_id, u64 bar0_phys, u32 mode)
 {
 	void __iomem *bar = ioremap(bar0_phys, 0x700000U);
+	struct kep_vbios_ctx c;
 
+	(void)gpu_id;
 	if (!bar)
 		return;
+	if (kvb_bios_init(&c, kep_vbios_rom, sizeof(kep_vbios_rom), bar, false) != 0) {
+		pr_warn("nvidia_rs_modeset: Kepler VBIOS table missing\n");
+		iounmap(bar);
+		return;
+	}
 	pr_info("nvidia_rs_modeset: VBIOS post replay mode=%#x\n", mode);
 	if (mode & 8U) {
-		struct kep_vbios_ctx c;
-
-		memset(&c, 0, sizeof(c));
-		c.bar = bar;
 		pr_info("nvidia_rs_modeset: VBIOS post script0 begin 200=%#x 208=%#x 1000c=%#x 10034=%#x\n",
 			readl(bar + 0x200U), readl(bar + 0x208U),
 			readl(bar + 0x61000cU), readl(bar + 0x610034U));
@@ -3711,18 +3982,349 @@ static void kep_vbios_display_init(u32 gpu_id, u64 bar0_phys, u32 mode)
 			readl(bar + 0x61000cU), readl(bar + 0x610034U));
 	}
 	if (mode & 0x10U) {
-		struct kep_vbios_ctx c1;
-
-		memset(&c1, 0, sizeof(c1));
-		c1.bar = bar;
 		pr_info("nvidia_rs_modeset: VBIOS post script1 begin 0xc800=%#x 131c20=%#x 137330=%#x\n",
 			readl(bar + 0xc800U), readl(bar + 0x131c20U),
 			readl(bar + 0x137330U));
-		kvb_run_script(&c1, KEP_VBIOS_SCRIPT1);
+		kvb_run_script(&c, KEP_VBIOS_SCRIPT1);
 		pr_info("nvidia_rs_modeset: VBIOS post script1 end off=%#x exec=%#x 0xc800=%#x c804=%#x 131c20=%#x 137330=%#x\n",
-			c1.off, c1.execute,
+			c.off, c.execute,
 			readl(bar + 0xc800U), readl(bar + 0xc804U),
 			readl(bar + 0x131c20U), readl(bar + 0x137330U));
+	}
+	iounmap(bar);
+}
+
+/* stock divergence SD-gt214-kms: D3hot clears NV_PBUS_VBIOS_SCRATCH(4)
+ * devinit-done bit and the associated GPU/display state, so the local GT214
+ * path replays this board's VBIOS BIT 'I' init tables before rebuilding its
+ * display instance/channels (the same nvkm_devinit_post sequence nouveau runs
+ * on resume).  `gt215_devinit` has no meminit callback, so opcode 0x63 is a
+ * no-op here. */
+struct kvb_dcb_out {
+	u8 type;
+	u8 or_raw;
+	u8 or_idx;
+	u8 heads;
+	u8 link;
+	u8 connector;
+	u8 conn_type;
+	u16 hasht;
+	u16 hashm;
+};
+
+static u8 kvb_dcb_count(struct kep_vbios_ctx *c)
+{
+	u16 dcb = kvb_rd16(c, 0x36U);
+	u8 hdr, len;
+
+	if (!dcb || kvb_rd8(c, dcb) < 0x40U)
+		return 0;
+	hdr = kvb_rd8(c, dcb + 1U);
+	len = kvb_rd8(c, dcb + 3U);
+	if (!hdr || len < 8U)
+		return 0;
+	return kvb_rd8(c, dcb + 2U);
+}
+
+static bool kvb_dcb_out_parse(struct kep_vbios_ctx *c, u8 idx,
+			      struct kvb_dcb_out *o)
+{
+	u16 dcb = kvb_rd16(c, 0x36U), conn_tbl = 0;
+	u8 dcb_hdr, dcb_cnt, dcb_len, cver = 0, chdr = 0, ccnt = 0, clen = 0;
+	u32 de, conn, conf;
+	u8 loc, extdev = 0;
+
+	if (!dcb || kvb_rd8(c, dcb) < 0x40U)
+		return false;
+	dcb_hdr = kvb_rd8(c, dcb + 1U);
+	dcb_cnt = kvb_rd8(c, dcb + 2U);
+	dcb_len = kvb_rd8(c, dcb + 3U);
+	if (!dcb_hdr || dcb_len < 8U || idx >= dcb_cnt)
+		return false;
+	de = (u32)dcb + dcb_hdr + (u32)idx * dcb_len;
+	conn = kvb_rd32(c, de);
+	conf = kvb_rd32(c, de + 4U);
+	o->type = (u8)(conn & 0xfU);
+	if (o->type == 0xeU || o->type == 0xfU)
+		return false;
+	o->or_raw = (u8)((conn >> 24) & 0xfU);
+	o->or_idx = o->or_raw ? (u8)(ffs(o->or_raw) - 1) : 0U;
+	loc = (u8)((conn >> 20) & 0x3U);
+	o->connector = (u8)((conn >> 12) & 0xfU);
+	o->heads = (u8)((conn >> 8) & 0xfU);
+	o->link = (u8)((conf >> 4) & 0x3U);
+	if (loc && (o->type == 2U || o->type == 3U || o->type == 6U))
+		extdev = (u8)((conf >> 8) & 0xffU);
+	o->hasht = ((u16)extdev << 8) | ((u16)loc << 4) | o->type;
+	o->hashm = ((u16)o->heads << 8) | ((u16)o->link << 6) | o->or_raw;
+	o->conn_type = 0xffU;
+	if (dcb_hdr >= 0x16U) {
+		conn_tbl = kvb_rd16(c, dcb + 0x14U);
+		if (conn_tbl) {
+			cver = kvb_rd8(c, conn_tbl);
+			chdr = kvb_rd8(c, conn_tbl + 1U);
+			ccnt = kvb_rd8(c, conn_tbl + 2U);
+			clen = kvb_rd8(c, conn_tbl + 3U);
+			if ((cver == 0x30U || cver == 0x40U) && chdr &&
+			    clen >= 1U && o->connector < ccnt)
+				o->conn_type = kvb_rd8(c, (u32)conn_tbl + chdr +
+						       (u32)o->connector * clen);
+		}
+	}
+	return true;
+}
+
+static u16 kvb_disp_outp_match(struct kep_vbios_ctx *c, u16 hasht, u16 hashm,
+			       u8 *out_hdr, u8 *out_cnt)
+{
+	u16 uoff = 0, ulen = 0, disp_tbl;
+	u8 uver = 0, ver, hdr, len, cnt, sub, i;
+
+	if (!kvb_bit_entry(c, 'U', &uoff, &ulen, &uver) ||
+	    uver != 1U || ulen < 2U)
+		return 0;
+	disp_tbl = kvb_rd16(c, uoff);
+	if (!disp_tbl)
+		return 0;
+	ver = kvb_rd8(c, disp_tbl);
+	hdr = kvb_rd8(c, disp_tbl + 1U);
+	len = kvb_rd8(c, disp_tbl + 2U);
+	cnt = kvb_rd8(c, disp_tbl + 3U);
+	sub = kvb_rd8(c, disp_tbl + 4U);
+	if ((ver != 0x20U && ver != 0x21U && ver != 0x22U) ||
+	    len < 2U || sub < 0x0aU)
+		return 0;
+	for (i = 0; i < cnt; i++) {
+		u32 ent = (u32)disp_tbl + hdr + (u32)i * len;
+		u16 outp = kvb_rd16(c, ent), type;
+		u32 mask;
+
+		if (!outp)
+			continue;
+		type = kvb_rd16(c, outp);
+		mask = kvb_rd32(c, outp + 2U);
+		if (ver <= 0x20U)
+			mask |= 0xc0U;
+		if (type == hasht && (mask & hashm) == hashm) {
+			if (out_hdr)
+				*out_hdr = sub;
+			if (out_cnt)
+				*out_cnt = kvb_rd8(c, outp + 5U);
+			return outp;
+		}
+	}
+	return 0;
+}
+
+static u16 kvb_ocfg_match(struct kep_vbios_ctx *c, u16 outp, u8 hdr, u8 cnt,
+			  u8 proto, u8 flags, u16 *cmp)
+{
+	u8 i;
+
+	for (i = 0; i < cnt; i++) {
+		u16 ent = outp + hdr + (u32)i * 6U;
+
+		if ((kvb_rd8(c, ent) == proto || kvb_rd8(c, ent) == 0xffU) &&
+		    kvb_rd8(c, ent + 1U) == flags) {
+			cmp[0] = kvb_rd16(c, ent + 2U);
+			cmp[1] = kvb_rd16(c, ent + 4U);
+			return ent;
+		}
+	}
+	return 0;
+}
+
+static u16 kvb_oclk_match(struct kep_vbios_ctx *c, u16 cmp, u32 khz)
+{
+	while (cmp) {
+		if (khz / 10U >= kvb_rd16(c, cmp))
+			return kvb_rd16(c, cmp + 2U);
+		cmp += 4U;
+	}
+	return 0;
+}
+
+static void kvb_run_dcb_output_scripts(struct kep_vbios_ctx *c)
+{
+	struct kvb_dcb_out out;
+	u8 i, dcb_cnt = kvb_dcb_count(c);
+
+	for (i = 0; i < dcb_cnt; i++) {
+		u16 outp, script;
+
+		if (!kvb_dcb_out_parse(c, i, &out))
+			continue;
+		outp = kvb_disp_outp_match(c, out.hasht, out.hashm, NULL, NULL);
+		if (!outp)
+			continue;
+		script = kvb_rd16(c, outp + 6U);
+		if (!script)
+			continue;
+		c->head = 0U;
+		c->or_idx = out.or_idx;
+		c->link = out.link;
+		c->conn_type = out.conn_type;
+		pr_info("nvidia_rs_modeset: GT216 VBIOS output %u type=%#x script=%#x conn=%#x\n",
+			i, out.type, script, c->conn_type);
+		kvb_run_script(c, script);
+	}
+}
+
+static void gt216_vbios_display_init(struct nv_rs_kms_device *dev)
+{
+	void __iomem *bar;
+	struct kep_vbios_ctx c;
+	u32 idx = 0;
+
+	if (!dev || !dev->caps.bar0_phys)
+		return;
+	bar = ioremap(dev->caps.bar0_phys, 0x700000U);
+	if (!bar)
+		return;
+	if (kvb_bios_init(&c, gt216_vbios_rom, sizeof(gt216_vbios_rom), bar, true) != 0) {
+		pr_warn("nvidia_rs_modeset: GT216 VBIOS table missing\n");
+		iounmap(bar);
+		return;
+	}
+	pr_info("nvidia_rs_modeset: GT216 VBIOS post begin scripts=%#x cond=%#x ramcfg=%u/%u scratch1410=%#x\n",
+		c.script_table, c.cond_table, c.ramcfg_index, c.ramcfg_count,
+		readl(bar + 0x1410U));
+	while (idx < 32U && c.script_table) {
+		u16 script = kvb_rd16(&c, (u32)c.script_table + idx * 2U);
+
+		if (!script)
+			break;
+		pr_info("nvidia_rs_modeset: GT216 VBIOS post script%u at %#x\n",
+			idx, script);
+		kvb_run_script(&c, script);
+		idx++;
+	}
+	if (c.init_table) {
+		u16 script = kvb_rd16(&c, (u32)c.init_table + 14U);
+
+		if (script) {
+			pr_info("nvidia_rs_modeset: GT216 VBIOS post unknown at %#x\n",
+				script);
+			kvb_run_script(&c, script);
+		}
+	}
+	kvb_run_dcb_output_scripts(&c);
+	pr_info("nvidia_rs_modeset: GT216 VBIOS post end scratch1410=%#x\n",
+		readl(bar + 0x1410U));
+	iounmap(bar);
+}
+
+/* stock divergence SD-gt214-kms: D3hot clears board GPIO/PWM/timer/FB state that
+ * the VBIOS replay does not reproduce identically (notably NV_PGPIO 0x00e100
+ * bit 20, whose loss leaves the internal LVDS panel dark).  Save these registers
+ * before suspend and restore them after the VBIOS replay. */
+static const u32 gt214_resume_regs[NV_GT214_RESUME_REG_COUNT] = {
+	0x009200U, /* PTIMER numerator */
+	0x00e100U, /* GPIO/PWM control (LVDS panel/backlight enable bit 20) */
+	0x00e104U,
+	0x00e108U,
+	0x00e10cU,
+	0x00e28cU, /* GPIO/PWM control bank 1 */
+	0x00e50cU, /* I2C pad power */
+	0x00100210U, /* PFB refctrl */
+	0x001008e0U,
+	0x0061c080U, /* SOR PWM divider */
+	0x0061c084U, /* SOR PWM duty */
+};
+
+static void kms_gt214_save_resume_regs(struct nv_rs_kms_device *dev)
+{
+	void __iomem *bar;
+	u32 i;
+
+	if (!dev || !dev->caps.bar0_phys)
+		return;
+	dev->gt_resume_regs_valid = false;
+	bar = ioremap(dev->caps.bar0_phys, 0x700000U);
+	if (!bar)
+		return;
+	for (i = 0; i < NV_GT214_RESUME_REG_COUNT; i++)
+		dev->gt_resume_regs[i] = readl(bar + gt214_resume_regs[i]);
+	dev->gt_resume_regs_valid = true;
+	iounmap(bar);
+}
+
+static void kms_gt214_restore_resume_regs(struct nv_rs_kms_device *dev)
+{
+	void __iomem *bar;
+	u32 i;
+
+	if (!dev || !dev->gt_resume_regs_valid || !dev->caps.bar0_phys)
+		return;
+	bar = ioremap(dev->caps.bar0_phys, 0x700000U);
+	if (!bar)
+		return;
+	for (i = 0; i < NV_GT214_RESUME_REG_COUNT; i++)
+		writel(dev->gt_resume_regs[i], bar + gt214_resume_regs[i]);
+	wmb();
+	iounmap(bar);
+}
+
+/* stock divergence SD-gt214-kms: the GT214 display supervisor runs the panel's
+ * OnInt2 IED script at supervisor stage 2 (nvkm_disp_super_ied_on()) to program
+ * the SOR path for the mode.  The local GT214 path always drives this board's
+ * dual-link 24bpp LVDS panel, so the descriptor/protocol lookup is fixed to that
+ * output and mode clock. */
+static void gt216_run_ied_script(struct nv_rs_kms_device *dev, bool on, u8 id)
+{
+	struct kep_vbios_ctx c;
+	struct kvb_dcb_out out;
+	void __iomem *bar;
+	u8 i, dcb_cnt;
+
+	if (!dev || !dev->caps.bar0_phys)
+		return;
+	bar = ioremap(dev->caps.bar0_phys, 0x700000U);
+	if (!bar)
+		return;
+	if (kvb_bios_init(&c, gt216_vbios_rom, sizeof(gt216_vbios_rom), bar, true) != 0) {
+		iounmap(bar);
+		return;
+	}
+	dcb_cnt = kvb_dcb_count(&c);
+	for (i = 0; i < dcb_cnt; i++) {
+		u16 outp, script = 0;
+		u8 hdr, cnt;
+
+		if (!kvb_dcb_out_parse(&c, i, &out))
+			continue;
+		if (out.type != 3U || out.or_idx != NV_GT214_SOR0 ||
+		    !(out.heads & 1U))
+			continue;
+		outp = kvb_disp_outp_match(&c, out.hasht,
+					   (u16)(0x0100U |
+						 ((u16)ffs((u32)out.link) << 6) |
+						 out.or_raw),
+					   &hdr, &cnt);
+		if (!outp)
+			continue;
+		if (on) {
+			u16 cmp[2] = { 0, 0 };
+
+			if (kvb_ocfg_match(&c, outp, hdr, cnt, 0U,
+					   NV_GT214_LVDS_IED_FLAGS, cmp))
+				script = kvb_oclk_match(&c, cmp[id & 1U],
+							dev->gt_commit_clock_khz ?
+							dev->gt_commit_clock_khz :
+							NV_GT214_LVDS_PCLK_KHZ);
+		} else {
+			script = kvb_rd16(&c, outp + 6U + 2U * id);
+		}
+		if (script) {
+			c.head = 0U;
+			c.or_idx = out.or_idx;
+			c.link = out.link;
+			c.conn_type = out.conn_type;
+			pr_info("nvidia_rs_modeset: GT216 IED %s%u script=%#x\n",
+				on ? "on" : "off", id, script);
+			kvb_run_script(&c, script);
+		}
+		break;
 	}
 	iounmap(bar);
 }
@@ -3741,6 +4343,18 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id)
 	 * channels and release their resources while the GPU is still alive, so
 	 * the resume callback can rebuild them before DRM's hotplug commit. */
 	if (dev) {
+		/* stock divergence SD-gt214-kms: the local GT214 path has the
+		 * same lifetime for its instance, LUT, service delayed work and
+		 * core/base channels.  Stop them while the GPU is in D0; resume
+		 * re-runs kms_gt214_init before DRM's commit/hotplug.  Existing
+		 * DRM framebuffers stay allocated, so keep the local VRAM bitmap. */
+		if (dev->caps.disp_class == NV_GT214_DISP_CLASS &&
+		    dev->rm_open && dev->gt_ready &&
+		    !dev->gt_suspend_restore) {
+			kms_gt214_save_resume_regs(dev);
+			kms_gt214_teardown(dev, true);
+			dev->gt_suspend_restore = true;
+		}
 		if (dev->caps.disp_class == 0x9170U &&
 		    dev->rm_open && dev->kep_b1_ready) {
 			dev->kep_resume_sor = dev->kep_sor;
@@ -3793,6 +4407,25 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 	pr_info("nvidia_rs_modeset: pm resume cb enter gpu=%u dev=%px\n",
 		gpu_id, dev);
 	if (dev) {
+		/* Rebuild the local GT214 channels/instance/LUT before DRM's
+		 * resume callback enables vblank and sends its hotplug/fbdev commit. */
+		if (dev->caps.disp_class == NV_GT214_DISP_CLASS &&
+		    dev->gt_suspend_restore) {
+			int rc;
+
+			if (gt_resume_vbios_post)
+				gt216_vbios_display_init(dev);
+			kms_gt214_restore_resume_regs(dev);
+			rc = dev->rm_open ? kms_gt214_init(dev) : -ENODEV;
+
+			if (rc != 0) {
+				pr_warn("nvidia_rs_modeset: GT214 suspend restore failed (%d)\n",
+					rc);
+			} else {
+				dev->gt_suspend_restore = false;
+				pr_info("nvidia_rs_modeset: GT214 restored after resume\n");
+			}
+		}
 		/* The embedded Kepler VBIOS scripts, snapshot and flush window belong
 		 * only to a Kepler device that actually went through B1 suspend. */
 		if (dev->caps.disp_class == 0x9170U && dev->kep_suspend_restore) {
@@ -12152,23 +12785,26 @@ static bool kms_gt214_service(struct nv_rs_kms_device *dev, bool verbose)
 		pr_info("nvidia_rs_modeset: GT214 supervisor pending=0x%x state=0x%08x clk=%u\n",
 			pending, super, dev->gt_commit_clock_khz);
 	if (pending & 0x10U) {
-		/* Supervisor 1.0/1.1 snapshots the armed state and runs the VBIOS
-		 * OffInt scripts; this clean LVDS path has none to run. */
+		/* Supervisor 1.0/1.1: OffInt1 for the armed output. */
+		gt216_run_ied_script(dev, false, 1U);
 	} else if (pending & 0x20U) {
 		u32 head;
 
+		/* Supervisor 2.0: OffInt2 for the armed output. */
+		gt216_run_ied_script(dev, false, 2U);
 		for (head = 0; head < 1U; head++) {
-			if ((super & (0x80U << head)) &&
-			    dev->gt_commit_clock_khz) {
+			if (dev->gt_commit_clock_khz) {
 				(void)kms_gt214_pll_set(dev, head,
 							dev->gt_commit_clock_khz);
 			}
 		}
+		/* Supervisor 2.2: OnInt2 configures the SOR for the new mode
+		 * before the head/RGCLK/SOR clock updates below. */
+		if (dev->gt_commit_clock_khz)
+			gt216_run_ied_script(dev, true, 0U);
 		for (head = 0; head < 1U; head++) {
 			u32 rg, ck, cfg;
 
-			if (!(super & (0x80U << head)))
-				continue;
 			rg = readl(bar + NV_GT214_HEAD_RGCLK(head));
 			writel(rg & ~0x0000000fU,
 			       bar + NV_GT214_HEAD_RGCLK(head));
@@ -12180,7 +12816,9 @@ static bool kms_gt214_service(struct nv_rs_kms_device *dev, bool verbose)
 			       bar + NV_GT214_SOR_CFG0(head));
 		}
 	} else if (pending & 0x40U) {
-		/* Supervisor 3.0 runs the OnInt3 script; none is needed here. */
+		/* Supervisor 3.0: OnInt3 for the newly attached output. */
+		if (dev->gt_commit_clock_khz)
+			gt216_run_ied_script(dev, true, 1U);
 	}
 	writel(0x80000000U, bar + NV_GT214_SUPER);
 	return true;
@@ -12256,9 +12894,40 @@ static int kms_gt214_wait_update(struct nv_rs_kms_device *dev, u32 core_put,
 			return 0;
 		udelay(10);
 	}
-	pr_warn_ratelimited("nvidia_rs_modeset: GT214 UPDATE timeout core 0x%x/0x%x base 0x%x/0x%x intr1=0x%x\n",
+	pr_warn_ratelimited("nvidia_rs_modeset: GT214 UPDATE timeout core 0x%x/0x%x base 0x%x/0x%x intr1=0x%x intr0=0x%x ctrl=%08x/%08x dma=%llx/%llx\n",
 			    core_put, readl(core_user + 4U), base_put,
-			    readl(base_user + 4U), readl(bar + NV_GT214_INTR1));
+			    readl(base_user + 4U), readl(bar + NV_GT214_INTR1),
+			    readl(bar + NV_GT214_INTR0),
+			    readl(bar + NV_GT214_CH_CTRL(NV_GT214_CH_CORE)),
+			    readl(bar + NV_GT214_CH_CTRL(NV_GT214_CH_BASE)),
+			    (unsigned long long)dev->gt_core_pb.dma_addr,
+			    (unsigned long long)dev->gt_base_pb.dma_addr);
+	{
+		u32 get = readl(base_user + 4U);
+		const u32 *ring = (const u32 *)dev->gt_base_pb.cpu_va;
+
+		if (ring && get < NVDISP_PB_RING_BYTES) {
+			pr_warn("nvidia_rs_modeset: GT214 base get=%#x ring=%08x %08x %08x %08x err=%08x/%08x\n",
+				get, ring[get >> 2],
+				(get + 4U < NVDISP_PB_RING_BYTES) ? ring[(get >> 2) + 1U] : 0U,
+				(get + 8U < NVDISP_PB_RING_BYTES) ? ring[(get >> 2) + 2U] : 0U,
+				(get + 12U < NVDISP_PB_RING_BYTES) ? ring[(get >> 2) + 3U] : 0U,
+				readl(bar + NV_GT214_ERR_STAT(NV_GT214_CH_BASE)),
+				readl(bar + NV_GT214_ERR_DATA(NV_GT214_CH_BASE)));
+		}
+		pr_warn("nvidia_rs_modeset: GT214 timeout state rgpos=%04x/%04x pclk=%08x headctl=%08x super=%08x sorpwr=%08x sorcfg=%08x sorclk=%08x base_off=%08x base_params=%08x base_present=%08x\n",
+			readl(bar + NV_GT214_RGPOS_V) & 0xffffU,
+			readl(bar + NV_GT214_RGPOS_H) & 0xffffU,
+			readl(bar + 0x00010ad0U),
+			readl(bar + 0x00010a48U),
+			readl(bar + NV_GT214_SUPER),
+			readl(bar + NV_GT214_SOR_POWER(0)),
+			readl(bar + NV_GT214_SOR_CFG0(0)),
+			readl(bar + NV_GT214_SOR_CLOCK(0)),
+			readl(bar + 0x000108f0U),
+			readl(bar + 0x00010904U),
+			readl(bar + 0x000108c4U));
+	}
 	return -ETIMEDOUT;
 }
 
@@ -12287,12 +12956,22 @@ static int kms_gt214_format(u32 fourcc, u32 *bpp, u32 *hw_fmt, u32 *bounds)
 	}
 }
 
+static void kms_gt214_reset_head_state(struct nv_rs_kms_device *dev)
+{
+	struct nv_rs_kms_head_state *hs = &dev->heads[NV_GT214_HEAD0];
+
+	hs->hw_active = false;
+	hs->hw_dpy_id = 0;
+	hs->hw_sor = NVDISP_SOR_NONE;
+	hs->hw_fb_format = 0;
+	memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+}
+
 static int kms_gt214_disable_head(struct nv_rs_kms_device *dev)
 {
 	void __iomem *bar = dev->gt_bar;
 	void __iomem *core_user = bar + NV_GT214_CH_USER(NV_GT214_CH_CORE);
 	void __iomem *base_user = bar + NV_GT214_CH_USER(NV_GT214_CH_BASE);
-	struct nv_rs_kms_head_state *hs = &dev->heads[NV_GT214_HEAD0];
 	u32 core_put, base_put;
 	int rc;
 
@@ -12334,15 +13013,12 @@ static int kms_gt214_disable_head(struct nv_rs_kms_device *dev)
 	nvdisp_pb_kickoff(base_user, base_put);
 	nvdisp_pb_kickoff(core_user, core_put);
 	rc = kms_gt214_wait_update(dev, core_put, base_put, false);
-	hs->hw_active = false;
-	hs->hw_dpy_id = 0;
-	hs->hw_sor = NVDISP_SOR_NONE;
-	hs->hw_fb_format = 0;
-	memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+	kms_gt214_reset_head_state(dev);
 	return rc;
 }
 
-static void kms_gt214_fini(struct nv_rs_kms_device *dev)
+static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
+			       bool keep_vram_bitmap)
 {
 	if (!dev)
 		return;
@@ -12352,6 +13028,7 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 	cancel_delayed_work_sync(&dev->gt_service_work);
 	if (dev->gt_ready && dev->gt_bar)
 		(void)kms_gt214_disable_head(dev);
+	kms_gt214_reset_head_state(dev);
 	if (dev->gt_bar) {
 		if (dev->gt_ready) {
 			writel(0U, dev->gt_bar + NV_GT214_INTR_MASK);
@@ -12381,6 +13058,10 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 	if (dev->gt_base_pb.os_handle) {
 		nv_rs_modeset_dma_free(&dev->gt_base_pb);
 		memset(&dev->gt_base_pb, 0, sizeof(dev->gt_base_pb));
+	}
+	if (dev->gt_sysmem_flush.os_handle) {
+		nv_rs_modeset_dma_free(&dev->gt_sysmem_flush);
+		memset(&dev->gt_sysmem_flush, 0, sizeof(dev->gt_sysmem_flush));
 	}
 	if (dev->gt_inst) {
 		iounmap(dev->gt_inst);
@@ -12416,7 +13097,7 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 	dev->gt_lut_size = 0;
 	dev->gt_lut_lo = 0;
 	dev->gt_lut_origin = 0;
-	if (dev->gt_vram_ready) {
+	if (dev->gt_vram_ready && !keep_vram_bitmap) {
 		mutex_lock(&dev->gt_vram_lock);
 		memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
 		mutex_unlock(&dev->gt_vram_lock);
@@ -12431,6 +13112,14 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 	dev->gt_base_put = 0;
 	dev->gt_clock_khz = 0;
 	dev->gt_commit_clock_khz = 0;
+}
+
+static void kms_gt214_fini(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+	kms_gt214_teardown(dev, false);
+	dev->gt_suspend_restore = false;
 }
 
 /* stock divergence SD-gt216-synthetic: GT216's local GT214 KMS path bypasses
@@ -12481,6 +13170,7 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	void __iomem *pbus;
 	u32 i, v, tries, bar1_ctrl, bar1_remap;
 	u64 inst_off = 0, vram_limit;
+	bool keep_vram_bitmap = dev && dev->gt_vram_ready;
 	int rc;
 
 	if (!dev || dev->caps.disp_class != NV_GT214_DISP_CLASS)
@@ -12547,18 +13237,31 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	dev->gt_bar1_phys = dev->caps.bar1_phys;
 	dev->gt_bar1_size = min_t(u64, dev->caps.bar1_size,
 				  (u64)NV_GT214_VRAM_BITS);
-	mutex_lock(&dev->gt_vram_lock);
-	memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
-	bitmap_set(dev->gt_vram_bitmap, 0,
-		   min_t(u32, (u32)(dev->gt_bar1_size >> 16),
-			 NV_GT214_VRAM_RESERVE >> 16));
-	mutex_unlock(&dev->gt_vram_lock);
-	dev->gt_vram_ready = true;
+	if (!dev->gt_vram_ready) {
+		mutex_lock(&dev->gt_vram_lock);
+		memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
+		bitmap_set(dev->gt_vram_bitmap, 0,
+			   min_t(u32, (u32)(dev->gt_bar1_size >> 16),
+				 NV_GT214_VRAM_RESERVE >> 16));
+		mutex_unlock(&dev->gt_vram_lock);
+		dev->gt_vram_ready = true;
+	}
 
 	dev->gt_bar = ioremap(dev->caps.bar0_phys + NV_GT214_BAR_BASE,
 			      NV_GT214_BAR_SIZE);
 	if (!dev->gt_bar) {
 		rc = -ENOMEM;
+		goto fail;
+	}
+	if (!dev->gt_sysmem_flush.os_handle) {
+		rc = nv_rs_modeset_dma_alloc(dev->gpu_id, 4096,
+					     &dev->gt_sysmem_flush);
+		if (rc != 0)
+			goto fail;
+	}
+	if (!kms_program_sysmem_flush_page(dev, dev->gt_sysmem_flush.dma_addr,
+					   0x0c08U, "GT214")) {
+		rc = -EIO;
 		goto fail;
 	}
 	if (dev->caps.vram_user_last != 0) {
@@ -12731,6 +13434,9 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	if (rc != 0)
 		goto fail;
 	dev->gt_base_up = true;
+	/* D3hot clears VPLL0; program the fixed LVDS clock before powering the
+	 * SOR so the output path does not latch safe mode. */
+	(void)kms_gt214_pll_set(dev, NV_GT214_SOR0, NV_GT214_LVDS_PCLK_KHZ);
 	kms_gt214_sor_up(dev);
 	dev->gt_clock_khz = 0U;
 	dev->gt_commit_clock_khz = 0U;
@@ -12739,7 +13445,7 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	dev->gt_service_run = true;
 	queue_delayed_work(nv_rs_kms_wq, &dev->gt_service_work,
 			   msecs_to_jiffies(10));
-	pr_info("nvidia_rs_modeset: GT214 KMS ready: inst vram 0x%llx bar1 0x%llx ch ctl %08x/%08x disp=0x%08x SOR0 pwr=%08x cfg=%08x clk=%08x\n",
+	pr_info("nvidia_rs_modeset: GT214 KMS ready: inst vram 0x%llx bar1 0x%llx ch ctl %08x/%08x disp=0x%08x SOR0 pwr=%08x cfg=%08x clk=%08x d0c=%08x vpll=%08x/%08x/%08x bl=%08x/%08x\n",
 		(unsigned long long)inst_off,
 		(unsigned long long)(dev->gt_bar1_phys + inst_off),
 		readl(dev->gt_bar + NV_GT214_CH_CTRL(NV_GT214_CH_CORE)),
@@ -12747,12 +13453,18 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 		readl(dev->gt_bar + NV_GT214_DISP_INST),
 		readl(dev->gt_bar + NV_GT214_SOR_POWER(NV_GT214_SOR0)),
 		readl(dev->gt_bar + NV_GT214_SOR_CFG0(NV_GT214_SOR0)),
-		readl(dev->gt_bar + NV_GT214_SOR_CLOCK(NV_GT214_SOR0)));
+		readl(dev->gt_bar + NV_GT214_SOR_CLOCK(NV_GT214_SOR0)),
+		readl(dev->gt_bar + 0x0001000cU),
+		readl(dev->gt_bar + NV_GT214_VPLL(0)),
+		readl(dev->gt_bar + NV_GT214_VPLL(0) + 4U),
+		readl(dev->gt_bar + NV_GT214_VPLL(0) + 8U),
+		readl(dev->gt_bar + 0x0001c080U),
+		readl(dev->gt_bar + 0x0001c084U));
 	return 0;
 
 fail:
 	pr_warn("nvidia_rs_modeset: GT214 KMS init failed (%d)\n", rc);
-	kms_gt214_fini(dev);
+	kms_gt214_teardown(dev, keep_vram_bitmap);
 	return rc;
 }
 
@@ -12776,7 +13488,7 @@ static int kms_gt214_reject(const struct nv_rs_kms_head_commit *commit,
  * to this fixed EDID timing.  All requested modes (including custom/scaler modes)
  * are output with this native raster and scaled by the head viewport. */
 static const struct nv_rs_kms_mode_timings gt214_native_lvds_mode = {
-	.pixel_clock_khz = 119000U,
+	.pixel_clock_khz = NV_GT214_LVDS_PCLK_KHZ,
 	.hdisplay = 1680U,
 	.hsync_start = 1728U,
 	.hsync_end = 1760U,
