@@ -884,9 +884,11 @@ pub const fn primary_classes_for_chip(
 /// the exact GK110/GK208B/GK208 class set.
 pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
     match (family, boot42_impl) {
-        // The 340 class IDs are not ported yet; the GT216 boot path refuses
-        // before any class is consumed.
-        (ArchFamily::Tesla2, _) => PrimaryClasses::new(0, 0, 0, 0),
+        // Stock 340 IDs are not ported; the GT216 synthetic R470 path uses
+        // the GK107 Kepler GenerationA class set (SD-gt216-synthetic).
+        (ArchFamily::Tesla2, _) => {
+            kepler_primary_classes(KeplerClassSet::GenerationA)
+        }
         (ArchFamily::Kepler, _) => kepler_primary_classes(KeplerClassSet::GenerationA),
         (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),

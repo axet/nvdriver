@@ -8,11 +8,11 @@
     "no_dynamic_RSP_subtraction": true,
     "no_unwind_sections": true
   },
-  "largest_conservative_function_stack_bytes": 88,
+  "largest_conservative_function_stack_bytes": 472,
   "largest_functions": [
     [
       "NV_RS_AUDIT_ARCH_GET",
-      88
+      472
     ],
     [
       "NV_RS_AUDIT_ARCH_CLOSE",
@@ -29,9 +29,21 @@
     [
       "NV_RS_AUDIT_ARCH_REFERENCES",
       8
+    ],
+    [
+      "__rustc::rust_begin_unwind",
+      8
+    ],
+    [
+      "core::panicking::panic_fmt",
+      8
+    ],
+    [
+      "core::panicking::panic_bounds_check",
+      8
     ]
   ],
-  "object_sha256": "487d206109b4570d1f87434f6d95387a5a9b3fe00b131388c8abe555e5167e0b",
+  "object_sha256": "f2744c2e68c4aeb282ae4a88b330de28d3a9b472d0647cecaeade6b5a2c03ff7",
   "undefined_symbols": [
     "                 U __x86_return_thunk",
     "                 U nv_rs_clock_store_alloc",

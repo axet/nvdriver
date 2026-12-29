@@ -5821,6 +5821,7 @@ impl Backend for KernelUvmBackend {
         let Some((tree_idx, tree)) = find_tree_with_index_mut(gpu_va_space) else {
             return Ok(status::INVALID_STATE);
         };
+        let tree_gpu_id = tree.gpu_id;
         if let Err(st) = tree.ensure_ready() {
             return Ok(st);
         }
@@ -5972,12 +5973,18 @@ impl Backend for KernelUvmBackend {
                     },
                 )
             };
-            return Ok(finish_or_rollback_external_map(
-                tree,
-                base,
-                mapped_bytes,
-                map_res.err(),
-            ));
+            let st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_res.err());
+            if st == status::OK && mapped_bytes == length {
+                rmapi_node::kepler_external_map_record(
+                    tree_gpu_id,
+                    base,
+                    length,
+                    offset,
+                    token_or_vram,
+                    true,
+                );
+            }
+            return Ok(st);
         }
         if (base & (PAGE_4K - 1)) != 0
             || (offset & (PAGE_4K - 1)) != 0
@@ -6027,6 +6034,15 @@ impl Backend for KernelUvmBackend {
                             .map_or(-1, |(minor, _)| i32::from(minor)),
                         mapped_bytes: length,
                     };
+                } else {
+                    rmapi_node::kepler_external_map_record(
+                        tree_gpu_id,
+                        base,
+                        length,
+                        offset,
+                        token_or_vram,
+                        is_video,
+                    );
                 }
                 Ok(st)
             }
@@ -6195,6 +6211,7 @@ impl Backend for KernelUvmBackend {
         length: u64,
     ) -> Result<UnmapOutcome, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space).filter(|tree| !tree.lost_and_stopped()) {
+            let tree_gpu_id = tree.gpu_id;
             // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
             // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
             // with every translation of the range still in place.
@@ -6220,6 +6237,7 @@ impl Backend for KernelUvmBackend {
             if tree.clear_refused {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
             }
+            rmapi_node::kepler_external_map_forget(tree_gpu_id, base, length);
         }
         Ok(UnmapOutcome::Ok)
     }
