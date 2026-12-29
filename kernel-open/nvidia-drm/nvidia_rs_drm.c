@@ -5467,6 +5467,7 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 				       struct nv_rs_kms_device *kms)
 {
 	struct drm_crtc_state *crtc_state = drm_atomic_get_new_crtc_state(state, crtc);
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
 
 	if (!crtc_state)
 		return 0;
@@ -5474,8 +5475,10 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 		int gamma_size = drm_color_lut_size(crtc_state->gamma_lut);
 
 		/* head907d_olut: the Kepler output LUT has 257/1025 interpolated
-		 * entries, fed from 256 or 1024 table entries. */
-		if (gamma_size != 256 && gamma_size != 1024)
+		 * entries, fed from 256 or 1024 table entries.  GT214/NV827D's
+		 * head base LUT accepts only a 256-entry table. */
+		if (gamma_size != 256 &&
+		    !(gamma_size == 1024 && nv_dev->caps.disp_class == 0x9170U))
 			return -EINVAL;
 	}
 	if (crtc_state->async_flip && drm_atomic_crtc_needs_modeset(crtc_state))
@@ -5498,8 +5501,6 @@ static int nv_rs_crtc_atomic_check_kms(struct drm_crtc *crtc,
 	     crtc_state->adjusted_mode.clock <= 0))
 		return -EINVAL;
 	if (crtc_state->active) {
-		struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(crtc->dev);
-
 		if (nv_rs_drm_pclk_exceeds_31bit_limit(nv_dev,
 						       crtc_state->adjusted_mode.clock))
 			return -EINVAL;
@@ -6459,12 +6460,16 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		if (ret)
 			goto err_cleanup;
 		drm_crtc_helper_add(&nv_dev->crtcs[i].base, &nv_rs_crtc_helper_funcs);
-		if (nv_dev->caps.disp_class == 0x9170U) {
+		if (nv_dev->caps.disp_class == 0x9170U ||
+		    nv_dev->caps.disp_class == 0x8570U) {
+			u32 gamma_lut_size = nv_dev->caps.disp_class == 0x9170U ?
+					     1024U : 256U;
+
 			ret = drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, 256);
 			if (ret)
 				goto err_cleanup;
 			drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base,
-						   0U, false, 1024U);
+						   0U, false, gamma_lut_size);
 		}
 	}
 

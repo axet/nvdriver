@@ -985,7 +985,15 @@ static u32 kep_super_verbose = 8U;
 #define NV_GT214_HEAD_VBLANK_DMI(h)     (0x0828U + (h) * 0x400U)
 #define NV_GT214_HEAD_BASE_COLOR(h)     (0x082cU + (h) * 0x400U)
 #define NV_GT214_HEAD_LUT_LO(h)         (0x0840U + (h) * 0x400U)
+#define NV_GT214_HEAD_LUT_HI(h)         (0x0844U + (h) * 0x400U)
 #define NV_GT214_HEAD_LUT_DMA(h)        (0x085cU + (h) * 0x400U)
+/* NV827D/GT214 head base LUT: two 257-entry buffers in VRAM (8 bytes per entry,
+ * the 257th replicated for interpolation), aligned so ORIGIN is in 256-byte units. */
+#define NV_GT214_LUT_BUFFER_STRIDE      0x1000U
+#define NV_GT214_LUT_TOTAL_BYTES        (2U * NV_GT214_LUT_BUFFER_STRIDE)
+#define NV_GT214_LUT_ENTRY_BYTES        8U
+#define NV_GT214_LUT_LO_ENABLE          (1U << 31)
+#define NV_GT214_LUT_MODE_HIRES         (1U << 30) /* 32/16 bpp base uses HIRES */
 #define NV_GT214_HEAD_OFFSET(h, i)      (0x0860U + (h) * 0x400U + (i) * 4U)
 #define NV_GT214_HEAD_SIZE(h)           (0x0868U + (h) * 0x400U)
 #define NV_GT214_HEAD_STORAGE(h)        (0x086cU + (h) * 0x400U)
@@ -2050,6 +2058,20 @@ struct nv_rs_kms_device {
 	u64 gt_bar1_size;
 	u64 gt_inst_vram;
 	u64 gt_inst_token;
+	/* GT214 output LUT VRAM (two buffers) and the last programmed table. */
+	u64 gt_lut_vram;
+	u64 gt_lut_token;
+	void __iomem *gt_lut_va;
+	bool gt_lut_ready;
+	bool gt_lut_loaded;
+	bool gt_lut_active;
+	u8 gt_lut_buffer;
+	u8 gt_lut_active_buffer;
+	bool gt_lut_pending;
+	const void *gt_lut_cur;
+	u32 gt_lut_size;
+	u32 gt_lut_lo;
+	u32 gt_lut_origin;
 	void __iomem *gt_bar;
 	void __iomem *gt_inst;
 	struct nv_rs_modeset_dma_buf gt_core_pb;
@@ -2068,6 +2090,10 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev);
 static void kms_gt214_service_work_fn(struct work_struct *work);
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit);
+static int kms_gt214_lut_prepare(struct nv_rs_kms_device *dev,
+				 const struct nv_rs_kms_color_lut *in,
+				 u32 size, bool changed);
+static void kms_gt214_lut_commit(struct nv_rs_kms_device *dev);
 static int kms_gt214_vram_alloc_range(struct nv_rs_kms_device *dev, u64 size,
 				      u64 align, u64 *out_offset);
 static void kms_gt214_vram_free(struct nv_rs_kms_device *dev, u64 offset, u64 size);
@@ -12293,6 +12319,11 @@ static int kms_gt214_disable_head(struct nv_rs_kms_device *dev)
 			NV_GT214_CORE_NOTIFY_DMA, 0U);
 	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 			NV_GT214_CORE_SOR_CTRL(NV_GT214_SOR0), 0U);
+	dev->gt_lut_active = false;
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_HEAD_LUT_LO(NV_GT214_HEAD0), 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_HEAD_LUT_DMA(NV_GT214_HEAD0), 0U);
 	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 			NV_GT214_HEAD_CTX_DMA(NV_GT214_HEAD0, 0), 0U);
 	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
@@ -12363,6 +12394,28 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 		kms_gt214_vram_free(dev, dev->gt_inst_vram, NV_GT214_INST_SIZE);
 		dev->gt_inst_vram = 0;
 	}
+	if (dev->gt_lut_va) {
+		iounmap(dev->gt_lut_va);
+		dev->gt_lut_va = NULL;
+	}
+	if (dev->gt_lut_token) {
+		(void)nv_rs_modeset_vram_free(dev->gpu_id, dev->gt_lut_token);
+		dev->gt_lut_token = 0;
+		dev->gt_lut_vram = 0;
+	} else if (dev->gt_lut_vram) {
+		kms_gt214_vram_free(dev, dev->gt_lut_vram, NV_GT214_LUT_TOTAL_BYTES);
+		dev->gt_lut_vram = 0;
+	}
+	dev->gt_lut_ready = false;
+	dev->gt_lut_loaded = false;
+	dev->gt_lut_active = false;
+	dev->gt_lut_buffer = 0;
+	dev->gt_lut_active_buffer = 0;
+	dev->gt_lut_pending = false;
+	dev->gt_lut_cur = NULL;
+	dev->gt_lut_size = 0;
+	dev->gt_lut_lo = 0;
+	dev->gt_lut_origin = 0;
 	if (dev->gt_vram_ready) {
 		mutex_lock(&dev->gt_vram_lock);
 		memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
@@ -12538,6 +12591,47 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	}
 	kms_gt214_io_zero32(dev->gt_inst, NV_GT214_INST_SIZE);
 
+	if (dev->caps.vram_user_last != 0) {
+		struct nv_rs_modeset_vram_alloc lut;
+
+		memset(&lut, 0, sizeof(lut));
+		rc = nv_rs_modeset_vram_alloc(dev->gpu_id, NV_GT214_LUT_TOTAL_BYTES,
+					      4096ULL, 1U | 4U, &lut);
+		if (rc != 0 || lut.size < NV_GT214_LUT_TOTAL_BYTES ||
+		    !lut.bar1_mappable || lut.bar1_phys == 0) {
+			rc = rc ? rc : -ENOMEM;
+			goto fail;
+		}
+		dev->gt_lut_token = lut.token;
+		dev->gt_lut_vram = lut.vram_offset;
+		dev->gt_lut_va = ioremap(lut.bar1_phys, NV_GT214_LUT_TOTAL_BYTES);
+	} else {
+		u64 lut_off = 0;
+
+		rc = kms_gt214_vram_alloc_range(dev, NV_GT214_LUT_TOTAL_BYTES,
+						NV_GT214_VRAM_CHUNK, &lut_off);
+		if (rc != 0)
+			goto fail;
+		dev->gt_lut_vram = lut_off;
+		dev->gt_lut_va = ioremap(dev->gt_bar1_phys + lut_off,
+					 NV_GT214_LUT_TOTAL_BYTES);
+	}
+	if (!dev->gt_lut_va) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	kms_gt214_io_zero32(dev->gt_lut_va, NV_GT214_LUT_TOTAL_BYTES);
+	dev->gt_lut_ready = true;
+	dev->gt_lut_loaded = false;
+	dev->gt_lut_active = false;
+	dev->gt_lut_buffer = 0;
+	dev->gt_lut_active_buffer = 0;
+	dev->gt_lut_pending = false;
+	dev->gt_lut_cur = NULL;
+	dev->gt_lut_size = 0;
+	dev->gt_lut_lo = 0;
+	dev->gt_lut_origin = 0;
+
 	vram_limit = max_t(u64, dev->gt_bar1_size, 0x20000000ULL) - 1ULL;
 	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_CORE,
 			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
@@ -12706,7 +12800,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	u32 core_put, base_put, base_handle, base_offset;
 	s64 tmp;
 	u64 sys_start = 0, sys_limit = 0;
-	bool full, fmt_changed, verbose, sys_scanout = false;
+	bool full, fmt_changed, lut_changed, verbose, sys_scanout = false;
 	int rc;
 
 	if (!dev || !commit || !dev->gt_ready || !dev->gt_bar)
@@ -12784,11 +12878,17 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	full = !hs->hw_active || hs->hw_dpy_id != commit->dpy_id ||
 	       memcmp(&hs->hw_mode, m, sizeof(hs->hw_mode)) != 0;
 	fmt_changed = hs->hw_fb_format != commit->fb_format;
+	rc = kms_gt214_lut_prepare(dev, commit->gamma_lut,
+				   commit->gamma_lut_size,
+				   commit->gamma_lut_changed != 0U);
+	if (rc != 0)
+		return kms_gt214_reject(commit, "gamma_lut");
+	lut_changed = commit->gamma_lut_changed != 0U || dev->gt_lut_pending;
 	verbose = dev->gt_log_count < 8U;
 	bar = dev->gt_bar;
 	core_user = bar + NV_GT214_CH_USER(NV_GT214_CH_CORE);
 	base_user = bar + NV_GT214_CH_USER(NV_GT214_CH_BASE);
-	core_need = full ? 384U : 96U;
+	core_need = full ? 408U : (lut_changed ? 128U : 96U);
 	base_need = 160U;
 	if (!nvdisp_pb_make_room(base_user, &dev->gt_base_pb, &dev->gt_base_put,
 				 base_need) ||
@@ -12862,10 +12962,6 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_PROCAMP(head), 0x00040000U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
-				NV_GT214_HEAD_LUT_LO(head), 0U);
-		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
-				NV_GT214_HEAD_LUT_DMA(head), 0U);
-		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_CURSOR_CTRL(head), 0x05000000U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_CURSOR_DMA(head), 0U);
@@ -12882,6 +12978,23 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	} else if (fmt_changed) {
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_BASE_BOUNDS(head), bounds);
+	}
+	if (full || lut_changed) {
+		if (dev->gt_lut_active) {
+			nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+					NV_GT214_HEAD_LUT_LO(head), dev->gt_lut_lo);
+			nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+					NV_GT214_HEAD_LUT_HI(head),
+					dev->gt_lut_origin);
+			nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+					NV_GT214_HEAD_LUT_DMA(head),
+					NV_GT214_HANDLE_VRAM);
+		} else {
+			nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+					NV_GT214_HEAD_LUT_LO(head), 0U);
+			nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+					NV_GT214_HEAD_LUT_DMA(head), 0U);
+		}
 	}
 	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 			NV_GT214_CORE_NOTIFY_CTRL, 0U);
@@ -12929,6 +13042,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	rc = kms_gt214_wait_update(dev, core_put, base_put, verbose);
 	if (rc != 0)
 		return rc;
+	kms_gt214_lut_commit(dev);
 	hs->hw_active = true;
 	hs->hw_dpy_id = commit->dpy_id;
 	hs->hw_sor = NV_GT214_SOR0;
@@ -16247,6 +16361,45 @@ static u16 kep_lut_extract14(u16 value)
 	return (u16)((value >> 2) & 0xfff8U);
 }
 
+/* NV827D/GT214 head base LUT uses drm_color_lut_extract(value, 11) << 3:
+ * DIV_ROUND_CLOSEST(value * 2047, 65535) << 3. */
+static u16 kms_gt214_lut_extract11(u16 value)
+{
+	u32 v = ((u32)value * 2047U + 32767U) / 65535U;
+
+	return (u16)(v << 3);
+}
+
+static u16 kms_output_lut_channel(u16 value, bool gt214)
+{
+	if (gt214)
+		return kms_gt214_lut_extract11(value);
+	return (u16)(kep_lut_extract14(value) + NV_KEP_LUT_UNITY_BIAS);
+}
+
+/* Write one DRM GAMMA_LUT into an 8-byte-per-entry VRAM output table and
+ * replicate the last entry for the interpolate mode's one-past read. */
+static void kms_output_lut_write_table(void __iomem *mem,
+				       const struct nv_rs_kms_color_lut *in,
+				       u32 size, bool gt214)
+{
+	u32 entry_bytes = gt214 ? NV_GT214_LUT_ENTRY_BYTES :
+				  NV_KEP_LUT_ENTRY_BYTES;
+	u32 i;
+
+	for (i = 0; i <= size; i++) {
+		const struct nv_rs_kms_color_lut *e =
+			&in[i < size ? i : size - 1U];
+
+		writew(kms_output_lut_channel(e->red, gt214),
+		       mem + (size_t)i * entry_bytes + 0U);
+		writew(kms_output_lut_channel(e->green, gt214),
+		       mem + (size_t)i * entry_bytes + 2U);
+		writew(kms_output_lut_channel(e->blue, gt214),
+		       mem + (size_t)i * entry_bytes + 4U);
+	}
+}
+
 /* Program the output LUT state from the DRM GAMMA_LUT blob.  The table is
  * uploaded to the spare VRAM buffer only when it changed (or B1 was rebuilt),
  * matching head907d_olut_load + nv50_lut_load's double buffering.  Returns 0
@@ -16256,7 +16409,7 @@ static int kms_kepler_lut_prepare(struct nv_rs_kms_device *dev,
 				  const struct nv_rs_kms_color_lut *in,
 				  u32 size, bool changed)
 {
-	u32 buf, mode, i;
+	u32 buf, mode;
 	u64 origin;
 
 	if (!in || size == 0U) {
@@ -16282,27 +16435,7 @@ static int kms_kepler_lut_prepare(struct nv_rs_kms_device *dev,
 			return -EINVAL;
 		mem = dev->kep_lut_va +
 		      (size_t)buf * NV_KEP_LUT_BUFFER_STRIDE;
-		for (i = 0; i < size; i++) {
-			writew((u16)(kep_lut_extract14(in[i].red) +
-				     NV_KEP_LUT_UNITY_BIAS),
-			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 0U);
-			writew((u16)(kep_lut_extract14(in[i].green) +
-				     NV_KEP_LUT_UNITY_BIAS),
-			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 2U);
-			writew((u16)(kep_lut_extract14(in[i].blue) +
-				     NV_KEP_LUT_UNITY_BIAS),
-			       mem + (size_t)i * NV_KEP_LUT_ENTRY_BYTES + 4U);
-		}
-		/* INTERPOLATE modes read one entry past the table. */
-		writew((u16)(kep_lut_extract14(in[size - 1U].red) +
-			     NV_KEP_LUT_UNITY_BIAS),
-		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 0U);
-		writew((u16)(kep_lut_extract14(in[size - 1U].green) +
-			     NV_KEP_LUT_UNITY_BIAS),
-		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 2U);
-		writew((u16)(kep_lut_extract14(in[size - 1U].blue) +
-			     NV_KEP_LUT_UNITY_BIAS),
-		       mem + (size_t)size * NV_KEP_LUT_ENTRY_BYTES + 4U);
+		kms_output_lut_write_table(mem, in, size, false);
 		wmb();
 		mode = size == 1024U ? NV_KEP_LUT_MODE_1025 :
 					  NV_KEP_LUT_MODE_257;
@@ -16328,6 +16461,61 @@ static void kms_kepler_lut_commit(struct nv_rs_kms_device *dev)
 		return;
 	dev->kep_lut_active_buffer = dev->kep_lut_buffer;
 	dev->kep_lut_pending = false;
+}
+
+/* GT214/NV827D output LUT preparation: 256-entry table in the head base LUT,
+ * double-buffered like head827d_olut_load + nv50_lut_load. */
+static int kms_gt214_lut_prepare(struct nv_rs_kms_device *dev,
+				 const struct nv_rs_kms_color_lut *in,
+				 u32 size, bool changed)
+{
+	u32 buf;
+	u64 origin;
+
+	if (!in || size == 0U) {
+		dev->gt_lut_active = false;
+		return 0;
+	}
+	if (!dev->gt_lut_ready || !dev->gt_lut_va)
+		return -EOPNOTSUPP;
+	if (size != 256U)
+		return -EINVAL;
+
+	if (changed || !dev->gt_lut_loaded ||
+	    dev->gt_lut_cur != (const void *)in || dev->gt_lut_size != size) {
+		void __iomem *mem;
+
+		buf = dev->gt_lut_pending ? (u32)dev->gt_lut_buffer :
+		      (dev->gt_lut_active_buffer ? 0U : 1U);
+		origin = (dev->gt_lut_vram +
+			  (u64)buf * NV_GT214_LUT_BUFFER_STRIDE) >> 8;
+		if (origin > 0xffffffffULL)
+			return -EINVAL;
+		mem = dev->gt_lut_va +
+		      (size_t)buf * NV_GT214_LUT_BUFFER_STRIDE;
+		kms_output_lut_write_table(mem, in, size, true);
+		wmb();
+		dev->gt_lut_buffer = (u8)buf;
+		dev->gt_lut_pending = true;
+		dev->gt_lut_cur = (const void *)in;
+		dev->gt_lut_size = size;
+		dev->gt_lut_lo = NV_GT214_LUT_LO_ENABLE |
+				 NV_GT214_LUT_MODE_HIRES;
+		dev->gt_lut_origin = (u32)origin;
+		dev->gt_lut_loaded = true;
+		pr_info("nvidia_rs_modeset: GT214 gamma LUT programmed size=%u buf=%u lo=%#x origin=%#x\n",
+			size, buf, dev->gt_lut_lo, dev->gt_lut_origin);
+	}
+	dev->gt_lut_active = true;
+	return 0;
+}
+
+static void kms_gt214_lut_commit(struct nv_rs_kms_device *dev)
+{
+	if (!dev->gt_lut_active || !dev->gt_lut_pending)
+		return;
+	dev->gt_lut_active_buffer = dev->gt_lut_buffer;
+	dev->gt_lut_pending = false;
 }
 
 /* Whether the live B1 link already carries this head's mode and SOR routing.

@@ -69,16 +69,32 @@ struct nv_rs_kms_device {
     u32 kep_lut_size;
     u32 kep_lut_lo;
     u32 kep_lut_origin;
+    void *gt_lut_va;
+    u64 gt_lut_vram;
+    bool gt_lut_ready;
+    bool gt_lut_loaded;
+    bool gt_lut_active;
+    u8 gt_lut_buffer;
+    u8 gt_lut_active_buffer;
+    bool gt_lut_pending;
+    const void *gt_lut_cur;
+    u32 gt_lut_size;
+    u32 gt_lut_lo;
+    u32 gt_lut_origin;
 };
 
 static void writew(u16 v, void *p) { memcpy(p, &v, sizeof(v)); }
 
 __include_constants__
 __include_extract__
+__include_helpers__
 __include_prepare__
 __include_commit__
+__include_gt_prepare__
+__include_gt_commit__
 
 static u8 va[NV_KEP_LUT_TOTAL_BYTES];
+static u8 gtva[NV_GT214_LUT_TOTAL_BYTES];
 
 static u16 rd16(const u8 *p)
 {
@@ -178,6 +194,67 @@ int main(void)
     assert(kms_kepler_lut_prepare(&dev, lut, 100U, true) == -22);
     dev.kep_lut_ready = false;
     assert(kms_kepler_lut_prepare(&dev, lut, 1024U, true) == -95);
+
+    /* GT214/NV827D head base LUT: 11-bit rounded entries, no bias, 256 entries. */
+    memset(&dev, 0, sizeof(dev));
+    memset(gtva, 0, sizeof(gtva));
+    dev.gt_lut_va = gtva;
+    dev.gt_lut_vram = 0x02000000ULL;
+    dev.gt_lut_ready = true;
+    assert(kms_gt214_lut_extract11(0U) == 0U);
+    assert(kms_gt214_lut_extract11(0x8000U) == 0x2000U);
+    assert(kms_gt214_lut_extract11(0xffffU) == 0x3ff8U);
+    assert(kms_gt214_lut_prepare(&dev, lut, 256U, true) == 0);
+    assert(dev.gt_lut_active && dev.gt_lut_loaded && dev.gt_lut_size == 256U);
+    assert(dev.gt_lut_buffer == 1U);
+    assert(dev.gt_lut_active_buffer == 0U);
+    assert(dev.gt_lut_pending);
+    assert(dev.gt_lut_origin ==
+           (u32)((0x02000000ULL + NV_GT214_LUT_BUFFER_STRIDE) >> 8));
+    assert(dev.gt_lut_lo == (NV_GT214_LUT_LO_ENABLE | NV_GT214_LUT_MODE_HIRES));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 0U]) ==
+           kms_gt214_lut_extract11(lut[0].red));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 2U]) ==
+           kms_gt214_lut_extract11(lut[0].green));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 4U]) ==
+           kms_gt214_lut_extract11(lut[0].blue));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 255U * 8U + 0U]) ==
+           kms_gt214_lut_extract11(lut[255U].red));
+    /* Entry 256 replicates the last table entry for interpolation. */
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 256U * 8U + 0U]) ==
+           kms_gt214_lut_extract11(lut[255U].red));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 256U * 8U + 2U]) ==
+           kms_gt214_lut_extract11(lut[255U].green));
+    assert(rd16(&gtva[NV_GT214_LUT_BUFFER_STRIDE + 256U * 8U + 4U]) ==
+           kms_gt214_lut_extract11(lut[255U].blue));
+
+    memset(gtva + NV_GT214_LUT_BUFFER_STRIDE, 0xaa, NV_GT214_LUT_BUFFER_STRIDE);
+    assert(kms_gt214_lut_prepare(&dev, lut, 256U, false) == 0);
+    assert(dev.gt_lut_buffer == 1U);
+    assert(gtva[NV_GT214_LUT_BUFFER_STRIDE] == 0xaaU);
+    kms_gt214_lut_commit(&dev);
+    assert(!dev.gt_lut_pending);
+    assert(dev.gt_lut_active_buffer == 1U);
+
+    assert(kms_gt214_lut_prepare(&dev, lut, 256U, true) == 0);
+    assert(dev.gt_lut_buffer == 0U);
+    assert(dev.gt_lut_active_buffer == 1U);
+    assert(dev.gt_lut_pending);
+    assert(dev.gt_lut_origin == (u32)(0x02000000ULL >> 8));
+    assert(rd16(&gtva[0U]) == kms_gt214_lut_extract11(lut[0].red));
+    memset(gtva + NV_GT214_LUT_BUFFER_STRIDE, 0xaa, NV_GT214_LUT_BUFFER_STRIDE);
+    assert(kms_gt214_lut_prepare(&dev, lut, 256U, true) == 0);
+    assert(dev.gt_lut_buffer == 0U);
+    assert(gtva[NV_GT214_LUT_BUFFER_STRIDE] == 0xaaU);
+    kms_gt214_lut_commit(&dev);
+    assert(!dev.gt_lut_pending);
+    assert(dev.gt_lut_active_buffer == 0U);
+
+    assert(kms_gt214_lut_prepare(&dev, NULL, 0U, false) == 0);
+    assert(!dev.gt_lut_active);
+    assert(kms_gt214_lut_prepare(&dev, lut, 1024U, true) == -22);
+    dev.gt_lut_ready = false;
+    assert(kms_gt214_lut_prepare(&dev, lut, 256U, true) == -95);
     return 0;
 }
 """
@@ -188,7 +265,9 @@ class TestModesetGammaLut(unittest.TestCase):
         drm = (ROOT / "kernel-open/nvidia-drm/nvidia_rs_drm.c").read_text(encoding="utf-8")
         self.assertIn("drm_mode_crtc_set_gamma_size(&nv_dev->crtcs[i].base, 256)", drm)
         self.assertIn("drm_crtc_enable_color_mgmt(&nv_dev->crtcs[i].base,", drm)
-        self.assertIn("0U, false, 1024U", drm)
+        self.assertIn("nv_dev->caps.disp_class == 0x9170U", drm)
+        self.assertIn("nv_dev->caps.disp_class == 0x8570U", drm)
+        self.assertIn("0U, false, gamma_lut_size", drm)
         self.assertIn("commit.gamma_lut_size =", drm)
         self.assertIn("commit.gamma_lut_changed = crtc_state->color_mgmt_changed", drm)
         self.assertIn("drm_color_lut_size(crtc_state->gamma_lut)", drm)
@@ -208,14 +287,24 @@ class TestModesetGammaLut(unittest.TestCase):
         source = MODESET.read_text(encoding="utf-8")
         consts = "\n".join(
             line for line in source.splitlines()
-            if re.match(r"^#define\s+NV_KEP_(HEAD_LUT_(LO|HI|DMA)|LUT_)", line)
+            if re.match(r"^#define\s+NV_(KEP|GT214)_(HEAD_LUT_(LO|HI|DMA)|LUT_)", line)
+        )
+        helpers = "\n\n".join(
+            [
+                extract_function(source, "static u16 kms_gt214_lut_extract11("),
+                extract_function(source, "static u16 kms_output_lut_channel("),
+                extract_function(source, "static void kms_output_lut_write_table("),
+            ]
         )
         code = (
             HARNESS
             .replace("__include_constants__", consts)
             .replace("__include_extract__", extract_function(source, "static u16 kep_lut_extract14("))
+            .replace("__include_helpers__", helpers)
             .replace("__include_prepare__", extract_function(source, "static int kms_kepler_lut_prepare("))
             .replace("__include_commit__", extract_function(source, "static void kms_kepler_lut_commit("))
+            .replace("__include_gt_prepare__", extract_function(source, "static int kms_gt214_lut_prepare("))
+            .replace("__include_gt_commit__", extract_function(source, "static void kms_gt214_lut_commit("))
         )
         with tempfile.TemporaryDirectory() as tmp:
             cfile = Path(tmp) / "test.c"
