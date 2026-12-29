@@ -116,7 +116,8 @@ impl BootId {
             Some(ArchFamily::Blackwell2) => matches!(self.implementation, 0x2 | 0x3),
             Some(ArchFamily::Hopper | ArchFamily::Blackwell1 | ArchFamily::Rubin) | None => true,
             Some(
-                ArchFamily::Kepler
+                ArchFamily::Tesla2
+                | ArchFamily::Kepler
                 | ArchFamily::Maxwell1
                 | ArchFamily::Maxwell2
                 | ArchFamily::Pascal
@@ -128,9 +129,14 @@ impl BootId {
     }
 }
 
-/// GPU architecture families supported by `nvdriver` (Kepler–Blackwell + 620.70.06 Rubin).
+/// GPU architecture families supported by `nvdriver` (Tesla 2.0–Blackwell + 620.70.06 Rubin).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArchFamily {
+    /// Tesla 2.0 GT216 (`PMC_BOOT_42` arch `0x0a`, impl `0x05`).
+    ///
+    /// Identity and admission come from the 340.108 oracle; the pre-GSP HAL
+    /// is not ported yet and the legacy boot path refuses it with `-EOPNOTSUPP`.
+    Tesla2,
     /// Kepler GK10x/GK11x (GTX 770, GTX 680, GTX 780 Ti).
     ///
     /// The 470.256.02 architecture constants are `0xe0` (GK100), `0xf0`
@@ -162,6 +168,7 @@ impl ArchFamily {
     ///
     /// | family | `PMC_BOOT_42` arch | legacy `PMC_BOOT_0` arch | RM constant |
     /// |---|---|---|---|
+    /// | GT21x (Tesla 2.0) | `0x0a` | `0x0a0` | `0xA0` |
     /// | GK100 (Kepler) | `0x0e` | `0x0e0` | `0xE0` |
     /// | GK110 (Kepler) | `0x0f` | `0x0f0` | `0xF0` |
     /// | GK200 (Kepler) | `0x10` | `0x100` | `0x100` |
@@ -176,6 +183,7 @@ impl ArchFamily {
     /// numbering for every family the 580 also supports is identical.
     pub const fn from_boot42_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0a => Some(Self::Tesla2),
             0x0e..=0x10 => Some(Self::Kepler),
             0x11 => Some(Self::Maxwell1),
             0x12 => Some(Self::Maxwell2),
@@ -199,6 +207,7 @@ impl ArchFamily {
     /// [`Self::from_boot42_arch`].  See that method's table.
     pub const fn from_boot0_arch(arch: u32) -> Option<Self> {
         match arch {
+            0x0a0..=0x0af => Some(Self::Tesla2),
             0x0e0..=0x10f => Some(Self::Kepler),
             0x110..=0x11f => Some(Self::Maxwell1),
             0x120..=0x12f => Some(Self::Maxwell2),
@@ -219,7 +228,9 @@ impl ArchFamily {
     /// GMMU page-table format version for this architecture family.
     pub const fn mmu_format(self) -> MmuFormat {
         match self {
-            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
+            // GT216's 340 MMU format has not been ported; it stays in the
+            // legacy Ver1 bucket until the 340 HAL replaces this placeholder.
+            Self::Tesla2 | Self::Kepler | Self::Maxwell1 | Self::Maxwell2 => MmuFormat::Ver1,
             Self::Pascal | Self::Volta | Self::Turing | Self::Ampere | Self::Ada => MmuFormat::Ver2,
             Self::Hopper | Self::Blackwell1 | Self::Blackwell2 | Self::Rubin => MmuFormat::Ver3,
         }
@@ -229,7 +240,12 @@ impl ArchFamily {
     pub const fn is_pre_gsp(self) -> bool {
         matches!(
             self,
-            Self::Kepler | Self::Maxwell1 | Self::Maxwell2 | Self::Pascal | Self::Volta
+            Self::Tesla2
+                | Self::Kepler
+                | Self::Maxwell1
+                | Self::Maxwell2
+                | Self::Pascal
+                | Self::Volta
         )
     }
 
@@ -868,6 +884,9 @@ pub const fn primary_classes_for_chip(
 /// the exact GK110/GK208B/GK208 class set.
 pub const fn primary_classes(family: ArchFamily, boot42_impl: u32) -> PrimaryClasses {
     match (family, boot42_impl) {
+        // The 340 class IDs are not ported yet; the GT216 boot path refuses
+        // before any class is consumed.
+        (ArchFamily::Tesla2, _) => PrimaryClasses::new(0, 0, 0, 0),
         (ArchFamily::Kepler, _) => kepler_primary_classes(KeplerClassSet::GenerationA),
         (ArchFamily::Maxwell1, _) => PrimaryClasses::new(0xb0c0, 0xb097, 0xb06f, 0xb0b5),
         (ArchFamily::Maxwell2, _) => PrimaryClasses::new(0xb1c0, 0xb197, 0xb06f, 0xb0b5),
@@ -902,9 +921,11 @@ pub fn profile_for(boot42_arch: u32, boot42_impl: u32) -> Option<ChipProfile> {
     let family = ArchFamily::from_boot42_arch(boot42_arch)?;
     let classes = primary_classes_for_chip(family, boot42_arch, boot42_impl);
     let usermode_class = match family {
-        ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {
-            None
-        }
+        ArchFamily::Tesla2
+        | ArchFamily::Kepler
+        | ArchFamily::Maxwell1
+        | ArchFamily::Maxwell2
+        | ArchFamily::Pascal => None,
         ArchFamily::Volta => Some(0xc361),
         ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => Some(0xc461),
         ArchFamily::Hopper | ArchFamily::Blackwell1 => Some(0xc661),
@@ -1268,6 +1289,30 @@ mod tests {
             bus_gart_info(BUS_INFO_INDEX_GPU_GART_SIZE_HI, Some(ArchFamily::Kepler)),
             Some(0)
         );
+    }
+
+    #[test]
+    fn gt216_boot_arch_decodes_from_340_tuple() {
+        assert_eq!(ArchFamily::from_boot0_arch(0x0a0), Some(ArchFamily::Tesla2));
+        assert_eq!(ArchFamily::from_boot0_arch(0x0af), Some(ArchFamily::Tesla2));
+        assert_eq!(ArchFamily::from_boot42_arch(0x0a), Some(ArchFamily::Tesla2));
+        let boot0 = 0x0a54_80a2;
+        let boot42 = 0x0a5a_2309;
+        let id = BootId::from_pmc_boot(boot0, boot42);
+        assert_eq!(id.architecture, 0x0a0);
+        assert_eq!(id.implementation, 5);
+        assert_eq!(id.boot0_arch, 0x0a0);
+        assert_eq!(id.boot0_impl, 5);
+        assert_eq!(id.boot42_arch(), 0x0a);
+        assert_eq!(id.arch_family(), Some(ArchFamily::Tesla2));
+        assert!(ArchFamily::Tesla2.is_pre_gsp());
+        assert!(!ArchFamily::Tesla2.uses_gsp_rm());
+        let profile = profile_for(0x0a, 5).expect("GT216 profile");
+        assert_eq!(profile.family, ArchFamily::Tesla2);
+        assert_eq!(profile.boot42_arch, 0x0a);
+        assert_eq!(profile.boot42_impl, 5);
+        assert!(!profile.gsp_supported);
+        assert_eq!(profile.gsp_firmware, None);
     }
 
     #[test]

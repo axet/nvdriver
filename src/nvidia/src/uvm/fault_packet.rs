@@ -158,8 +158,9 @@ impl FaultPacket {
             | ArchFamily::Blackwell2
             | ArchFamily::Rubin => 384,
             ArchFamily::Volta | ArchFamily::Turing | ArchFamily::Ampere | ArchFamily::Ada => 64,
-            // Kepler, Maxwell and Pascal have no graphics subcontexts.
-            ArchFamily::Kepler
+            // Tesla 2.0, Kepler, Maxwell and Pascal have no graphics subcontexts.
+            ArchFamily::Tesla2
+            | ArchFamily::Kepler
             | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal => {

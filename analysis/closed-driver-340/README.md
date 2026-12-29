@@ -1,0 +1,48 @@
+# closed-driver-340 — NVIDIA 340.108 / GT216M oracle
+
+Study workspace for the second notebook **mbp62** (MacBookPro6,2): NVIDIA
+GT216M [GeForce GT 330M], PCI `10de:0a29` / Apple subsystem `106b:00c7`,
+rev `a2`, 512 MiB GDDR3, VBIOS `70.16.58.0a.00`.  GT216 is Tesla 2.0 and
+predates the 580.178.04 Maxwell floor; 340.108 is the final branch that
+supports it.
+
+## Target artifact
+
+Official `NVIDIA-Linux-x86_64-340.108.run` (SHA-256
+`c671d4f1b7c09bc1af079b98b447adb06d704b04f802f7045a611fa50133b71b`),
+extracted with `sh NVIDIA-Linux-x86_64-340.108.run -x`.  The RM object is
+`kernel/nv-kernel.o` (ELF64 relocatable, not stripped, SHA-256
+`3f96873b00a2252fbb6610eb3ecc315ccc5b685a2fc7dd61a24a43ccac34b12e`,
+size 14,248,040 bytes).  The object is not committed.
+
+REA opened that object directly with Ghidra.  The shell-visible facts used
+by the overlay are:
+
+- `rm_is_supported_device` reads `PMC_BOOT_0` (`0x0`) and `PMC_BOOT_42`
+  (`0xa00`) and passes both to the chip gate.
+- `_nv002443rm` in `.rodata` is the 340 chip-tuple table: `0x8` bytes of
+  symbol prefix followed by 91 12-byte rows
+  `(soc_combined u32, architecture u32, implementation u32)`.
+- Row 41 is `(0, 0x0a, 0x05)` = GT216 (`chip-tuples.json`).
+- The fixed-card `nv-kernel.o` version strings are
+  `rel/gpu_drv/r340/r340_00-1208`, branch `r340_00`; the 340 userspace
+  package is 340.108.
+
+## mbp62 observed identity (`[O]`)
+
+Read-only mmap of `/sys/bus/pci/devices/0000:01:00.0/resource0` while
+nouveau owned the card:
+
+- `PMC_BOOT_0 = 0x0a5480a2`, `PMC_BOOT_1 = 0`, `PMC_BOOT_42 = 0x0a5a2309`.
+- Both decode to `architecture = 0x0a`, `implementation = 0x05`; the first
+  `BootId::decode` boot0 arch is `0x0a0` and the boot42 arch is `0x0a`.
+- `lspci`: BAR0 16 MiB, BAR1 256 MiB, BAR3 32 MiB; LVDS 1680x1050,
+  DP-1 disconnected; no Intel display controller in `lspci`.
+
+## Status
+
+- `chip-tuples.json` and `provenance.json` are extracted fixtures for the
+  `hardware::GT216_CHIPS` overlay.
+- The Rust pre-GSP HAL, R340 userspace ABI profile and display path are not
+  ported yet; GT216 is admitted fail-closed alongside Kepler (diagnostic
+  inventory only, named `pci_target`, first open `-EOPNOTSUPP`).

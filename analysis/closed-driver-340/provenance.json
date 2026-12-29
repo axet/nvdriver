@@ -1,0 +1,35 @@
+{
+ "original_run_sha256": "c671d4f1b7c09bc1af079b98b447adb06d704b04f802f7045a611fa50133b71b",
+ "original_elf_sha256": "3f96873b00a2252fbb6610eb3ecc315ccc5b685a2fc7dd61a24a43ccac34b12e",
+ "original_elf_size": 14248040,
+ "table": {
+  "symbol": "_nv002443rm",
+  "section": ".rodata",
+  "section_file_offset": 5692000,
+  "section_offset": 1609000,
+  "file_offset": 7301000,
+  "stride": 12,
+  "count": 91,
+  "soc_combined_offset": 0,
+  "architecture_offset": 4,
+  "implementation_offset": 8
+ },
+ "fixture_sha256": "30358f6163098975cec9ab53eca7937748fcb6b3cb79bc4a863746bc296870f1",
+ "observed_gt216m": {
+  "host": "mbp62 MacBookPro6,2",
+  "pci_ids": "10de:0a29 / 106b:00c7",
+  "boot0": "0x0a5480a2",
+  "boot42": "0x0a5a2309",
+  "row_index": 41,
+  "table_tuple": {
+   "soc_combined": 0,
+   "architecture": 10,
+   "implementation": 5
+  }
+ },
+ "evidence": [
+  "REA procedure_pseudo_code rm_is_supported_device on 340.108 nv-kernel.o reads PMC_BOOT_0/PMC_BOOT_42 (BAR0 0x0/0xa00) and passes them to the chip gate",
+  "REA procedure_pseudo_code rm_is_legacy_arch and rm_is_legacy_device bound the legacy product/chip tables",
+  "gpio/sysfs resource0 read-only mmap on mbp62: boot0=0x0a5480a2, boot42=0x0a5a2309"
+ ]
+}

@@ -10476,9 +10476,9 @@ impl LiveEngine {
         vram_bytes: u64,
         vram_probed: bool,
     ) -> Result<(), i32> {
-        if profile.id.is_kepler() {
-            // The 470 Kepler FIFO/MMU/GR HAL is not ported; never enter the
-            // Maxwell/Pascal runtime mode with a Kepler chip profile.
+        if profile.id.is_diagnostic_only() {
+            // The 340/470 GT216/Kepler FIFO/MMU/GR HAL is not ported; never
+            // enter the Maxwell/Pascal runtime mode with their chip profiles.
             return Err(-95);
         }
         if self.pt_quiescence_unconfirmed {

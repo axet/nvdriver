@@ -87,7 +87,9 @@ pub enum DisplayLayout {
 impl DisplayLayout {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
-            ArchFamily::Kepler => Self::Evo9170,
+            // GT216's 340 display layout is not ported yet; use the legacy
+            // Kepler metadata placeholder.
+            ArchFamily::Tesla2 | ArchFamily::Kepler => Self::Evo9170,
             ArchFamily::Maxwell1 => Self::Evo9470,
             ArchFamily::Maxwell2 => Self::Evo9570,
             ArchFamily::Pascal => Self::Evo9870,
@@ -336,9 +338,9 @@ impl DisplayProfile {
     /// `0x21c04` on Maxwell–Turing (`_nv030374rm`) and `0x820c04` on Ampere+ (`_nv030373rm`).
     pub const fn opt_display_fuse_reg(family: ArchFamily) -> u32 {
         match family {
-            ArchFamily::Kepler => {
-                // The 470 evidence does not establish a Kepler display-fuse
-                // register.  Zero means that no probe is authorized.
+            ArchFamily::Tesla2 | ArchFamily::Kepler => {
+                // No 340/470 evidence establishes the GT216/Kepler display-fuse
+                // register. Zero means that no probe is authorized.
                 0
             }
             ArchFamily::Maxwell1
@@ -520,7 +522,8 @@ pub enum MediaLayout {
 impl MediaLayout {
     pub const fn for_chip(family: ArchFamily, boot42_impl: u32) -> Self {
         match (family, boot42_impl) {
-            (ArchFamily::Kepler, _) => Self::Gk10x,
+            // GT216's 340 media layout is not ported yet; metadata placeholder.
+            (ArchFamily::Tesla2 | ArchFamily::Kepler, _) => Self::Gk10x,
             (ArchFamily::Maxwell1, _) => Self::Gm10x,
             (ArchFamily::Maxwell2, _) => Self::Gm20x,
             (ArchFamily::Pascal, 0) => Self::Gp100,

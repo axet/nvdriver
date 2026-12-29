@@ -255,12 +255,15 @@ pub enum VramSizing {
     /// Kepler GK10x/GK11x: per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP
     /// `NUM_FBPAS` partitions, measured on GK107 silicon (probe #2), no fallback.
     Kepler,
+    /// Tesla 2.0 GT216: sizing is not ported from 340.108 yet.
+    Gt216,
 }
 
 impl VramSizing {
     pub const fn for_family(family: crate::gpu::chip_arch::ArchFamily) -> Self {
         use crate::gpu::chip_arch::ArchFamily as A;
         match family {
+            A::Tesla2 => Self::Gt216,
             A::Kepler => Self::Kepler,
             A::Maxwell1 => Self::MaxwellFbpa { gm20x: false },
             A::Maxwell2 => Self::MaxwellFbpa { gm20x: true },
@@ -299,6 +302,7 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
+        VramSizing::Gt216 => return None,
         VramSizing::Kepler => read_kepler_fb_bytes(&mut read32)?,
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
@@ -707,7 +711,7 @@ pub const fn legacy_requires_physical_probe(
     pci_device: u16,
 ) -> bool {
     use crate::gpu::legacy_hal::chip::ChipId;
-    chip.is_kepler()
+    chip.is_diagnostic_only()
         || matches!(chip, ChipId::Gp100)
         || (matches!(chip, ChipId::Gm204) && pci_device == TESLA_M60_PCI_DEVICE)
         || (matches!(chip, ChipId::Gp102) && pci_device == TESLA_P40_PCI_DEVICE)

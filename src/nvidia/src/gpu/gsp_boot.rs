@@ -627,7 +627,8 @@ pub const fn wpr_params_for_profile(
             uses_legacy_hs_falcon: false,
             has_tu102_debug_fuse: false,
         },
-        ArchFamily::Kepler
+        ArchFamily::Tesla2
+        | ArchFamily::Kepler
         | ArchFamily::Maxwell1
         | ArchFamily::Maxwell2
         | ArchFamily::Pascal

@@ -370,6 +370,26 @@ pub const KEPLER_CHIPS: &[ChipTuple] = &[
     },
 ];
 
+/// NVIDIA GT216M / GeForce GT 330M (`10de:0a29`) admission overlay.
+///
+/// GT216 is Tesla 2.0, older than the 580.178.04 Maxwell floor and absent from
+/// its product/chip tables. The pair comes from the 340.108 oracle:
+/// `analysis/closed-driver-340/chip-tuples.json` carries the `(arch 0x0a,
+/// impl 0x05)` row (`_nv002443rm`) and Apple's `10de:0a29` / `106b:00c7`
+/// board is the target MacBookPro6,2. Admission stays fail-closed until the
+/// 340 pre-GSP HAL is ported.
+#[rustfmt::skip]
+pub const GT216_PRODUCTS: &[Product] = &[
+    Product { device: 0x0a29, subvendor: None, subdevice: None, name: "NVIDIA GeForce GT 330M", route: Route::Proprietary },
+];
+
+/// GT216 chip tuple admitted from the 340.108 table (`arch 0x0a`, impl `0x05`).
+pub const GT216_CHIPS: &[ChipTuple] = &[ChipTuple {
+    architecture: 0x0a,
+    implementation: 0x05,
+    soc: 0,
+}];
+
 /// The board name stock prints as `Model:` in `/proc/driver/nvidia/gpus/<bdf>/information`:
 /// `rm_get_device_name` of 580.178.04 (`0x06ed6330`) [D].
 ///
@@ -420,7 +440,7 @@ pub fn device_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str 
 /// other. It has to keep those answers (they are checked against the original function), so
 /// the overlay is applied here.
 pub fn procfs_model_name(device: u16, subvendor: u16, subdevice: u16) -> &'static str {
-    match kepler_product(device) {
+    match overlay_product(device) {
         Some(p) => p.name,
         None => device_name(device, subvendor, subdevice),
     }
@@ -466,22 +486,33 @@ pub fn product(device: u16, subvendor: u16, subdevice: u16) -> Option<&'static P
         .iter()
         .chain(POST_580_PRODUCTS.iter())
         .chain(KEPLER_PRODUCTS.iter())
+        .chain(GT216_PRODUCTS.iter())
         .find(|p| p.device == device)
 }
-fn kepler_product(device: u16) -> Option<&'static Product> {
-    KEPLER_PRODUCTS.iter().find(|p| p.device == device)
+fn overlay_product(device: u16) -> Option<&'static Product> {
+    KEPLER_PRODUCTS
+        .iter()
+        .chain(GT216_PRODUCTS.iter())
+        .find(|p| p.device == device)
 }
 
 /// Returns true when `device` is in the 470.256.02-derived Kepler GK10x
 /// diagnostic-only overlay (not in the pinned 580.178.04 product matrix).
 pub fn is_kepler_device(device: u16) -> bool {
-    kepler_product(device).is_some()
+    KEPLER_PRODUCTS.iter().any(|p| p.device == device)
 }
-/// Whether probe may take an admitted device. Kepler GK10x is diagnostic-only (first open
-/// returns `-EOPNOTSUPP`), so it needs both `hardware_inventory=1` and a `pci_target` that
-/// names the card: with the `*` default a working driver must stay free to bind it.
+
+/// Returns true when `device` is in the 340.108-derived GT216 diagnostic overlay.
+pub fn is_gt216_device(device: u16) -> bool {
+    GT216_PRODUCTS.iter().any(|p| p.device == device)
+}
+
+/// Whether probe may take an admitted device. Kepler GK10x and GT216 are diagnostic-only
+/// (first open returns `-EOPNOTSUPP`), so each needs both `hardware_inventory=1` and a
+/// `pci_target` that names the card: with the `*` default a working driver must stay free
+/// to bind it.
 pub fn claim_allowed(device: u16, inventory: bool, named: bool) -> bool {
-    !is_kepler_device(device) || (inventory && named)
+    !(is_kepler_device(device) || is_gt216_device(device)) || (inventory && named)
 }
 
 /// Original rm_is_supported_pci_device legacy blacklist. Unknown current IDs may pass.
@@ -496,7 +527,10 @@ pub fn pci_admitted(
     if class != 3 || subclass & 0xfd != 0 || vendor != 0x10de || device <= 0x1f {
         return false;
     }
-    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device) || is_kepler_device(device) {
+    if CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == device)
+        || is_kepler_device(device)
+        || is_gt216_device(device)
+    {
         return true;
     }
     let index = &generated::LEGACY_INDEX;
@@ -552,6 +586,7 @@ pub fn runtime_chip_admitted(boot0: u32, boot42: u32) -> bool {
         .iter()
         .chain(POST_580_CHIPS.iter())
         .chain(KEPLER_CHIPS.iter())
+        .chain(GT216_CHIPS.iter())
         .any(|t| {
             if t.soc == 0 {
                 boot42 != 0
@@ -710,6 +745,7 @@ mod tests {
                 .or_else(|| CMP_UNLOCK_PRODUCTS.iter().find(|p| p.device == d))
                 .or_else(|| POST_580_PRODUCTS.iter().find(|p| p.device == d))
                 .or_else(|| KEPLER_PRODUCTS.iter().find(|p| p.device == d))
+                .or_else(|| GT216_PRODUCTS.iter().find(|p| p.device == d))
         }
         fn check(d: u16, v: u16, s: u16) {
             match (product(d, v, s), old_product(d, v, s)) {
@@ -732,6 +768,7 @@ mod tests {
             let old = d > 0x1f
                 && (CMP_UNLOCK_PRODUCTS.iter().any(|p| p.device == d)
                     || KEPLER_PRODUCTS.iter().any(|p| p.device == d)
+                    || GT216_PRODUCTS.iter().any(|p| p.device == d)
                     || !LEGACY.iter().any(|r| {
                         r.device == d
                             && r.branch != 0
@@ -1151,7 +1188,7 @@ mod tests {
         }
         // The overlay never hides a real 580 name.
         for &(device, subvendor, subdevice, _) in &device_names::DEVICE_NAMES {
-            if is_kepler_device(device) {
+            if is_kepler_device(device) || is_gt216_device(device) {
                 assert_eq!(device_name(device, subvendor, subdevice), "(null)");
             } else {
                 assert_eq!(
@@ -1159,6 +1196,41 @@ mod tests {
                     device_name(device, subvendor, subdevice)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn gt216m_is_admitted_from_340_overlay() {
+        const GT216M: u16 = 0x0a29;
+        // mbp62 (MacBookPro6,2): GT216M [GeForce GT 330M], 10de:0a29 / 106b:00c7.
+        let card = product(GT216M, 0x106b, 0x00c7).expect("GT216M product entry");
+        assert_eq!(card.name, "NVIDIA GeForce GT 330M");
+        assert_eq!(card.route, Route::Proprietary);
+        assert!(!PRODUCTS.iter().any(|p| p.device == GT216M));
+        assert!(pci_admitted(3, 0, 0x10de, GT216M, 0x106b, 0x00c7));
+        assert!(is_gt216_device(GT216M));
+        assert!(!is_kepler_device(GT216M));
+        assert_eq!(
+            procfs_model_name(GT216M, 0x106b, 0x00c7),
+            "NVIDIA GeForce GT 330M"
+        );
+        // Observed on mbp62: PMC_BOOT_0=0x0a5480a2, PMC_BOOT_42=0x0a5a2309.
+        assert!(runtime_chip_admitted(0x0a54_80a2, 0x0a5a_2309));
+        assert_eq!(GT216_CHIPS.len(), 1);
+        assert_eq!(
+            (GT216_CHIPS[0].architecture, GT216_CHIPS[0].implementation),
+            (0x0a, 0x05)
+        );
+        assert!(!GT216_CHIPS.iter().any(|t| t.architecture != 0x0a));
+        assert!(!CHIPS
+            .iter()
+            .any(|t| t.soc == 0 && t.architecture == 0x0a && t.implementation == 0x05));
+        assert_eq!(chip_dispatch(0, 0x0a5a_2309, &[true; 113]), None);
+        for (inventory, named) in [(false, false), (false, true), (true, false), (true, true)] {
+            assert_eq!(
+                super::claim_allowed(GT216M, inventory, named),
+                inventory && named
+            );
         }
     }
     #[test]

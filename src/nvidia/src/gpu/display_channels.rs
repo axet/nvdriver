@@ -254,9 +254,9 @@ pub const fn nvdisp_user_area(class: DispChannelClass, channel_num: u32) -> Disp
 /// at `0x6f0000`.
 pub const fn disp_sf_user_area(family: ArchFamily) -> DispUserArea {
     let offset = match family {
-        ArchFamily::Kepler => {
-            // Kepler's class is metadata only.  No local allocation path
-            // accepts it yet, so fail closed if this helper is reached.
+        ArchFamily::Tesla2 | ArchFamily::Kepler => {
+            // GT216/Kepler display classes are metadata only. No local
+            // allocation path accepts them yet, so fail closed if reached.
             return DispUserArea { offset: 0, size: 0 };
         }
         ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Pascal => {

@@ -122,7 +122,8 @@ pub const fn map_class_for_arch(arch: [u32; 3], class: u32) -> Option<u32> {
         0xc397 => Some(classes.graphics as u32),
         0xc3b5 => Some(classes.copy as u32),
         0xc361 => match family {
-            ArchFamily::Kepler
+            ArchFamily::Tesla2
+            | ArchFamily::Kepler
             | ArchFamily::Maxwell1
             | ArchFamily::Maxwell2
             | ArchFamily::Pascal => None,

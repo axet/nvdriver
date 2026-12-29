@@ -118,15 +118,17 @@ impl LegacyHal {
     }
 }
 
-/// Kepler (`GK104`..`GK107`), Maxwell (`GM107`..`GM206`) & Pascal (`GP100`..`GP108`)
-/// chip identification and HAL capability profiles. Kepler identity is sourced from
-/// the NVIDIA 470.256.02 oracle and kept in a separate profile table; its pre-GSP
-/// HAL is refused before any register write or firmware request.
+/// Tesla 2.0 (`GT216`), Kepler (`GK104`..`GK107`), Maxwell (`GM107`..`GM206`) &
+/// Pascal (`GP100`..`GP108`) chip identification and HAL capability profiles. GT216
+/// and Kepler identity are sourced from the NVIDIA 340.108/470.256.02 oracles and
+/// kept in separate profile tables; their unported pre-GSP HALs are refused before
+/// any register write or firmware request.
 pub mod chip {
-    use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES};
+    use super::{KEPLER_PROFILES, MAXWELL_PASCAL_PROFILES, TESLA2_PROFILES};
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum ChipId {
+        Gt216,
         Gk104,
         Gk106,
         Gk107,
@@ -144,6 +146,19 @@ pub mod chip {
     }
 
     impl ChipId {
+        /// Tesla 2.0 GT216 (`PMC_BOOT_42` arch `0x0a`, impl 5). Identity comes
+        /// from 340.108; its pre-GSP HAL is not ported yet.
+        pub const fn is_tesla2(self) -> bool {
+            matches!(self, Self::Gt216)
+        }
+
+        /// Whether the chip is a diagnostic-only pre-GSP profile: recognized
+        /// for admission, identity and inventory, but its first open refuses
+        /// with `-EOPNOTSUPP` before touching BAR0 or requesting firmware.
+        pub const fn is_diagnostic_only(self) -> bool {
+            self.is_tesla2() || self.is_kepler()
+        }
+
         /// Kepler GK10x (`PMC_BOOT_42` arch `0x0e`, impls 4/6/7). These parts
         /// predate the 580.178.04 baseline; identity/classes come from 470.256.02
         /// and the pre-GSP boot path refuses them with `-EOPNOTSUPP`.
@@ -170,10 +185,10 @@ pub mod chip {
         }
 
         /// Maxwell/Pascal lack Volta's `0xc361` doorbell (`_nv040435rm`) and use BAR1 USERD
-        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). Kepler's USERD path is not established by
-        /// the 470 REA yet, so it stays false until ported.
+        /// (`GP_PUT` at `+0x8c`, `_nv027839rm`). GT216's and Kepler's USERD paths are not
+        /// established by the 340/470 REA yet, so they stay false until ported.
         pub const fn uses_bar1_userd(self) -> bool {
-            !self.is_kepler()
+            !self.is_diagnostic_only()
         }
 
         /// Maxwell/Pascal do not support Volta SCG subcontexts (`VEID != 0`).
@@ -182,9 +197,10 @@ pub mod chip {
         }
 
         /// Per-chip pre-GSP firmware pack name for Maxwell/Pascal bring-up.
-        /// Kepler has no 580.178.04 pack; its name is an identifier only.
+        /// GT216 and Kepler have no 580.178.04 pack; their names are identifiers only.
         pub const fn firmware_pack_name(self) -> &'static str {
             match self {
+                Self::Gt216 => "tesla2.fw",
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => "kepler.fw",
                 Self::Gm107 | Self::Gm108 | Self::Gm200 | Self::Gm204 | Self::Gm206 => "gm20x.fw",
                 Self::Gp100 => "gp100.fw",
@@ -196,6 +212,9 @@ pub mod chip {
         /// Names the `request_firmware` path and `tools/extract_gv100_firmware.py`.
         pub const fn missing_firmware_log(self) -> &'static [u8] {
             match self {
+                Self::Gt216 => {
+                    b"pre-gsp firmware: GT216 has no 580.178.04 pack; the 340.108 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
+                }
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => {
                     b"pre-gsp firmware: Kepler GK10x has no 580.178.04 pack; the 470.256.02 HAL port has not landed, so first open is refused with -EOPNOTSUPP before firmware is requested\0"
                 }
@@ -230,6 +249,8 @@ pub mod chip {
         /// or `None` on GM107/GM108 which do not support ACR (`_nv016915rm`).
         pub const fn acr_firmware_bundles(self) -> Option<(u32, u32)> {
             match self {
+                // GT216 has no 340 HAL port yet; no 580 pack.
+                Self::Gt216 => None,
                 // Kepler GK10x: ACR/SEC2 absent on GK107 (470 REA B3); no 580 pack.
                 Self::Gk104 | Self::Gk106 | Self::Gk107 => None,
                 Self::Gm107 | Self::Gm108 => None,
@@ -293,42 +314,20 @@ pub mod chip {
         pub gpfifo_class: u32,
     }
 
+    fn find_profile(matches: impl Fn(&ChipProfile) -> bool) -> Option<&'static ChipProfile> {
+        MAXWELL_PASCAL_PROFILES
+            .iter()
+            .chain(KEPLER_PROFILES.iter())
+            .chain(TESLA2_PROFILES.iter())
+            .find(|profile| matches(profile))
+    }
+
     pub fn profile_for_hal_index(hal_index: u32) -> Option<&'static ChipProfile> {
-        let mut i = 0;
-        while i < MAXWELL_PASCAL_PROFILES.len() {
-            if MAXWELL_PASCAL_PROFILES[i].hal_index == hal_index {
-                return Some(&MAXWELL_PASCAL_PROFILES[i]);
-            }
-            i += 1;
-        }
-        let mut i = 0;
-        while i < KEPLER_PROFILES.len() {
-            if KEPLER_PROFILES[i].hal_index == hal_index {
-                return Some(&KEPLER_PROFILES[i]);
-            }
-            i += 1;
-        }
-        None
+        find_profile(|profile| profile.hal_index == hal_index)
     }
 
     pub fn profile_for_arch_impl(arch: u8, impl_id: u8) -> Option<&'static ChipProfile> {
-        let mut i = 0;
-        while i < MAXWELL_PASCAL_PROFILES.len() {
-            let p = &MAXWELL_PASCAL_PROFILES[i];
-            if p.arch == arch && p.impl_id == impl_id {
-                return Some(p);
-            }
-            i += 1;
-        }
-        let mut i = 0;
-        while i < KEPLER_PROFILES.len() {
-            let p = &KEPLER_PROFILES[i];
-            if p.arch == arch && p.impl_id == impl_id {
-                return Some(p);
-            }
-            i += 1;
-        }
-        None
+        find_profile(|profile| profile.arch == arch && profile.impl_id == impl_id)
     }
 
     /// Decode `NV_PMC_BOOT_0` (`0x000000`) / `NV_PMC_BOOT_42` (`0x0000a8` for
@@ -351,21 +350,7 @@ pub mod chip {
     }
 
     pub fn profile_for_chip(id: ChipId) -> &'static ChipProfile {
-        let mut i = 0;
-        while i < MAXWELL_PASCAL_PROFILES.len() {
-            if MAXWELL_PASCAL_PROFILES[i].id == id {
-                return &MAXWELL_PASCAL_PROFILES[i];
-            }
-            i += 1;
-        }
-        let mut i = 0;
-        while i < KEPLER_PROFILES.len() {
-            if KEPLER_PROFILES[i].id == id {
-                return &KEPLER_PROFILES[i];
-            }
-            i += 1;
-        }
-        &MAXWELL_PASCAL_PROFILES[0]
+        find_profile(|profile| profile.id == id).unwrap_or(&MAXWELL_PASCAL_PROFILES[0])
     }
 }
 
@@ -3233,6 +3218,45 @@ mod tests {
         assert!(chip::profile_for_arch_impl(0x0e, 0x08).is_none());
         assert!(!chip::ChipId::Gm107.is_pascal());
         assert!(chip::ChipId::Gp108.is_pascal());
+    }
+
+    #[test]
+    fn gt216_gt330m_profile_matches_340_identity_and_fails_closed() {
+        let p = chip::profile_for_chip(chip::ChipId::Gt216);
+        assert_eq!(p.id, chip::ChipId::Gt216);
+        assert!(p.id.is_tesla2());
+        assert!(p.id.is_diagnostic_only());
+        assert!(!p.id.is_kepler());
+        assert!(!p.id.is_maxwell());
+        assert!(!p.id.is_pascal());
+        assert!(!p.id.uses_bar1_userd());
+        assert_eq!((p.arch, p.impl_id, p.hal_index), (0x0a, 0x05, 0x0e));
+        assert_eq!(p.va_bits, 0);
+        assert_eq!(p.acr_target, chip::AcrFalconTarget::None);
+        assert_eq!(p.id.firmware_pack_name(), "tesla2.fw");
+        assert!(p.id.missing_firmware_log().ends_with(&[0]));
+        assert_eq!(p.id.acr_firmware_bundles(), None);
+        assert_eq!(p.id.no_compute_log(), None);
+        // Observed on mbp62: PMC_BOOT_0=0x0a5480a2, PMC_BOOT_42=0x0a5a2309.
+        assert_eq!(
+            chip::profile_for_pmc_boot(0x0a54_80a2, 0x0a5a_2309)
+                .unwrap()
+                .id,
+            chip::ChipId::Gt216
+        );
+        assert_eq!(
+            chip::profile_for_pmc_boot(0x0a54_80a2, 0).unwrap().id,
+            chip::ChipId::Gt216
+        );
+        assert_eq!(
+            chip::profile_for_arch_impl(0x0a, 0x05).unwrap().id,
+            chip::ChipId::Gt216
+        );
+        assert_eq!(
+            chip::profile_for_hal_index(0x0e).unwrap().id,
+            chip::ChipId::Gt216
+        );
+        assert!(chip::profile_for_arch_impl(0x0a, 0x08).is_none());
     }
 
     #[test]

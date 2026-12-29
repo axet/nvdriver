@@ -453,6 +453,33 @@ pub const MAXWELL_PASCAL_PROFILES: [chip::ChipProfile; 11] = [
     },
 ];
 
+/// Tesla 2.0 GT216 identity profile sourced from the NVIDIA 340.108 oracle
+/// (`analysis/closed-driver-340/chip-tuples.json`), kept separate from the
+/// 580.178.04 Maxwell/Pascal table and the 470 Kepler table. Only the chip
+/// tuple `(arch 0x0a, impl 0x05)` is established; the 340 pre-GSP HAL is not
+/// ported yet, so `boot_maxwell_pascal_pre_gsp_inner` refuses GT216 with
+/// `-EOPNOTSUPP` before any capability field below is consumed.
+pub const TESLA2_PROFILES: [chip::ChipProfile; 1] = [chip::ChipProfile {
+    id: chip::ChipId::Gt216,
+    hal_index: 0x0e,
+    arch: 0x0a,
+    impl_id: 0x05,
+    mmu_version: chip::MmuVersion::V1,
+    va_bits: 0,
+    supports_sparse: false,
+    supports_per_vas_big_page: false,
+    acr_target: chip::AcrFalconTarget::None,
+    acr_bundle_offset: 0,
+    pmu_pri_reset: false,
+    runlist_entry_bytes: 0,
+    max_channels: 0,
+    fault_buffer_class: 0,
+    gr_class: 0,
+    compute_class: 0,
+    copy_class: 0,
+    gpfifo_class: 0,
+}];
+
 /// Kepler GK10x identity profiles sourced from the NVIDIA 470.256.02 oracle
 /// (`analysis/closed-driver-470/KEPLER_FACTS.md`), kept separate from the
 /// 580.178.04 Maxwell/Pascal table (`MAXWELL_PASCAL_PROFILES`) because 470 HAL

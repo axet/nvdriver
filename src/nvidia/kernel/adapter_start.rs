@@ -3110,13 +3110,14 @@ fn boot_maxwell_pascal_pre_gsp_inner(
 ) -> Result<(), i32> {
     use nv_rs_core::gpu::legacy_hal::{chip::ChipId, mmu_v2_pascal, pre_gsp_boot, MmioOp};
 
-    // Kepler GK10x is recognized (admission, identity, classes, VRAM sizing),
-    // but the 470.256.02 pre-GSP HAL (devinit, MMU/TLB, FIFO, GR/FECS/PMU/ACR
-    // and firmware route) is not ported. Refuse before touching BAR0 or
-    // requesting firmware, so a Kepler open is a pure -EOPNOTSUPP refusal.
-    if profile.id.is_kepler() {
+    // GT216 and Kepler GK10x are recognized (admission, identity and, for
+    // Kepler, classes/VRAM sizing), but their pre-GSP HALs (devinit, MMU/TLB,
+    // FIFO, GR/FECS/PMU/ACR and firmware route) are not ported. Refuse before
+    // touching BAR0 or requesting firmware, so an unported open is a pure
+    // -EOPNOTSUPP refusal.
+    if profile.id.is_diagnostic_only() {
         let pci = lease.pci_token();
-        if unsafe { nv_rs_hardware_inventory() } {
+        if profile.id.is_kepler() && unsafe { nv_rs_hardware_inventory() } {
             // Read-only diagnostic: run the measured FBPA sizing arm end-to-end
             // and log lo/hi halves. A read failure must not change the refusal.
             let bytes = match unsafe { lease.lock_register_io() } {
@@ -4873,7 +4874,7 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     if nv_rs_hardware_inventory() {
                         if legacy_profile.id.is_kepler() {
                             log_kepler_inventory(&lease)?;
-                        } else {
+                        } else if !legacy_profile.id.is_tesla2() {
                             log_register_inventory(&lease)?;
                         }
                     }

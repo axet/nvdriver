@@ -97,9 +97,11 @@ impl NvlinkProfile {
             // Kepler has no NVLink: the link was introduced with the Pascal
             // Tesla P100, and the 470.256.02 Kepler classes carry no link
             // capability.
-            ArchFamily::Kepler | ArchFamily::Maxwell1 | ArchFamily::Maxwell2 | ArchFamily::Ada => {
-                (NvlinkVersion::None, 0, false)
-            }
+            ArchFamily::Tesla2
+            | ArchFamily::Kepler
+            | ArchFamily::Maxwell1
+            | ArchFamily::Maxwell2
+            | ArchFamily::Ada => (NvlinkVersion::None, 0, false),
             ArchFamily::Pascal => (NvlinkVersion::V1_0, 4, true),
             // V100-SXM2 stock capsTbl=0x111f, 6 links.
             ArchFamily::Volta => (NvlinkVersion::V2_0, 6, true),

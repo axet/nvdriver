@@ -9674,8 +9674,8 @@ pub(crate) unsafe fn activate_legacy_runtime(
     vram_probed: bool,
     gp104_fb: Option<crate::devinit_bringup::Gp104FramebufferFacts>,
 ) -> Result<(), LegacyActivationFailure> {
-    if profile.id.is_kepler() {
-        // The pre-GSP boot path refuses Kepler; keep this entry fail-closed too.
+    if profile.id.is_diagnostic_only() {
+        // The pre-GSP boot path refuses GT216 and Kepler; keep this entry fail-closed too.
         return Err(LegacyActivationFailure::before_start(-95));
     }
     // SAFETY: The runtime worker holds the RM API lock, which keeps the node and PCI
