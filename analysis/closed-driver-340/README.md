@@ -86,14 +86,25 @@ Tesla340ClassMetadata.json` is the committed fixture and
 `src/nvidia/src/rmapi/tesla340_classes.rs` exposes it offline through
 `rmapi::tesla340_abi`.
 
+## Parent-validation rules
+
+`tools/extract_parent_rules.py` compiles the per-class parent-validation rules
+recovered from the class pre-handlers, constructors and internal handle-record
+type checks into `evidence/Tesla340ParentRules.json` (fixture SHA-256
+`63db11ab6e591ca905f6b8dc58df3e44fb1d957deeaf9c0b197c2f81d8febc79`):
+all 110 live classes are resolved (no unresolved rows).  Most rules are allowed
+external parent-class sets; event classes `0x5`/`0x78`/`0x79`/`0x7e` and
+`0xf1` record exact handle-record types, `0x83de` records the parent record's
+own parent-channel type, and root/device/unchecked constructors carry their
+unchecked status.  `tools/generate_tesla340_parents.py` renders this into
+`src/nvidia/src/rmapi/tesla340_parents.rs` exposed through
+`rmapi::tesla340_abi::find_parent_rule`.
+
 ## Status
 
 - `chip-tuples.json` and `provenance.json` are extracted fixtures for the
   `hardware::GT216_CHIPS` overlay; `rmapi::tesla340_abi` exposes the offline
-  control, allocation-parameter and class-descriptor metadata.
-- Parent validation is distributed across the pre-handlers and class
-  constructors (340 has no centralized allowed-parent table), and still has
-  to be recovered per class.  The Rust pre-GSP HAL, runtime R340 userspace
-  ABI profile and display path are not ported yet; GT216 is admitted
-  fail-closed alongside Kepler (diagnostic inventory only, named
-  `pci_target`, first open `-EOPNOTSUPP`).
+  control, allocation-parameter, class-descriptor and parent-rule metadata.
+- The Rust pre-GSP HAL, runtime R340 userspace ABI profile and display path
+  are not ported yet; GT216 is admitted fail-closed alongside Kepler
+  (diagnostic inventory only, named `pci_target`, first open `-EOPNOTSUPP`).

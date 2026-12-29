@@ -1,0 +1,1407 @@
+{
+ "source": {
+  "sha256": "3f96873b00a2252fbb6610eb3ecc315ccc5b685a2fc7dd61a24a43ccac34b12e",
+  "size": 14248040
+ },
+ "class_metadata_json_sha256": "144b4a51f7a3a13fa5d6c477cb14fcda941baffcf9c1c50da1c1ad0f7eaf12c8",
+ "parent_sets": {
+  "empty": [],
+  "subdevice": [
+   8320,
+   8321,
+   8322,
+   8323
+  ],
+  "device-or-subdevice": [
+   128,
+   129,
+   130,
+   131,
+   132,
+   133,
+   134,
+   135,
+   255,
+   8320,
+   8321,
+   8322,
+   8323
+  ],
+  "device-or-subdevice-or-channel-group": [
+   128,
+   129,
+   130,
+   131,
+   132,
+   133,
+   134,
+   135,
+   255,
+   8320,
+   8321,
+   8322,
+   8323,
+   41068
+  ],
+  "subdevice-or-channel-or-channel-group": [
+   8320,
+   8321,
+   8322,
+   8323,
+   16494,
+   17518,
+   20591,
+   33391,
+   34415,
+   36975,
+   41068,
+   41071,
+   41327
+  ],
+  "group-5070": [
+   20592,
+   33392,
+   33648,
+   34160,
+   34928,
+   36976,
+   37232,
+   37488,
+   38000
+  ]
+ },
+ "handle_record_types": {
+  "1": {
+   "meaning": "client/root",
+   "classes": [
+    0,
+    1,
+    65
+   ],
+   "registrar": "_nv000038rm/_nv000349rm"
+  },
+  "2": {
+   "meaning": "device",
+   "classes": [
+    128,
+    129,
+    130,
+    131,
+    132,
+    133,
+    134,
+    135,
+    255
+   ],
+   "registrar": "_nv000042rm/_nv000349rm"
+  },
+  "9": {
+   "meaning": "subdevice GPU handle",
+   "classes": [
+    8320,
+    8321,
+    8322,
+    8323
+   ],
+   "registrar": "_nv000077rm/_nv000349rm"
+  },
+  "0xa": {
+   "meaning": "channel",
+   "classes": [
+    16494,
+    17518,
+    20591,
+    33391,
+    34415,
+    36975,
+    41071,
+    41327
+   ],
+   "registrar": "_nv000043rm/_nv000349rm"
+  },
+  "0x20": {
+   "meaning": "channel group",
+   "classes": [
+    41068
+   ],
+   "registrar": "_nv000036rm/_nv000349rm"
+  },
+  "0x24": {
+   "meaning": "engine object",
+   "classes": [
+    20704,
+    20706,
+    37088,
+    37089,
+    37090,
+    37091,
+    37094,
+    37095,
+    41184,
+    41185
+   ],
+   "registrar": "_nv000080rm/_nv000349rm"
+  },
+  "0xe": {
+   "meaning": "0x5070 family",
+   "classes": [
+    20592,
+    33392,
+    33648,
+    34160,
+    34928,
+    36976,
+    37232,
+    37488,
+    38000
+   ],
+   "registrar": "_nv000056rm/_nv000057rm"
+  }
+ },
+ "classes": [
+  {
+   "class_id": 0,
+   "rule": "root",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "root class rewrite in _nv000789rm; root constructor 0x4ff9d0 allocates a client via _nv000038rm with no parent validation"
+   ]
+  },
+  {
+   "class_id": 1,
+   "rule": "root",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "root class rewrite in _nv000789rm; root constructor 0x4ff9d0 allocates a client via _nv000038rm with no parent validation"
+   ]
+  },
+  {
+   "class_id": 5,
+   "rule": "parent-handle-types",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [
+    8,
+    9,
+    15,
+    20,
+    30
+   ],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x5031f0 calls _nv000363rm; its jump table accepts parent handle record types 8, 9, 0xf, 0x14 and 0x1e and derives the GPU context from that parent"
+   ]
+  },
+  {
+   "class_id": 65,
+   "rule": "root",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "root class rewrite in _nv000789rm; root constructor 0x4ff9d0 allocates a client via _nv000038rm with no parent validation"
+   ]
+  },
+  {
+   "class_id": 115,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503a70 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 120,
+   "rule": "parent-handle-types",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [
+    8,
+    9,
+    15,
+    20,
+    30
+   ],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x5031f0 calls _nv000363rm; its jump table accepts parent handle record types 8, 9, 0xf, 0x14 and 0x1e and derives the GPU context from that parent"
+   ]
+  },
+  {
+   "class_id": 121,
+   "rule": "parent-handle-types",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [
+    8,
+    9,
+    15,
+    20,
+    30
+   ],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x5031f0 calls _nv000363rm; its jump table accepts parent handle record types 8, 9, 0xf, 0x14 and 0x1e and derives the GPU context from that parent"
+   ]
+  },
+  {
+   "class_id": 126,
+   "rule": "parent-handle-types",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [
+    8,
+    9,
+    15,
+    20,
+    30
+   ],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x5031f0 calls _nv000363rm; its jump table accepts parent handle record types 8, 9, 0xf, 0x14 and 0x1e and derives the GPU context from that parent"
+   ]
+  },
+  {
+   "class_id": 128,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 129,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 130,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 131,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 132,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 133,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 134,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 135,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 219,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 241,
+   "rule": "parent-handle-types",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [
+    12
+   ],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x501740 calls _nv000191rm(hRoot, request hParent), which requires parent handle record type 0xc, then resolves record+4 via _nv000362rm"
+   ]
+  },
+  {
+   "class_id": 255,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "device constructor 0x4ffc30 calls _nv000042rm with hRoot/hObjectNew and does not validate the request parent class"
+   ]
+  },
+  {
+   "class_id": 8320,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "subdevice ctor 0x4fff60 calls _nv000362rm(_hRoot_, hParent) and _nv000077rm uses _nv000234rm"
+   ]
+  },
+  {
+   "class_id": 8321,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "subdevice ctor 0x4fff60 calls _nv000362rm(_hRoot_, hParent) and _nv000077rm uses _nv000234rm"
+   ]
+  },
+  {
+   "class_id": 8322,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "subdevice ctor 0x4fff60 calls _nv000362rm(_hRoot_, hParent) and _nv000077rm uses _nv000234rm"
+   ]
+  },
+  {
+   "class_id": 8323,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "subdevice ctor 0x4fff60 calls _nv000362rm(_hRoot_, hParent) and _nv000077rm uses _nv000234rm"
+   ]
+  },
+  {
+   "class_id": 8330,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 8335,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 12414,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x501390 calls _nv000362rm(hRoot, request hParent)"
+   ]
+  },
+  {
+   "class_id": 12529,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x4ffa50 calls _nv000062rm(hRoot, hObjectNew, params[0]) and never reads request hParent"
+   ]
+  },
+  {
+   "class_id": 12530,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x4ffbd0 calls _nv000067rm(hRoot, hObjectNew, params[0]) and never reads request hParent"
+   ]
+  },
+  {
+   "class_id": 16428,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 16494,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 16586,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x4ffa00 calls _nv000084rm(hRoot, hObjectNew, params[0]) and never reads request hParent"
+   ]
+  },
+  {
+   "class_id": 17518,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 20539,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x4ffab0 checks params[0]/params[4] as subdevices then calls _nv000072rm(hRoot, hObjectNew, sub1, sub2); request hParent is unused"
+   ]
+  },
+  {
+   "class_id": 20540,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 20591,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 20592,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 20601,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class 0x5079 constructor 0x502bc0 calls _nv000244rm(hRoot, request hParent), requiring handle record type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20602,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20603,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20604,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20605,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20606,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 20704,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 20706,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 33391,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 33392,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 33402,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33403,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33404,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33405,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33406,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33648,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 33660,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33661,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33662,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 33758,
+   "rule": "parent-record-parent-channel",
+   "parent_set": "empty",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [
+    10
+   ],
+   "evidence": [
+    "constructor 0x502e60 resolves request hParent, reads its record+4 parent handle and calls _nv000232rm, which requires that handle's record to be type 0xa (channel)"
+   ]
+  },
+  {
+   "class_id": 33779,
+   "rule": "unchecked",
+   "parent_set": "empty",
+   "any_parent": true,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x4ffb70 calls _nv000064rm(hRoot, hObjectNew, params[0]) and never reads request hParent"
+   ]
+  },
+  {
+   "class_id": 33868,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502cf0 calls _nv000362rm(hRoot, request hParent)"
+   ]
+  },
+  {
+   "class_id": 34160,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 34170,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 34171,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 34172,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 34173,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 34174,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 34230,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 34415,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 34928,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 34941,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 36967,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503f70 calls _nv000362rm/_nv000234rm on request hParent"
+   ]
+  },
+  {
+   "class_id": 36968,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x501390 calls _nv000362rm(hRoot, request hParent)"
+   ]
+  },
+  {
+   "class_id": 36974,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 36975,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 36976,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 36986,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 36987,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 36988,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 36989,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 36990,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37014,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37068,
+   "rule": "subdevice-or-channel-or-channel-group",
+   "parent_set": "subdevice-or-channel-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502fb0 calls _nv000076rm, which accepts parent handle record type 9 (subdevice), 0xa (channel) or 0x20 (channel group)"
+   ]
+  },
+  {
+   "class_id": 37085,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37088,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37089,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37090,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37091,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37094,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37095,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37100,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503bf0 calls _nv000362rm(hRoot, request hParent)"
+   ]
+  },
+  {
+   "class_id": 37105,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x5040f0 calls _nv000362rm/_nv000234rm on request hParent"
+   ]
+  },
+  {
+   "class_id": 37232,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 37233,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37242,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37243,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502b80 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37244,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37245,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37246,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37488,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 37489,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 37500,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 37501,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 38000,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503770 calls _nv000362rm(hRoot, request hParent), requiring a device/subdevice table entry"
+   ]
+  },
+  {
+   "class_id": 38001,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor checks request hParent via _nv000286rm/_nv000367rm, requiring handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 38013,
+   "rule": "group-5070",
+   "parent_set": "group-5070",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x502ba0 forwards request hParent to _nv001311rm, which calls _nv000244rm(hRoot, hParent), requiring type 0xe (0x5070 family)"
+   ]
+  },
+  {
+   "class_id": 41068,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503ce0 calls _nv000362rm and _nv000036rm -> _nv000234rm on request hParent"
+   ]
+  },
+  {
+   "class_id": 41071,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 41088,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x504410 calls _nv000362rm on request hParent"
+   ]
+  },
+  {
+   "class_id": 41184,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 41185,
+   "rule": "subdevice",
+   "parent_set": "subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff8b0 calls _nv000286rm(hRoot, hParent), requiring parent handle record type 9 (subdevice)"
+   ]
+  },
+  {
+   "class_id": 41327,
+   "rule": "device-or-subdevice-or-channel-group",
+   "parent_set": "device-or-subdevice-or-channel-group",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "class pre-handler 0x4ff7e0 normalizes a type-0x20 parent (class 0xa06c) via _nv000216rm, then _nv000362rm requires a device/subdevice table entry or _nv000367rm requires type-9 subdevice"
+   ]
+  },
+  {
+   "class_id": 45161,
+   "rule": "device-or-subdevice",
+   "parent_set": "device-or-subdevice",
+   "any_parent": false,
+   "parent_handle_types": [],
+   "parent_record_parent_types": [],
+   "evidence": [
+    "constructor 0x503c30 calls _nv000362rm/_nv000367rm(hRoot, request hParent)"
+   ]
+  }
+ ],
+ "unresolved_classes": [],
+ "counts": {
+  "total": 110,
+  "resolved": 110,
+  "unresolved": 0
+ }
+}

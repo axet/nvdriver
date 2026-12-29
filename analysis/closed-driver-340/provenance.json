@@ -34,7 +34,8 @@
   "REA procedure_assembly/procedure_pseudo_code _nv015090rm, _nv015092rm and lookup at 0x519d60: exported tables are 16-byte {id, flags_size, handler} records terminated by zero handler with flags_size 0xffff",
   "analysis/closed-driver-340/tools/decode_rmapi_tables.py recovered 49 .text-referenced method tables (997 exported methods, 992 distinct ids)",
   "analysis/closed-driver-340/tools/extract_resource_metadata.py executes _nv008349rm and _nv015694rm under Unicorn for class IDs 0..0xffff; 252 classes are accepted with parameter size/required flag and alloc flags",
-  "analysis/closed-driver-340/tools/extract_class_metadata.py decodes the 133-row 64-byte .rodata+0x17c3c0 class table (count 0x85 at +0x17e500): 110 live rows with equal external/internal class IDs, pre/alloc/post/free .text handlers and two raw flag words; 23 empty rows and three fallback descriptors"
+  "analysis/closed-driver-340/tools/extract_class_metadata.py decodes the 133-row 64-byte .rodata+0x17c3c0 class table (count 0x85 at +0x17e500): 110 live rows with equal external/internal class IDs, pre/alloc/post/free .text handlers and two raw flag words; 23 empty rows and three fallback descriptors",
+  "analysis/closed-driver-340/tools/extract_parent_rules.py compiles constructor/pre-handler parent checks and internal handle-record type constraints for all 110 live classes into Tesla340ParentRules.json (root/device/subdevice/device-or-subdevice/group-5070 class sets, handle-type sets for events and 0xf1, parent-record-parent-channel for 0x83de, unchecked constructors)"
  ],
  "rm_control_catalogue": {
   "json": "analysis/closed-driver-340/evidence/Tesla340RmControlCatalogue.json",
@@ -88,6 +89,24 @@
    "free_handler",
    "flags",
    "teardown_flags"
+  ]
+ },
+ "parent_rules": {
+  "json": "analysis/closed-driver-340/evidence/Tesla340ParentRules.json",
+  "json_sha256": "63db11ab6e591ca905f6b8dc58df3e44fb1d957deeaf9c0b197c2f81d8febc79",
+  "counts": {
+   "total": 110,
+   "resolved": 110,
+   "unresolved": 0
+  },
+  "fields": [
+   "class_id",
+   "rule",
+   "parent_set",
+   "any_parent",
+   "parent_handle_types",
+   "parent_record_parent_types",
+   "evidence"
   ]
  }
 }

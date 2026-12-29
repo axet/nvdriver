@@ -61,6 +61,7 @@ pub mod status;
 pub mod system;
 pub mod tesla340_abi;
 mod tesla340_classes;
+mod tesla340_parents;
 mod tesla340_resources;
 mod tesla340_tables;
 pub mod util_log;
