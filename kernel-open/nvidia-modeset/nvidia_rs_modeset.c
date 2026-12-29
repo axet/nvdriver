@@ -574,7 +574,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_GT214_INST_SIZE              0x00010000U
 #define NV_GT214_INST_ALIGN             0x00010000U
 #define NV_GT214_VRAM_CHUNK             0x00010000U
-#define NV_GT214_VRAM_RESERVE           0x00100000U
+/* VBIOS + the active EFIFB console framebuffer (efifb at VRAM 0x30000, 8400 KiB
+ * on this 1680x1050 panel) occupy the low VRAM; keep local allocations above them. */
+#define NV_GT214_VRAM_RESERVE           0x01000000U
 #define NV_GT214_VRAM_BITS              (NV_GT214_VRAM_CHUNK * 64U * 64U) /* 256 MiB */
 #define NV_GT214_VRAM_MAX_CHUNKS        4096U
 #define NV_GT214_VRAM_BITMAP_WORDS      64U
@@ -610,6 +612,14 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_GT214_DAC_CAPS_SRC(i)        (0x0001a000U + (i) * 0x800U)
 #define NV_GT214_PIOR_CAPS_SRC(i)       (0x0001e000U + (i) * 0x800U)
 #define NV_GT214_STEAL_HANDSHAKE        0x000194e8U /* 0x6194e8 */
+/* NV50_PUNK_BAR1_CTXDMA: clear so BAR1 accesses map linearly to VRAM as the local
+ * GT214 VRAM allocator and instance block assume.  Nouveau's nv50_bar_bar1_fini left
+ * it zero on the warm reload path; the VBIOS owner can leave it enabled on cold boot. */
+#define NV_GT214_PBUS_BAR1_CTXDMA       0x00001708U /* 0x001708 */
+#define NV_GT214_BAR1_CTXDMA_VALID      0x80000000U
+#define NV_GT214_BAR_FLUSH              0x00070000U /* g84_bar_flush */
+#define NV_GT214_BAR_REMAP              0x00001900U /* nv50_bar_init clears 0x1900..0x191c */
+#define NV_GT214_BAR_REMAP_COUNT        8U
 #define NV_GT214_HEAD_RGCLK(h)          (0x00014200U + (h) * 0x800U)
 #define NV_GT214_VPLL(h)                (0x00014100U + (h) * 0x800U)
 #define NV_GT214_SOR_CAPS(i)            (0x0001c000U + (i) * 0x800U)
@@ -6214,7 +6224,8 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 
 static int kms_gt214_init(struct nv_rs_kms_device *dev)
 {
-	u32 i, v, tries;
+	void __iomem *pbus;
+	u32 i, v, tries, bar1_ctrl, bar1_remap;
 	u64 inst_off = 0, vram_limit;
 	int rc;
 
@@ -6231,6 +6242,44 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 			(unsigned long long)dev->caps.bar1_size);
 		return -EOPNOTSUPP;
 	}
+	/* The local GT214 path addresses VRAM through the raw BAR1 aperture and
+	 * programs display/video offsets as VRAM offsets, so BAR1 must be in its
+	 * direct linear mode.  A VBIOS-owned BAR1 context DMA or page table routes
+	 * host BAR1 accesses through VM and then CPU writes to the display instance
+	 * do not land at the VRAM offsets the display channels read. */
+	pbus = ioremap(dev->caps.bar0_phys, 0x100000);
+	if (!pbus) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	bar1_ctrl = readl(pbus + NV_GT214_PBUS_BAR1_CTXDMA);
+	if (bar1_ctrl & NV_GT214_BAR1_CTXDMA_VALID) {
+		writel(0U, pbus + NV_GT214_PBUS_BAR1_CTXDMA);
+		writel(1U, pbus + NV_GT214_BAR_FLUSH);
+		for (tries = 0; tries < 2000U; tries++) {
+			if (!(readl(pbus + NV_GT214_BAR_FLUSH) & 2U))
+				break;
+			usleep_range(500, 1000);
+		}
+		if (tries == 2000U) {
+			iounmap(pbus);
+			rc = -EBUSY;
+			goto fail;
+		}
+		pr_info("nvidia_rs_modeset: GT214 BAR1 VM disabled (bar1_ctrl=0x%08x flush=%08x)\n",
+			bar1_ctrl, readl(pbus + NV_GT214_BAR_FLUSH));
+	}
+	/* VBIOS can leave PBUS BAR1 remap windows active; nv50_bar_init clears
+	 * them so BAR1 offsets are direct VRAM offsets for the display instance
+	 * and local framebuffer allocations. */
+	bar1_remap = readl(pbus + NV_GT214_BAR_REMAP);
+	for (i = 0; i < NV_GT214_BAR_REMAP_COUNT; i++)
+		writel(0U, pbus + NV_GT214_BAR_REMAP + i * 4U);
+	if (bar1_remap)
+		pr_info("nvidia_rs_modeset: GT214 BAR1 remap cleared (0x1900=0x%08x)\n",
+			bar1_remap);
+	iounmap(pbus);
+
 	dev->gt_bar1_phys = dev->caps.bar1_phys;
 	dev->gt_bar1_size = min_t(u64, dev->caps.bar1_size,
 				  (u64)NV_GT214_VRAM_BITS);
