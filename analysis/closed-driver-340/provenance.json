@@ -32,7 +32,8 @@
   "REA procedure_pseudo_code rm_is_legacy_arch and rm_is_legacy_device bound the legacy product/chip tables",
   "gpio/sysfs resource0 read-only mmap on mbp62: boot0=0x0a5480a2, boot42=0x0a5a2309",
   "REA procedure_assembly/procedure_pseudo_code _nv015090rm, _nv015092rm and lookup at 0x519d60: exported tables are 16-byte {id, flags_size, handler} records terminated by zero handler with flags_size 0xffff",
-  "analysis/closed-driver-340/tools/decode_rmapi_tables.py recovered 49 .text-referenced method tables (997 exported methods, 992 distinct ids)"
+  "analysis/closed-driver-340/tools/decode_rmapi_tables.py recovered 49 .text-referenced method tables (997 exported methods, 992 distinct ids)",
+  "analysis/closed-driver-340/tools/extract_resource_metadata.py executes _nv008349rm and _nv015694rm under Unicorn for class IDs 0..0xffff; 252 classes are accepted with parameter size/required flag and alloc flags"
  ],
  "rm_control_catalogue": {
   "json": "analysis/closed-driver-340/evidence/Tesla340RmControlCatalogue.json",
@@ -50,5 +51,20 @@
    "method_record": "id u32 +0, flags_size u32 +4, handler u64 +8",
    "flags_size": "parameter_size low16, flags high16"
   }
+ },
+ "resource_parameters": {
+  "json": "analysis/closed-driver-340/evidence/Tesla340ResourceParameters.json",
+  "json_sha256": "e765dab3e5afbcfc50c8ff51aedfb894e7474cb6f28fe67a11c69b9e0e110c9d",
+  "count": 252,
+  "emulated_functions": [
+   "_nv008349rm",
+   "_nv015694rm"
+  ],
+  "fields": [
+   "class_id",
+   "allocation_parameter_size",
+   "required",
+   "alloc_flags"
+  ]
  }
 }

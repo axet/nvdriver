@@ -61,12 +61,23 @@ the same `nv-kernel.o`:
   generated from the JSON and exposed offline through
   `rmapi::tesla340_abi`.
 
+## Allocation-parameter metadata
+
+`tools/extract_resource_metadata.py` emulates the two pure 340 switches
+`_nv008349rm` and `_nv015694rm` under Unicorn for every 16-bit class ID:
+`_nv008349rm` returns the allocation-parameter size and whether a null
+`pAllocParms` is allowed, while `_nv015694rm` ORs the class allocation flag
+word into request `+0x14` and rejects a missing required pointer with `0x0d`.
+252 classes are accepted; `evidence/Tesla340ResourceParameters.json` is the
+committed fixture and `src/nvidia/src/rmapi/tesla340_resources.rs` exposes it
+offline through `rmapi::tesla340_abi`.
+
 ## Status
 
 - `chip-tuples.json` and `provenance.json` are extracted fixtures for the
   `hardware::GT216_CHIPS` overlay; `rmapi::tesla340_abi` exposes the offline
-  control metadata.
-- The Rust pre-GSP HAL, runtime R340 userspace ABI profile, allocation
-  resource metadata and display path are not ported yet; GT216 is admitted
+  control and allocation-parameter metadata.
+- The Rust pre-GSP HAL, runtime R340 userspace ABI profile, full parent/
+  resource descriptors and display path are not ported yet; GT216 is admitted
   fail-closed alongside Kepler (diagnostic inventory only, named
   `pci_target`, first open `-EOPNOTSUPP`).

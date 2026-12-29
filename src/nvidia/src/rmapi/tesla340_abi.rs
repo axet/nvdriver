@@ -23,6 +23,9 @@
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
+pub use super::tesla340_resources::{
+    Tesla340ResourceParameter, RESOURCE_JSON_SHA256, RESOURCE_PARAMETERS,
+};
 pub use super::tesla340_tables::{
     Tesla340Class, Tesla340ControlMethod, Tesla340MethodTable, CLASSES, INPUT_JSON_SHA256, METHODS,
     SOURCE_KO_SHA256, SOURCE_KO_SIZE, TABLES,
@@ -71,6 +74,32 @@ pub fn find_method_for_class(class_id: u16, cmd: u32) -> Option<&'static Tesla34
 /// class ownership matters.
 pub fn find_method(cmd: u32) -> Option<&'static Tesla340ControlMethod> {
     METHODS.iter().find(|method| method.id == cmd)
+}
+
+/// Find an allocatable 340 class's allocation-parameter metadata.
+pub fn find_resource_parameter(class_id: u16) -> Option<&'static Tesla340ResourceParameter> {
+    let index = RESOURCE_PARAMETERS
+        .binary_search_by(|row| row.class_id.cmp(&class_id))
+        .ok()?;
+    RESOURCE_PARAMETERS.get(index)
+}
+
+/// Resolve the 340 allocation parameter-size gate for `class_id`.
+///
+/// A null `pAllocParms` is refused with `INVALID_ARGUMENT` when the class
+/// requires it; otherwise null maps to size 0 and a non-null pointer maps to
+/// the class's fixed allocation parameter size.
+pub const fn allocation_parameter_size(
+    parameter: &Tesla340ResourceParameter,
+    pointer_nonnull: bool,
+) -> Option<u32> {
+    if parameter.required && !pointer_nonnull {
+        None
+    } else if pointer_nonnull {
+        Some(parameter.allocation_parameter_size as u32)
+    } else {
+        Some(0)
+    }
 }
 
 /// Whether a request length satisfies a method's parameter-size gate.
@@ -210,6 +239,56 @@ mod tests {
         let fixed = find_method_for_class(0x80, 0x0080_1806).unwrap();
         assert!(!parameter_size_matches(fixed, 0));
         assert!(parameter_size_matches(fixed, 0xb0));
+    }
+
+    #[test]
+    fn resource_parameter_gates_match_the_emulated_340_switches() {
+        assert_eq!(
+            RESOURCE_JSON_SHA256,
+            "e765dab3e5afbcfc50c8ff51aedfb894e7474cb6f28fe67a11c69b9e0e110c9d"
+        );
+        assert_eq!(RESOURCE_PARAMETERS.len(), 252);
+        for pair in RESOURCE_PARAMETERS.windows(2) {
+            assert!(pair[0].class_id < pair[1].class_id);
+        }
+        let root = find_resource_parameter(0x41).expect("root class");
+        assert_eq!(
+            (
+                root.allocation_parameter_size,
+                root.required,
+                root.alloc_flags
+            ),
+            (4, true, 0x20)
+        );
+        assert_eq!(allocation_parameter_size(root, true), Some(4));
+        assert_eq!(allocation_parameter_size(root, false), None);
+        let device = find_resource_parameter(0x80).expect("device class");
+        assert_eq!(
+            (
+                device.allocation_parameter_size,
+                device.required,
+                device.alloc_flags
+            ),
+            (40, false, 4)
+        );
+        assert_eq!(allocation_parameter_size(device, true), Some(40));
+        assert_eq!(allocation_parameter_size(device, false), Some(0));
+        let subdevice = find_resource_parameter(0x2080).expect("subdevice class");
+        assert_eq!(
+            (subdevice.allocation_parameter_size, subdevice.required),
+            (4, false)
+        );
+        let display = find_resource_parameter(0x73).expect("display class");
+        assert_eq!(
+            (display.allocation_parameter_size, display.alloc_flags),
+            (0, 0)
+        );
+        let cumem = find_resource_parameter(0x90c0).expect("Kepler compute class");
+        assert_eq!(
+            (cumem.allocation_parameter_size, cumem.required),
+            (16, false)
+        );
+        assert!(find_resource_parameter(0xffff).is_none());
     }
 
     #[test]
