@@ -15118,6 +15118,28 @@ static struct nv_rs_rmapi_gpu_node *nv_rs_rmapi_live_gpu_node_locked(u32 gpu_id)
     return NULL;
 }
 
+/* Toggle PCI bus mastering for a GPU through its owner lease, so the removed/suspend-revoked guards and
+ * p->access serialization apply.  The modeset module holds a gpu_id, not a lease; pre-GSP display
+ * bring-up asks the main module to perform the operation. */
+int nv_rs_rmapi_gpu_bus_master(u32 gpu_id, bool enable)
+{
+    struct nv_rs_rmapi_gpu_node *node;
+    struct nv_rs_pci *pci = NULL;
+    unsigned long flags;
+    int error;
+
+    spin_lock_irqsave(&nv_rs_rmapi_gpu_dev_lock, flags);
+    node = nv_rs_rmapi_live_gpu_node_locked(gpu_id);
+    if (node && node->boot0 != 0 && node->owner)
+        pci = nv_rs_gpu_owner_pci_get(node->owner);
+    spin_unlock_irqrestore(&nv_rs_rmapi_gpu_dev_lock, flags);
+    if (!pci)
+        return -ENODEV;
+    error = nv_rs_pci_bus_master(pci, enable);
+    nv_rs_pci_put(pci);
+    return error;
+}
+
 void nv_rs_rmapi_update_power_telemetry(u32 gpu_id, u8 idle_mode, u64 transitions,
                                         u64 idle_secs, u32 power_cap_mw)
 {

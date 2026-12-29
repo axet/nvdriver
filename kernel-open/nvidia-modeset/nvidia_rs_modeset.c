@@ -66,6 +66,7 @@ extern void nv_rs_modeset_op(void *sp, void *ops_cmd);
 extern int nv_rs_modeset_set_callbacks(const void *cb);
 extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
 					       u32 rg_line_num,
@@ -564,6 +565,110 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NVDISP_PB_PUT_LIMIT            0x00000fd0U
 #define NVDISP_PB_JUMP_0               0x20000000U
 
+/* Tesla 2.0 GT214/GT216 pre-GSP display (class 0x8570, core 0x857d, base
+ * 0x857c).  BAR0 offsets are relative to the 0x600000 display block and method
+ * offsets are the NV50/NV827D/NV827C numbers, not the later NVDISP C*7D ones. */
+#define NV_GT214_DISP_CLASS             0x00008570U
+#define NV_GT214_BAR_BASE               0x00600000U
+#define NV_GT214_BAR_SIZE               0x00050000U
+#define NV_GT214_INST_SIZE              0x00010000U
+#define NV_GT214_INST_ALIGN             0x00010000U
+#define NV_GT214_VRAM_CHUNK             0x00010000U
+#define NV_GT214_VRAM_RESERVE           0x00100000U
+#define NV_GT214_VRAM_BITS              (NV_GT214_VRAM_CHUNK * 64U * 64U) /* 256 MiB */
+#define NV_GT214_VRAM_MAX_CHUNKS        4096U
+#define NV_GT214_VRAM_BITMAP_WORDS      64U
+#define NV_GT214_HANDLE_VRAM            0xf0000001U
+#define NV_GT214_HANDLE_FB_LINEAR       0xfb000000U
+#define NV_GT214_CTX_CORE               0x00001000U
+#define NV_GT214_CTX_BASE               0x00001020U
+#define NV_GT214_CTX_FB                 0x00001040U
+#define NV_GT214_CH_CORE                0U
+#define NV_GT214_CH_BASE                1U
+#define NV_GT214_SOR0                   0U
+#define NV_GT214_HEAD0                  0U
+
+#define NV_GT214_DISP_INST              0x00010010U /* 0x610010 */
+#define NV_GT214_INTR0                  0x00010020U /* 0x610020 */
+#define NV_GT214_INTR1                  0x00010024U /* 0x610024 */
+#define NV_GT214_INTR_EN                0x00010028U /* 0x610028 */
+#define NV_GT214_INTR_MASK              0x0001002cU /* 0x61002c */
+#define NV_GT214_SUPER                  0x00010030U /* 0x610030 */
+#define NV_GT214_ERR_STAT(ch)           (0x00010080U + (ch) * 8U)
+#define NV_GT214_ERR_DATA(ch)           (0x00010084U + (ch) * 8U)
+#define NV_GT214_CAPS_DST               0x00010184U /* 0x610184 */
+#define NV_GT214_CRTC_CAPS_DST(h)       (0x00010190U + (h) * 0x10U)
+#define NV_GT214_DAC_CAPS_DST(i)        (0x000101d0U + (i) * 4U)
+#define NV_GT214_SOR_CAPS_DST(i)        (0x000101e0U + (i) * 4U)
+#define NV_GT214_PIOR_CAPS_DST(i)       (0x000101f0U + (i) * 4U)
+#define NV_GT214_CH_CTRL(ctrl)          (0x00010200U + (ctrl) * 0x10U)
+#define NV_GT214_CH_USER(user)          (0x00040000U + (user) * 0x1000U)
+#define NV_GT214_CAPS_SRC               0x00014004U /* 0x614004 */
+#define NV_GT214_CRTC_CAPS_SRC(h)       (0x00016100U + (h) * 0x800U)
+#define NV_GT214_DAC_CAPS_SRC(i)        (0x0001a000U + (i) * 0x800U)
+#define NV_GT214_PIOR_CAPS_SRC(i)       (0x0001e000U + (i) * 0x800U)
+#define NV_GT214_STEAL_HANDSHAKE        0x000194e8U /* 0x6194e8 */
+#define NV_GT214_HEAD_RGCLK(h)          (0x00014200U + (h) * 0x800U)
+#define NV_GT214_VPLL(h)                (0x00014100U + (h) * 0x800U)
+#define NV_GT214_SOR_CAPS(i)            (0x0001c000U + (i) * 0x800U)
+#define NV_GT214_SOR_POWER(i)           (0x0001c004U + (i) * 0x800U)
+#define NV_GT214_SOR_CFG0(i)            (0x0001c008U + (i) * 0x800U)
+#define NV_GT214_SOR_SEQ(i)             (0x0001c030U + (i) * 0x800U)
+#define NV_GT214_SOR_CLOCK(i)           (0x00014300U + (i) * 0x800U)
+
+/* Core channel (0x857d) methods. */
+#define NV_GT214_CORE_UPDATE            0x0080U
+#define NV_GT214_CORE_NOTIFY_CTRL       0x0084U
+#define NV_GT214_CORE_NOTIFY_DMA        0x0088U
+#define NV_GT214_CORE_SOR_CTRL(sor)     (0x0600U + (sor) * 0x40U)
+#define NV_GT214_HEAD_PCLK(h)           (0x0804U + (h) * 0x400U)
+#define NV_GT214_HEAD_CONTROL(h)        (0x0808U + (h) * 0x400U)
+#define NV_GT214_HEAD_OVERSCAN(h)       (0x0810U + (h) * 0x400U)
+#define NV_GT214_HEAD_RASTER_SIZE(h)    (0x0814U + (h) * 0x400U)
+#define NV_GT214_HEAD_SYNC_END(h)       (0x0818U + (h) * 0x400U)
+#define NV_GT214_HEAD_BLANK_END(h)      (0x081cU + (h) * 0x400U)
+#define NV_GT214_HEAD_BLANK_START(h)    (0x0820U + (h) * 0x400U)
+#define NV_GT214_HEAD_VBLANK2(h)        (0x0824U + (h) * 0x400U)
+#define NV_GT214_HEAD_VBLANK_DMI(h)     (0x0828U + (h) * 0x400U)
+#define NV_GT214_HEAD_BASE_COLOR(h)     (0x082cU + (h) * 0x400U)
+#define NV_GT214_HEAD_LUT_LO(h)         (0x0840U + (h) * 0x400U)
+#define NV_GT214_HEAD_LUT_DMA(h)        (0x085cU + (h) * 0x400U)
+#define NV_GT214_HEAD_OFFSET(h, i)      (0x0860U + (h) * 0x400U + (i) * 4U)
+#define NV_GT214_HEAD_SIZE(h)           (0x0868U + (h) * 0x400U)
+#define NV_GT214_HEAD_STORAGE(h)        (0x086cU + (h) * 0x400U)
+#define NV_GT214_HEAD_PARAMS(h)         (0x0870U + (h) * 0x400U)
+#define NV_GT214_HEAD_CTX_DMA(h, i)     (0x0874U + (h) * 0x400U + (i) * 4U)
+#define NV_GT214_HEAD_CURSOR_CTRL(h)    (0x0880U + (h) * 0x400U)
+#define NV_GT214_HEAD_CURSOR_DMA(h)     (0x089cU + (h) * 0x400U)
+#define NV_GT214_HEAD_DITHER(h)         (0x08a0U + (h) * 0x400U)
+#define NV_GT214_HEAD_SCALER(h)         (0x08a4U + (h) * 0x400U)
+#define NV_GT214_HEAD_PROCAMP(h)        (0x08a8U + (h) * 0x400U)
+#define NV_GT214_HEAD_VP_POINT(h)       (0x08c0U + (h) * 0x400U)
+#define NV_GT214_HEAD_VP_SIZE_IN(h)     (0x08c8U + (h) * 0x400U)
+#define NV_GT214_HEAD_VP_SIZE_OUT(h)    (0x08d8U + (h) * 0x400U)
+#define NV_GT214_HEAD_VP_SIZE_OUT_MIN(h) (0x08dcU + (h) * 0x400U)
+#define NV_GT214_HEAD_BASE_BOUNDS(h)    (0x0900U + (h) * 0x400U)
+#define NV_GT214_HEAD_OVLY_BOUNDS(h)    (0x0904U + (h) * 0x400U)
+
+/* Base channel (0x857c) methods. */
+#define NV_GT214_BASE_UPDATE            0x0080U
+#define NV_GT214_BASE_PRESENT_CTRL      0x0084U
+#define NV_GT214_BASE_NOTIFY_CTRL       0x00a0U
+#define NV_GT214_BASE_NOTIFY_DMA        0x00a4U
+#define NV_GT214_BASE_CTX_DMA_ISO       0x00c0U
+#define NV_GT214_BASE_LUT_LO            0x00e0U
+#define NV_GT214_BASE_PROCESSING        0x0110U
+#define NV_GT214_BASE_CONVERSION        0x0114U
+#define NV_GT214_BASE_SURF_OFFSET0      0x0800U
+#define NV_GT214_BASE_SURF_OFFSET1      0x0804U
+#define NV_GT214_BASE_SURF_SIZE         0x0808U
+#define NV_GT214_BASE_SURF_STORAGE      0x080cU
+#define NV_GT214_BASE_SURF_PARAMS       0x0810U
+
+/* NV50 ctxdma (usernv50.c): VRAM, user-space part 256, pitch kind, RW. */
+#define NV_GT214_DMA_FLAGS0_VRAM        0x0019003dU
+#define NV_GT214_DMA_FLAGS5_PART256     0x00010000U
+
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
 #define NVDISP_CORE_UPDATE             0x0200U
 #define NVDISP_CORE_SET_INTERLOCK_FLAGS 0x0218U
@@ -824,12 +929,19 @@ static const u8 nv_rs_virtual_edid[128] = {
 #include "virtual_edid.inc"
 };
 
+/* MacBookPro6,2 GT216M internal LVDS panel (LP154WE3-TLB1), captured from the
+ * native 340/nouveau session.  The SOR0 LVDS link is dual-link 24 bpp. */
+static const u8 nv_rs_gt214_lvds_edid[128] = {
+#include "gt214_lvds_edid.inc"
+};
+
 struct nv_rs_kms_mem_entry {
 	struct list_head link;
 	struct nv_rs_kms_memory mem;
 	u64 export_token;
 	u32 fb_slot;
 	u8 scanout_vram_valid;
+	bool gt_vram_local;
 	u32 unconfirmed_ctxdma_handle;
 	struct sg_table *sysmem_dma_sgt;
 	struct device *sysmem_dma_dev;
@@ -1081,7 +1193,38 @@ struct nv_rs_kms_device {
 	 * nv_rs_kms_lock -> nv_rs_dp_sink_lock. Training can hold it for over a second, so no IRQ thread takes it.
 	 * stock divergence SD-44: stock holds one nvkms_lock for all outputs. */
 	struct mutex dp_aux_lock[32];
+	/* GT214/GT216 pre-GSP display state (Tesla 2.0, 340.108 layout). */
+	struct mutex gt_vram_lock;
+	unsigned long gt_vram_bitmap[NV_GT214_VRAM_BITMAP_WORDS];
+	bool gt_vram_ready;
+	bool gt_ready;
+	bool gt_bus_master_on;
+	bool gt_core_up;
+	bool gt_base_up;
+	u64 gt_bar1_phys;
+	u64 gt_bar1_size;
+	u64 gt_inst_vram;
+	void __iomem *gt_bar;
+	void __iomem *gt_inst;
+	struct nv_rs_modeset_dma_buf gt_core_pb;
+	struct nv_rs_modeset_dma_buf gt_base_pb;
+	u32 gt_core_put;
+	u32 gt_base_put;
+	u32 gt_clock_khz;
+	u32 gt_commit_clock_khz;
+	u32 gt_log_count;
 };
+
+static int kms_gt214_init(struct nv_rs_kms_device *dev);
+static void kms_gt214_fini(struct nv_rs_kms_device *dev);
+static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
+				 const struct nv_rs_kms_head_commit *commit);
+static int kms_gt214_vram_alloc_range(struct nv_rs_kms_device *dev, u64 size,
+				      u64 align, u64 *out_offset);
+static void kms_gt214_vram_free(struct nv_rs_kms_device *dev, u64 offset, u64 size);
+static struct nv_rs_kms_memory *kms_gt214_alloc_memory(struct nv_rs_kms_device *dev,
+						       struct nv_rs_kms_mem_entry *entry,
+						       u64 size, u8 block_linear);
 
 static DEFINE_MUTEX(nv_rs_kms_open_lock);
 static DEFINE_MUTEX(nv_rs_kms_lock);
@@ -3133,6 +3276,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	ida_init(&dev->fb_slot_ida);
 	mutex_init(&dev->scanout_bind_lock);
 	mutex_init(&dev->commit_lock);
+	mutex_init(&dev->gt_vram_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_init(&dev->dp_aux_lock[i]);
 	INIT_WORK(&dev->hotplug_work, kms_hotplug_work_fn);
@@ -3163,6 +3307,8 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
 		if (rc == 0) {
+			if (dev->caps.disp_class == NV_GT214_DISP_CLASS)
+				dev->num_heads = 1;
 			/* The display session programs the core channel and aligns the
 			 * window PUT against the inherited GET, so the user area has to be
 			 * mapped before it runs.  A display device whose mapping did not
@@ -3182,6 +3328,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				ida_destroy(&dev->fb_slot_ida);
 				mutex_destroy(&dev->scanout_bind_lock);
 				mutex_destroy(&dev->commit_lock);
+				mutex_destroy(&dev->gt_vram_lock);
 				for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 					mutex_destroy(&dev->dp_aux_lock[i]);
 				kfree(dev->session_retention);
@@ -3198,7 +3345,16 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 				 * so the numeric handle the parked entry names cannot belong
 				 * to a live client of ours. */
 				nv_rs_modeset_dma_reclaim(gpu_id);
-				kms_init_rm_display_session(dev);
+				if (dev->caps.disp_class == NV_GT214_DISP_CLASS) {
+					rc = kms_gt214_init(dev);
+					if (rc != 0) {
+						kms_put_device_locked(dev);
+						mutex_unlock(&nv_rs_kms_open_lock);
+						return rc;
+					}
+				} else {
+					kms_init_rm_display_session(dev);
+				}
 			} else {
 				/* The device is published without a display session, so a
 				 * failed RM open costs no DRM node. It holds no power
@@ -3511,6 +3667,8 @@ static void kms_free_memory_entry(struct nv_rs_kms_device *dev,
 			entry->mem.bar1_cookie = 0;
 			entry->mem.bar1_phys = 0;
 		}
+		if (entry->gt_vram_local && dev)
+			kms_gt214_vram_free(dev, entry->mem.vram_offset, entry->mem.size);
 		if (!kms_release_entry_rm_handles(dev, entry, true) &&
 		    dev && entry->mem.vram_token) {
 			kms_retain_mem_entry(dev, entry);
@@ -3609,6 +3767,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
+	kms_gt214_fini(dev);
 
 	mutex_lock(&nv_rs_kms_lock);
 	list_for_each_entry_safe(entry, tmp, &dev->mem_list, link) {
@@ -3973,6 +4132,7 @@ static void kms_put_device_locked(struct nv_rs_kms_device *dev)
 	ida_destroy(&dev->fb_slot_ida);
 	mutex_destroy(&dev->scanout_bind_lock);
 	mutex_destroy(&dev->commit_lock);
+	mutex_destroy(&dev->gt_vram_lock);
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_destroy(&dev->dp_aux_lock[i]);
 	kfree(dev);
@@ -4077,6 +4237,31 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 
 	if (!dev || !out_conns || !out_count || max_conns == 0)
 		return -EINVAL;
+
+	if (dev->caps.disp_class == NV_GT214_DISP_CLASS) {
+		struct nv_rs_kms_connector_info *c = &out_conns[0];
+
+		memset(c, 0, sizeof(*c));
+		c->dpy_id = 1U;
+		c->physical_index = 0U;
+		c->sor_index = NV_GT214_SOR0;
+		c->possible_heads = 1U;
+		c->type = NV_RS_KMS_CONN_LVDS;
+		c->connected = 1U;
+		c->internal = 1U;
+		c->display_type = 2U; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
+		c->physical_location = 0U;
+		c->or_type = 2U; /* NV_RS_OR_TYPE_SOR */
+		c->or_protocol = 0U; /* NV_RS_OR_PROTO_SOR_LVDS_CUSTOM */
+		c->or_location = 0U;
+		mutex_lock(&dev->conn_probe_lock);
+		dev->has_physical_connectors = true;
+		dev->dp_dpy_mask = 0U;
+		dev->connector_probe_ok = true;
+		mutex_unlock(&dev->conn_probe_lock);
+		*out_count = 1U;
+		return 0;
+	}
 
 	head_mask = (dev->num_heads >= 32) ? 0xffffffffU : ((1U << dev->num_heads) - 1U);
 
@@ -4321,6 +4506,16 @@ static int kms_get_edid(struct nv_rs_kms_device *dev, u32 dpy_id,
 		return -EINVAL;
 	*out_len = 0;
 
+	if (dev->caps.disp_class == NV_GT214_DISP_CLASS) {
+		if (dpy_id != 1U)
+			return -ENODATA;
+		if (buf_len < sizeof(nv_rs_gt214_lvds_edid))
+			return -EINVAL;
+		memcpy(buf, nv_rs_gt214_lvds_edid, sizeof(nv_rs_gt214_lvds_edid));
+		*out_len = sizeof(nv_rs_gt214_lvds_edid);
+		return 0;
+	}
+
 	if (dev->rm_disp_ready && dev->has_physical_connectors) {
 		edid = kzalloc(sizeof(*edid), GFP_KERNEL);
 		if (!edid)
@@ -4519,6 +4714,22 @@ static struct nv_rs_kms_memory *kms_alloc_memory(struct nv_rs_kms_device *dev,
 	if (!entry)
 		return NULL;
 	kms_init_mem_entry_sync(entry);
+
+	if (dev->caps.disp_class == NV_GT214_DISP_CLASS &&
+	    !(flags & (1U | NV_RS_KMS_ALLOC_FORCE_SYSMEM))) {
+		struct nv_rs_kms_memory *mem = kms_gt214_alloc_memory(
+			dev, entry, aligned_size, block_linear);
+
+		if (!mem) {
+			kms_destroy_mem_entry_sync(entry);
+			kfree(entry);
+			return NULL;
+		}
+		mutex_lock(&nv_rs_kms_lock);
+		list_add_tail(&entry->link, &dev->mem_list);
+		mutex_unlock(&nv_rs_kms_lock);
+		return mem;
+	}
 
 	/*
 	 * Prefer RM-owned BAR1-mappable GPU VRAM (`0x0040` NV01_MEMORY_LOCAL_USER) when an
@@ -5448,6 +5659,946 @@ static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_
 
 	return nvdisp_poll_eq(win_ctrl + NVDISP_WIN_ARMED + iso0, 0U, 500U);
 }
+
+
+/* ---- Tesla 2.0 GT214/GT216 pre-GSP KMS path (340.108 NV50-style display) ---- */
+/* stock divergence SD-gt214-kms: local BAR1-instance/NV50 method path without the 340 RM display session. */
+
+static void kms_gt214_vram_free(struct nv_rs_kms_device *dev, u64 offset, u64 size)
+{
+	u32 chunks = (u32)DIV_ROUND_UP_ULL(size, NV_GT214_VRAM_CHUNK);
+	u32 first = (u32)(offset >> 16);
+	u32 i;
+
+	if (!dev || !size || first >= NV_GT214_VRAM_MAX_CHUNKS)
+		return;
+	if (chunks > NV_GT214_VRAM_MAX_CHUNKS - first)
+		chunks = NV_GT214_VRAM_MAX_CHUNKS - first;
+	mutex_lock(&dev->gt_vram_lock);
+	for (i = 0; i < chunks; i++)
+		clear_bit(first + i, dev->gt_vram_bitmap);
+	mutex_unlock(&dev->gt_vram_lock);
+}
+
+static int kms_gt214_vram_alloc_range(struct nv_rs_kms_device *dev, u64 size,
+				      u64 align, u64 *out_offset)
+{
+	u64 chunks64 = DIV_ROUND_UP_ULL(size, NV_GT214_VRAM_CHUNK);
+	u32 chunks, align_chunks, total_chunks, start, i;
+
+	if (!dev || !out_offset || !dev->gt_vram_ready || !size)
+		return -EINVAL;
+	if (chunks64 > NV_GT214_VRAM_MAX_CHUNKS)
+		return -ENOMEM;
+	chunks = (u32)chunks64;
+	if (align < NV_GT214_VRAM_CHUNK)
+		align = NV_GT214_VRAM_CHUNK;
+	align_chunks = (u32)DIV_ROUND_UP_ULL(align, NV_GT214_VRAM_CHUNK);
+	if (!align_chunks)
+		align_chunks = 1;
+	total_chunks = (u32)min_t(u64, dev->gt_bar1_size >> 16,
+				  NV_GT214_VRAM_MAX_CHUNKS);
+	if (total_chunks < chunks + 16U)
+		return -ENOMEM;
+	start = NV_GT214_VRAM_RESERVE >> 16;
+	if (start % align_chunks)
+		start += align_chunks - (start % align_chunks);
+
+	mutex_lock(&dev->gt_vram_lock);
+	for (i = start; i + chunks <= total_chunks; i += align_chunks) {
+		u32 j;
+
+		for (j = 0; j < chunks; j++) {
+			if (test_bit(i + j, dev->gt_vram_bitmap))
+				break;
+		}
+		if (j == chunks) {
+			for (j = 0; j < chunks; j++)
+				set_bit(i + j, dev->gt_vram_bitmap);
+			*out_offset = (u64)i << 16;
+			mutex_unlock(&dev->gt_vram_lock);
+			return 0;
+		}
+	}
+	mutex_unlock(&dev->gt_vram_lock);
+	return -ENOMEM;
+}
+
+static struct nv_rs_kms_memory *kms_gt214_alloc_memory(struct nv_rs_kms_device *dev,
+						       struct nv_rs_kms_mem_entry *entry,
+						       u64 size, u8 block_linear)
+{
+	u64 aligned_size = round_up(size, NV_GT214_VRAM_CHUNK);
+	u64 offset = 0;
+	int rc;
+
+	if (!dev || !entry || !aligned_size)
+		return NULL;
+	rc = kms_gt214_vram_alloc_range(dev, aligned_size, NV_GT214_VRAM_CHUNK,
+					&offset);
+	if (rc != 0) {
+		pr_warn_ratelimited("nvidia_rs_modeset: GT214 VRAM alloc %llu bytes failed (%d)\n",
+				    (unsigned long long)aligned_size, rc);
+		return NULL;
+	}
+	entry->scanout_vram_valid = 1;
+	entry->gt_vram_local = true;
+	entry->mem.handle_id = (u64)atomic64_inc_return(&nv_rs_kms_handle_gen);
+	entry->mem.size = aligned_size;
+	entry->mem.page_count = (u32)(aligned_size >> PAGE_SHIFT);
+	entry->mem.block_linear = block_linear;
+	entry->mem.compressible = 0;
+	entry->mem.is_vidmem = 1;
+	entry->mem.no_scanout = 0;
+	entry->mem.vram_offset = offset;
+	entry->mem.vram_token = 0;
+	entry->mem.bar1_phys = dev->gt_bar1_phys + offset;
+	entry->mem.bar1_cookie = 0;
+	entry->mem.rm_mem_handle = 0;
+	entry->mem.rm_ctxdma_handle = 0;
+	entry->mem.refcount = 1;
+	return &entry->mem;
+}
+
+static void kms_gt214_io_zero32(void __iomem *base, u32 bytes)
+{
+	u32 i;
+
+	for (i = 0; i < bytes; i += 4U)
+		writel(0U, base + i);
+	wmb();
+	if (bytes)
+		(void)readl(base + bytes - 4U);
+}
+
+static void kms_gt214_ctxdma_write(void __iomem *inst, u32 off, u32 flags0,
+				   u64 start, u64 limit)
+{
+	writel(flags0, inst + off);
+	writel(lower_32_bits(limit), inst + off + 4U);
+	writel(lower_32_bits(start), inst + off + 8U);
+	writel((upper_32_bits(limit) << 24) | upper_32_bits(start),
+	       inst + off + 12U);
+	writel(0U, inst + off + 16U);
+	writel(NV_GT214_DMA_FLAGS5_PART256, inst + off + 20U);
+}
+
+static int kms_gt214_ramht_insert(struct nv_rs_kms_device *dev, u32 chid,
+				  u32 handle, u32 obj_off)
+{
+	void __iomem *inst = dev->gt_inst;
+	u32 hash = 0, h = handle, i;
+
+	while (h) {
+		hash ^= h & 0x1ffU;
+		h >>= 9;
+	}
+	hash ^= chid << 5;
+	for (i = 0; i < 512U; i++) {
+		u32 slot = (hash + i) & 0x1ffU;
+		u32 off = slot * 8U;
+
+		if (readl(inst + off) == 0U && readl(inst + off + 4U) == 0U) {
+			writel(handle, inst + off);
+			writel((obj_off << 10) | (chid << 28) | chid,
+			       inst + off + 4U);
+			return 0;
+		}
+	}
+	return -ENOSPC;
+}
+
+static void kms_gt214_chan_intr(struct nv_rs_kms_device *dev, u32 user, bool enable)
+{
+	void __iomem *bar = dev->gt_bar;
+	u32 mask = 0x00010001U << user;
+	u32 data = enable ? (0x00010000U << user) : 0U;
+	u32 v;
+
+	if (!bar)
+		return;
+	v = readl(bar + NV_GT214_INTR_EN);
+	writel((v & ~mask) | data, bar + NV_GT214_INTR_EN);
+}
+
+static int kms_gt214_chan_init(struct nv_rs_kms_device *dev, u32 ctrl, u32 user,
+			       u64 dma_addr, bool core)
+{
+	void __iomem *bar = dev->gt_bar;
+	u32 base = NV_GT214_CH_CTRL(ctrl);
+	u32 pushes = 3U | (u32)(dma_addr >> 8);
+	u32 v;
+	int i;
+
+	kms_gt214_chan_intr(dev, user, true);
+	if (core) {
+		v = readl(bar + base);
+		if ((v & 0x009f0000U) == 0x00020000U)
+			writel(v | 0x00800000U, bar + base);
+		v = readl(bar + base);
+		if ((v & 0x003f0000U) == 0x00030000U)
+			writel(v | 0x00600000U, bar + base);
+	}
+	writel(pushes, bar + base + 4U);
+	writel(0x00010000U, bar + base + 8U);
+	writel(ctrl, bar + base + 12U);
+	writel(readl(bar + base) | 0x10U, bar + base);
+	writel(0U, bar + NV_GT214_CH_USER(user));
+	writel(core ? 0x01000013U : 0x00000013U, bar + base);
+	for (i = 0; i < 2000; i++) {
+		if (!(readl(bar + base) & 0x80000000U))
+			return 0;
+		usleep_range(1000, 2000);
+	}
+	pr_warn("nvidia_rs_modeset: GT214 ch%u init timeout ctrl=0x%08x\n",
+		ctrl, readl(bar + base));
+	return -EBUSY;
+}
+
+static void kms_gt214_chan_fini(struct nv_rs_kms_device *dev, u32 ctrl, bool core)
+{
+	void __iomem *bar = dev->gt_bar;
+	u32 base = NV_GT214_CH_CTRL(ctrl);
+	int i;
+
+	if (!bar)
+		return;
+	/* Match nv50_disp_{core,dmac}_fini(): each mask is a fresh read/modify/write. */
+	if (core)
+		writel(readl(bar + base) & ~0x00000010U, bar + base);
+	else
+		writel((readl(bar + base) & ~0x00001010U) | 0x00001000U,
+		       bar + base);
+	writel(readl(bar + base) & ~0x00000003U, bar + base);
+	for (i = 0; i < 2000; i++) {
+		if (!(readl(bar + base) & 0x001e0000U))
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (i == 2000U)
+		pr_warn("nvidia_rs_modeset: GT214 ch%u fini timeout ctrl=0x%08x\n",
+			ctrl, readl(bar + base));
+	kms_gt214_chan_intr(dev, ctrl, false);
+}
+
+static int kms_gt214_pll_set(struct nv_rs_kms_device *dev, u32 head, u32 freq_khz)
+{
+	const u32 refclk = 27000U, max_freq = 1000000U;
+	const u32 min_input = 25000U, max_input = 50000U;
+	const u32 min_m = 1U, max_m = 255U, min_n = 8U, max_n = 255U;
+	const u32 min_p = 1U, max_p = 63U;
+	u32 P, lM, hM, M, N = 0, fN = 0, reg;
+	bool found = false;
+
+	if (!dev || !dev->gt_bar || !freq_khz || head > 1U)
+		return -EINVAL;
+	P = max_freq / freq_khz;
+	if (P > max_p)
+		P = max_p;
+	if (P < min_p)
+		P = min_p;
+	lM = (refclk + max_input) / max_input;
+	if (lM < min_m)
+		lM = min_m;
+	hM = (refclk + min_input) / min_input;
+	if (hM > max_m)
+		hM = max_m;
+	if (lM > hM)
+		lM = hM;
+	for (M = lM; M <= hM; M++) {
+		u64 tmp = (u64)freq_khz * P * M;
+		s32 n = (s32)(tmp / refclk);
+		u64 f = tmp % refclk;
+
+		if (f < refclk / 2U)
+			n--;
+		if (n < (s32)min_n)
+			continue;
+		if (n > (s32)max_n)
+			break;
+		f = tmp - (u64)n * refclk;
+		N = (u32)n;
+		fN = (u32)((((f << 13) + refclk / 2U) / refclk - 4096U) & 0xffffU);
+		found = true;
+		break;
+	}
+	if (!found)
+		return -EINVAL;
+	reg = NV_GT214_VPLL(head);
+	if (readl(dev->gt_bar + reg) != 0x50000610U)
+		writel(0x50000610U, dev->gt_bar + reg);
+	{
+		u32 cur = readl(dev->gt_bar + reg + 4U);
+		u32 val = (cur & ~0x003fffffU) |
+			  ((P & 0x3fU) << 16) | ((M & 0xffU) << 8) | (N & 0xffU);
+
+		if (val != cur) {
+			writel(val, dev->gt_bar + reg + 4U);
+			pr_info("nvidia_rs_modeset: GT214 VPLL%u %u kHz P=%u M=%u N=%u fN=0x%x\n",
+				head, freq_khz, P, M, N, fN);
+		}
+	}
+	if (readl(dev->gt_bar + reg + 8U) != fN)
+		writel(fN, dev->gt_bar + reg + 8U);
+	return 0;
+}
+
+static bool kms_gt214_service(struct nv_rs_kms_device *dev, bool verbose)
+{
+	void __iomem *bar = dev->gt_bar;
+	u32 intr0, intr1, pending, super;
+	bool did = false;
+
+	if (!bar)
+		return false;
+	intr0 = readl(bar + NV_GT214_INTR0);
+	if (intr0 & 0x001f001fU) {
+		u32 err = intr0 & 0x001f0000U;
+
+		if (err) {
+			u32 ch = __ffs(err) - 16U;
+			u32 stat = readl(bar + NV_GT214_ERR_STAT(ch & 0x1fU));
+			u32 data = readl(bar + NV_GT214_ERR_DATA(ch & 0x1fU));
+
+			pr_warn_ratelimited("nvidia_rs_modeset: GT214 ch%u error type=%u mthd=0x%x data=0x%x\n",
+					    ch, (stat >> 12) & 0x7U,
+					    stat & 0x00ffcU, data);
+			writel(0x90000000U,
+			       bar + NV_GT214_ERR_STAT(ch & 0x1fU));
+		}
+		writel(intr0 & 0x001f001fU, bar + NV_GT214_INTR0);
+		did = true;
+	}
+	intr1 = readl(bar + NV_GT214_INTR1);
+	if (intr1 & 0x0000000cU) {
+		writel(intr1 & 0x0000000cU, bar + NV_GT214_INTR1);
+		did = true;
+	}
+	pending = intr1 & 0x00000070U;
+	if (!pending)
+		return did;
+	writel(pending, bar + NV_GT214_INTR1);
+	super = readl(bar + NV_GT214_SUPER);
+	if (verbose)
+		pr_info("nvidia_rs_modeset: GT214 supervisor pending=0x%x state=0x%08x clk=%u\n",
+			pending, super, dev->gt_commit_clock_khz);
+	if (pending & 0x10U) {
+		/* Supervisor 1.0/1.1 snapshots the armed state and runs the VBIOS
+		 * OffInt scripts; this clean LVDS path has none to run. */
+	} else if (pending & 0x20U) {
+		u32 head;
+
+		for (head = 0; head < 1U; head++) {
+			if ((super & (0x80U << head)) &&
+			    dev->gt_commit_clock_khz) {
+				(void)kms_gt214_pll_set(dev, head,
+							dev->gt_commit_clock_khz);
+			}
+		}
+		for (head = 0; head < 1U; head++) {
+			u32 rg, ck, cfg;
+
+			if (!(super & (0x80U << head)))
+				continue;
+			rg = readl(bar + NV_GT214_HEAD_RGCLK(head));
+			writel(rg & ~0x0000000fU,
+			       bar + NV_GT214_HEAD_RGCLK(head));
+			ck = readl(bar + NV_GT214_SOR_CLOCK(head));
+			writel((ck & ~0x00000707U) | 0x00000101U,
+			       bar + NV_GT214_SOR_CLOCK(head));
+			cfg = readl(bar + NV_GT214_SOR_CFG0(head));
+			writel((cfg & ~0x00000600U) | 0x00000600U,
+			       bar + NV_GT214_SOR_CFG0(head));
+		}
+	} else if (pending & 0x40U) {
+		/* Supervisor 3.0 runs the OnInt3 script; none is needed here. */
+	}
+	writel(0x80000000U, bar + NV_GT214_SUPER);
+	return true;
+}
+
+static void kms_gt214_sor_up(struct nv_rs_kms_device *dev)
+{
+	void __iomem *bar = dev->gt_bar;
+	void __iomem *sor = bar + NV_GT214_SOR_CAPS(NV_GT214_SOR0);
+	u32 v;
+	int i;
+
+	for (i = 0; i < 2000; i++) {
+		if (!(readl(sor + 4U) & 0x80000000U))
+			break;
+		usleep_range(500, 1000);
+	}
+	v = readl(sor + 4U);
+	/* Clear the stale safe-mode bit left by the previous owner, enable
+	 * normal SOR power and ring the power sequencer trigger. */
+	writel((v & ~0x90000001U) | 0x80000001U, sor + 4U);
+	for (i = 0; i < 2000; i++) {
+		if (!(readl(sor + 4U) & 0x80000000U))
+			break;
+		usleep_range(500, 1000);
+	}
+	for (i = 0; i < 2000; i++) {
+		if (!(readl(sor + 0x30U) & 0x10000000U))
+			break;
+		usleep_range(500, 1000);
+	}
+	v = readl(sor + 8U);
+	writel((v & ~0x00000600U) | 0x00000600U, sor + 8U);
+	v = readl(bar + NV_GT214_SOR_CLOCK(NV_GT214_SOR0));
+	writel((v & ~0x00000707U) | 0x00000101U,
+	       bar + NV_GT214_SOR_CLOCK(NV_GT214_SOR0));
+}
+
+static int kms_gt214_wait_update(struct nv_rs_kms_device *dev, u32 core_put,
+				 u32 base_put, bool verbose)
+{
+	void __iomem *bar = dev->gt_bar;
+	void __iomem *core_user = bar + NV_GT214_CH_USER(NV_GT214_CH_CORE);
+	void __iomem *base_user = bar + NV_GT214_CH_USER(NV_GT214_CH_BASE);
+	u32 i;
+
+	for (i = 0; i < 200000U; i++) {
+		kms_gt214_service(dev, verbose);
+		if (readl(core_user + 4U) == core_put &&
+		    readl(base_user + 4U) == base_put &&
+		    !(readl(bar + NV_GT214_INTR1) & 0x70U) &&
+		    !(readl(bar + NV_GT214_INTR0) & 0x001f001fU))
+			return 0;
+		udelay(10);
+	}
+	pr_warn_ratelimited("nvidia_rs_modeset: GT214 UPDATE timeout core 0x%x/0x%x base 0x%x/0x%x intr1=0x%x\n",
+			    core_put, readl(core_user + 4U), base_put,
+			    readl(base_user + 4U), readl(bar + NV_GT214_INTR1));
+	return -ETIMEDOUT;
+}
+
+static int kms_gt214_format(u32 fourcc, u32 *bpp, u32 *hw_fmt, u32 *bounds)
+{
+	switch (fourcc) {
+	case NV_DRM_FMT_XRGB8888:
+	case NV_DRM_FMT_ARGB8888:
+		*bpp = 4U;
+		*hw_fmt = 0xcfU; /* A8R8G8B8 */
+		*bounds = 0x301U;
+		return 0;
+	case NV_DRM_FMT_XBGR8888:
+	case NV_DRM_FMT_ABGR8888:
+		*bpp = 4U;
+		*hw_fmt = 0xd5U; /* A8B8G8R8 */
+		*bounds = 0x301U;
+		return 0;
+	case NV_DRM_FMT_RGB565:
+		*bpp = 2U;
+		*hw_fmt = 0xe8U; /* R5G6B5 */
+		*bounds = 0x101U;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int kms_gt214_disable_head(struct nv_rs_kms_device *dev)
+{
+	void __iomem *bar = dev->gt_bar;
+	void __iomem *core_user = bar + NV_GT214_CH_USER(NV_GT214_CH_CORE);
+	void __iomem *base_user = bar + NV_GT214_CH_USER(NV_GT214_CH_BASE);
+	struct nv_rs_kms_head_state *hs = &dev->heads[NV_GT214_HEAD0];
+	u32 core_put, base_put;
+	int rc;
+
+	if (!dev->gt_ready || !bar || !dev->gt_core_up || !dev->gt_base_up)
+		return 0;
+	if (!nvdisp_pb_make_room(base_user, &dev->gt_base_pb,
+				 &dev->gt_base_put, 128U) ||
+	    !nvdisp_pb_make_room(core_user, &dev->gt_core_pb,
+				 &dev->gt_core_put, 128U))
+		return -EBUSY;
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_PRESENT_CTRL, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_NOTIFY_CTRL, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_NOTIFY_DMA, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_CTX_DMA_ISO, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_UPDATE, 1U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_NOTIFY_CTRL, 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_NOTIFY_DMA, 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_SOR_CTRL(NV_GT214_SOR0), 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_HEAD_CTX_DMA(NV_GT214_HEAD0, 0), 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_UPDATE, 2U);
+	dev->gt_commit_clock_khz = 0U;
+	core_put = dev->gt_core_put;
+	base_put = dev->gt_base_put;
+	nvdisp_pb_kickoff(base_user, base_put);
+	nvdisp_pb_kickoff(core_user, core_put);
+	rc = kms_gt214_wait_update(dev, core_put, base_put, false);
+	hs->hw_active = false;
+	hs->hw_dpy_id = 0;
+	hs->hw_sor = NVDISP_SOR_NONE;
+	hs->hw_fb_format = 0;
+	memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
+	return rc;
+}
+
+static void kms_gt214_fini(struct nv_rs_kms_device *dev)
+{
+	if (!dev)
+		return;
+	if (dev->gt_ready && dev->gt_bar)
+		(void)kms_gt214_disable_head(dev);
+	if (dev->gt_bar) {
+		if (dev->gt_ready) {
+			writel(0U, dev->gt_bar + NV_GT214_INTR_MASK);
+			writel(0U, dev->gt_bar + NV_GT214_INTR1);
+			writel(0U, dev->gt_bar + NV_GT214_INTR0);
+		}
+		if (dev->gt_base_up) {
+			kms_gt214_chan_fini(dev, NV_GT214_CH_BASE, false);
+			dev->gt_base_up = false;
+		}
+		if (dev->gt_core_up) {
+			kms_gt214_chan_fini(dev, NV_GT214_CH_CORE, true);
+			dev->gt_core_up = false;
+		}
+		writel(0U, dev->gt_bar + NV_GT214_INTR_EN);
+		if (dev->gt_ready)
+			writel(0U, dev->gt_bar + NV_GT214_DISP_INST);
+	}
+	if (dev->gt_bus_master_on) {
+		(void)nv_rs_modeset_set_bus_master(dev->gpu_id, false);
+		dev->gt_bus_master_on = false;
+	}
+	if (dev->gt_core_pb.os_handle) {
+		nv_rs_modeset_dma_free(&dev->gt_core_pb);
+		memset(&dev->gt_core_pb, 0, sizeof(dev->gt_core_pb));
+	}
+	if (dev->gt_base_pb.os_handle) {
+		nv_rs_modeset_dma_free(&dev->gt_base_pb);
+		memset(&dev->gt_base_pb, 0, sizeof(dev->gt_base_pb));
+	}
+	if (dev->gt_inst) {
+		iounmap(dev->gt_inst);
+		dev->gt_inst = NULL;
+	}
+	if (dev->gt_inst_vram) {
+		kms_gt214_vram_free(dev, dev->gt_inst_vram, NV_GT214_INST_SIZE);
+		dev->gt_inst_vram = 0;
+	}
+	if (dev->gt_vram_ready) {
+		mutex_lock(&dev->gt_vram_lock);
+		memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
+		mutex_unlock(&dev->gt_vram_lock);
+		dev->gt_vram_ready = false;
+	}
+	if (dev->gt_bar) {
+		iounmap(dev->gt_bar);
+		dev->gt_bar = NULL;
+	}
+	dev->gt_ready = false;
+	dev->gt_core_put = 0;
+	dev->gt_base_put = 0;
+	dev->gt_clock_khz = 0;
+	dev->gt_commit_clock_khz = 0;
+}
+
+static int kms_gt214_init(struct nv_rs_kms_device *dev)
+{
+	u32 i, v, tries;
+	u64 inst_off = 0, vram_limit;
+	int rc;
+
+	if (!dev || dev->caps.disp_class != NV_GT214_DISP_CLASS)
+		return 0;
+	if (!dev->caps.display_present || !dev->caps.bar0_phys ||
+	    dev->caps.bar0_size < (u64)NV_GT214_BAR_BASE + NV_GT214_BAR_SIZE ||
+	    !dev->caps.bar1_phys || dev->caps.bar1_size < 0x00400000ULL) {
+		pr_info("nvidia_rs_modeset: GT214 display unavailable (display=%u BAR0=%llx+%llx BAR1=%llx+%llx)\n",
+			dev->caps.display_present,
+			(unsigned long long)dev->caps.bar0_phys,
+			(unsigned long long)dev->caps.bar0_size,
+			(unsigned long long)dev->caps.bar1_phys,
+			(unsigned long long)dev->caps.bar1_size);
+		return -EOPNOTSUPP;
+	}
+	dev->gt_bar1_phys = dev->caps.bar1_phys;
+	dev->gt_bar1_size = min_t(u64, dev->caps.bar1_size,
+				  (u64)NV_GT214_VRAM_BITS);
+	mutex_lock(&dev->gt_vram_lock);
+	memset(dev->gt_vram_bitmap, 0, sizeof(dev->gt_vram_bitmap));
+	bitmap_set(dev->gt_vram_bitmap, 0,
+		   min_t(u32, (u32)(dev->gt_bar1_size >> 16),
+			 NV_GT214_VRAM_RESERVE >> 16));
+	mutex_unlock(&dev->gt_vram_lock);
+	dev->gt_vram_ready = true;
+
+	dev->gt_bar = ioremap(dev->caps.bar0_phys + NV_GT214_BAR_BASE,
+			      NV_GT214_BAR_SIZE);
+	if (!dev->gt_bar) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	rc = kms_gt214_vram_alloc_range(dev, NV_GT214_INST_SIZE,
+					NV_GT214_INST_ALIGN, &inst_off);
+	if (rc != 0)
+		goto fail;
+	dev->gt_inst_vram = inst_off;
+	dev->gt_inst = ioremap(dev->gt_bar1_phys + inst_off,
+			       NV_GT214_INST_SIZE);
+	if (!dev->gt_inst) {
+		rc = -ENOMEM;
+		goto fail;
+	}
+	kms_gt214_io_zero32(dev->gt_inst, NV_GT214_INST_SIZE);
+
+	vram_limit = max_t(u64, dev->gt_bar1_size, 0x20000000ULL) - 1ULL;
+	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_CORE,
+			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
+	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_BASE,
+			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
+	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_FB,
+			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
+	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_CORE,
+				    NV_GT214_HANDLE_VRAM, NV_GT214_CTX_CORE);
+	if (rc != 0)
+		goto fail;
+	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_BASE,
+				    NV_GT214_HANDLE_VRAM, NV_GT214_CTX_BASE);
+	if (rc != 0)
+		goto fail;
+	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_BASE,
+				    NV_GT214_HANDLE_FB_LINEAR, NV_GT214_CTX_FB);
+	if (rc != 0)
+		goto fail;
+	wmb();
+	(void)readl(dev->gt_inst + NV_GT214_INST_SIZE - 4U);
+
+	/* nv50_disp_init(): capability copies, VBIOS steal, instance and interrupts. */
+	writel(readl(dev->gt_bar + NV_GT214_CAPS_SRC),
+	       dev->gt_bar + NV_GT214_CAPS_DST);
+	for (i = 0; i < 2U; i++) {
+		u32 h = i, j;
+
+		for (j = 0; j < 4U; j++)
+			writel(readl(dev->gt_bar + NV_GT214_CRTC_CAPS_SRC(h) + j * 4U),
+			       dev->gt_bar + NV_GT214_CRTC_CAPS_DST(h) + j * 4U);
+	}
+	for (i = 0; i < 3U; i++)
+		writel(readl(dev->gt_bar + NV_GT214_DAC_CAPS_SRC(i)),
+		       dev->gt_bar + NV_GT214_DAC_CAPS_DST(i));
+	for (i = 0; i < 4U; i++)
+		writel(readl(dev->gt_bar + NV_GT214_SOR_CAPS(i)),
+		       dev->gt_bar + NV_GT214_SOR_CAPS_DST(i));
+	for (i = 0; i < 3U; i++)
+		writel(readl(dev->gt_bar + NV_GT214_PIOR_CAPS_SRC(i)),
+		       dev->gt_bar + NV_GT214_PIOR_CAPS_DST(i));
+	if (readl(dev->gt_bar + NV_GT214_INTR1) & 0x00000100U) {
+		writel(0x00000100U, dev->gt_bar + NV_GT214_INTR1);
+		v = readl(dev->gt_bar + NV_GT214_STEAL_HANDSHAKE);
+		writel(v & ~1U, dev->gt_bar + NV_GT214_STEAL_HANDSHAKE);
+		for (tries = 0; tries < 2000U; tries++) {
+			if (!(readl(dev->gt_bar + NV_GT214_STEAL_HANDSHAKE) & 2U))
+				break;
+			usleep_range(1000, 2000);
+		}
+		if (tries == 2000U) {
+			rc = -EBUSY;
+			goto fail;
+		}
+	}
+	writel(((u32)(inst_off >> 8)) | 9U,
+	       dev->gt_bar + NV_GT214_DISP_INST);
+	writel(0x00000370U, dev->gt_bar + NV_GT214_INTR_MASK);
+	writel(0U, dev->gt_bar + NV_GT214_INTR_EN);
+	writel(0x0000007cU, dev->gt_bar + NV_GT214_INTR1);
+	writel(0x001f001fU, dev->gt_bar + NV_GT214_INTR0);
+
+	rc = nv_rs_modeset_set_bus_master(dev->gpu_id, true);
+	if (rc != 0) {
+		if (rc == -EIO)
+			dev->gt_bus_master_on = true;
+		goto fail;
+	}
+	dev->gt_bus_master_on = true;
+	rc = nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES,
+				     &dev->gt_core_pb);
+	if (rc != 0 || (dev->gt_core_pb.dma_addr & 0x3ffULL)) {
+		rc = rc ? rc : -EINVAL;
+		goto fail;
+	}
+	rc = nv_rs_modeset_dma_alloc(dev->gpu_id, NVDISP_PB_RING_BYTES,
+				     &dev->gt_base_pb);
+	if (rc != 0 || (dev->gt_base_pb.dma_addr & 0x3ffULL)) {
+		rc = rc ? rc : -EINVAL;
+		goto fail;
+	}
+	dev->gt_core_put = 0U;
+	dev->gt_base_put = 0U;
+	rc = kms_gt214_chan_init(dev, NV_GT214_CH_CORE, NV_GT214_CH_CORE,
+				 dev->gt_core_pb.dma_addr, true);
+	if (rc != 0)
+		goto fail;
+	dev->gt_core_up = true;
+	rc = kms_gt214_chan_init(dev, NV_GT214_CH_BASE, NV_GT214_CH_BASE,
+				 dev->gt_base_pb.dma_addr, false);
+	if (rc != 0)
+		goto fail;
+	dev->gt_base_up = true;
+	kms_gt214_sor_up(dev);
+	dev->gt_clock_khz = 0U;
+	dev->gt_commit_clock_khz = 0U;
+	dev->gt_log_count = 0U;
+	dev->gt_ready = true;
+	pr_info("nvidia_rs_modeset: GT214 KMS ready: inst vram 0x%llx bar1 0x%llx ch ctl %08x/%08x disp=0x%08x SOR0 pwr=%08x cfg=%08x clk=%08x\n",
+		(unsigned long long)inst_off,
+		(unsigned long long)(dev->gt_bar1_phys + inst_off),
+		readl(dev->gt_bar + NV_GT214_CH_CTRL(NV_GT214_CH_CORE)),
+		readl(dev->gt_bar + NV_GT214_CH_CTRL(NV_GT214_CH_BASE)),
+		readl(dev->gt_bar + NV_GT214_DISP_INST),
+		readl(dev->gt_bar + NV_GT214_SOR_POWER(NV_GT214_SOR0)),
+		readl(dev->gt_bar + NV_GT214_SOR_CFG0(NV_GT214_SOR0)),
+		readl(dev->gt_bar + NV_GT214_SOR_CLOCK(NV_GT214_SOR0)));
+	return 0;
+
+fail:
+	pr_warn("nvidia_rs_modeset: GT214 KMS init failed (%d)\n", rc);
+	kms_gt214_fini(dev);
+	return rc;
+}
+
+static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
+				 const struct nv_rs_kms_head_commit *commit)
+{
+	struct nv_rs_kms_head_state *hs;
+	const struct nv_rs_kms_mode_timings *m;
+	void __iomem *bar;
+	void __iomem *core_user, *base_user;
+	u32 head, bpp, hw_fmt, bounds, core_pitch, h, v, hsync_e, hbe, hbs;
+	u32 vsync_e, vbe, vbs, blankus, hw, vw, pclk, core_need, base_need;
+	u32 core_put, base_put;
+	s64 tmp;
+	bool full, fmt_changed, verbose;
+	int rc;
+
+	if (!dev || !commit || !dev->gt_ready || !dev->gt_bar)
+		return -EIO;
+	head = commit->head;
+	if (head != NV_GT214_HEAD0 || commit->sor_index != NV_GT214_SOR0)
+		return -EINVAL;
+	if (!commit->enable)
+		return kms_gt214_disable_head(dev);
+	if (!commit->primary_mem || !commit->primary_mem->is_vidmem ||
+	    !commit->primary_mem->bar1_phys || commit->fb_width == 0 ||
+	    commit->fb_height == 0 || commit->fb_pitch == 0)
+		return -EINVAL;
+	if (kms_gt214_format(commit->fb_format, &bpp, &hw_fmt, &bounds) != 0) {
+		pr_warn_ratelimited("nvidia_rs_modeset: GT214 unsupported pixel format 0x%x\n",
+				    commit->fb_format);
+		return -EINVAL;
+	}
+	(void)bpp;
+	m = &commit->mode;
+	if (m->pixel_clock_khz == 0U || (m->flags & DRM_MODE_FLAG_INTERLACE) ||
+	    m->hdisplay == 0U || m->vdisplay == 0U ||
+	    m->htotal <= m->hdisplay || m->vtotal <= m->vdisplay ||
+	    m->hsync_start < m->hdisplay || m->hsync_end <= m->hsync_start ||
+	    m->hsync_end > m->htotal ||
+	    m->vsync_start < m->vdisplay || m->vsync_end <= m->vsync_start ||
+	    m->vsync_end > m->vtotal)
+		return -EINVAL;
+	if (m->htotal > 0x3fffU || m->vtotal > 0x3fffU ||
+	    commit->fb_width > 0x7fffU || commit->fb_height > 0x7fffU ||
+	    (commit->fb_pitch >> 8) > 0x3ffU)
+		return -EINVAL;
+	core_pitch = ALIGN(commit->fb_width, 64U) * 4U;
+	if ((core_pitch >> 8) > 0x3ffU)
+		return -EINVAL;
+	pclk = m->pixel_clock_khz;
+	h = m->htotal;
+	v = m->vtotal;
+	hsync_e = m->hsync_end - m->hsync_start - 1U;
+	hbe = m->htotal - m->hsync_start - 1U;
+	hbs = hbe + m->hdisplay;
+	vsync_e = m->vsync_end - m->vsync_start - 1U;
+	vbe = m->vtotal - m->vsync_start - 1U;
+	vbs = vbe + m->vdisplay;
+	tmp = (s64)(m->vtotal - m->vdisplay > 2U ?
+		    m->vtotal - m->vdisplay - 2U : 0U) * h * 1000LL;
+	blankus = (u32)div_s64(tmp, pclk) & 0xfffU;
+	hs = &dev->heads[head];
+	full = !hs->hw_active || hs->hw_dpy_id != commit->dpy_id ||
+	       memcmp(&hs->hw_mode, m, sizeof(hs->hw_mode)) != 0;
+	fmt_changed = hs->hw_fb_format != commit->fb_format;
+	verbose = dev->gt_log_count < 8U;
+	bar = dev->gt_bar;
+	core_user = bar + NV_GT214_CH_USER(NV_GT214_CH_CORE);
+	base_user = bar + NV_GT214_CH_USER(NV_GT214_CH_BASE);
+	core_need = full ? 384U : 96U;
+	base_need = 160U;
+	if (!nvdisp_pb_make_room(base_user, &dev->gt_base_pb, &dev->gt_base_put,
+				 base_need) ||
+	    !nvdisp_pb_make_room(core_user, &dev->gt_core_pb, &dev->gt_core_put,
+				 core_need))
+		return -EBUSY;
+
+	if (full) {
+		hw = m->hdisplay;
+		vw = m->vdisplay;
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_SCALER(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VP_SIZE_IN(head),
+				(vw << 16) | hw);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VP_SIZE_OUT(head),
+				(vw << 16) | hw);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VP_SIZE_OUT_MIN(head),
+				(vw << 16) | hw);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_PCLK(head), 0x00800000U | pclk);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_CONTROL(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_OVERSCAN(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_RASTER_SIZE(head),
+				(m->vtotal << 16) | m->htotal);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_SYNC_END(head),
+				(vsync_e << 16) | hsync_e);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_BLANK_END(head), (vbe << 16) | hbe);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_BLANK_START(head),
+				(vbs << 16) | hbs);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VBLANK2(head), 1U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VBLANK_DMI(head), blankus);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_BASE_COLOR(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_OFFSET(head, 0), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_SIZE(head),
+				(commit->fb_height << 16) | commit->fb_width);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_STORAGE(head),
+				(((core_pitch >> 8) & 0x3ffU) << 8) |
+				0x00100000U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_PARAMS(head), 0x0000cf00U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_CTX_DMA(head, 0),
+				NV_GT214_HANDLE_VRAM);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_VP_POINT(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_DITHER(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_PROCAMP(head), 0x00040000U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_LUT_LO(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_LUT_DMA(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_CURSOR_CTRL(head), 0x05000000U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_CURSOR_DMA(head), 0U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_OVLY_BOUNDS(head), 0x00000100U);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_BASE_BOUNDS(head), bounds);
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_CORE_SOR_CTRL(NV_GT214_SOR0),
+				(1U << head) |
+				((m->flags & DRM_MODE_FLAG_NHSYNC) ? (1U << 12) : 0U) |
+				((m->flags & DRM_MODE_FLAG_NVSYNC) ? (1U << 13) : 0U));
+		dev->gt_clock_khz = pclk;
+	} else if (fmt_changed) {
+		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+				NV_GT214_HEAD_BASE_BOUNDS(head), bounds);
+	}
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_NOTIFY_CTRL, 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_NOTIFY_DMA, 0U);
+	nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
+			NV_GT214_CORE_UPDATE, 2U);
+
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_LUT_LO, 0x40000000U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_NOTIFY_CTRL, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_NOTIFY_DMA, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_PRESENT_CTRL,
+			commit->tearing ? 0x00000100U : 0x00000010U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_CTX_DMA_ISO,
+			NV_GT214_HANDLE_FB_LINEAR);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_PROCESSING, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_CONVERSION, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_SURF_OFFSET0,
+			(u32)((commit->primary_mem->vram_offset +
+			       commit->fb_offset) >> 8));
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_SURF_OFFSET1, 0U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_SURF_SIZE,
+			(commit->fb_height << 16) | commit->fb_width);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_SURF_STORAGE,
+			(((commit->fb_pitch >> 8) & 0x3ffU) << 8) |
+			0x00100000U);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_SURF_PARAMS, hw_fmt << 8);
+	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
+			NV_GT214_BASE_UPDATE, 1U);
+
+	dev->gt_commit_clock_khz = full ? pclk : dev->gt_clock_khz;
+	core_put = dev->gt_core_put;
+	base_put = dev->gt_base_put;
+	nvdisp_pb_kickoff(base_user, base_put);
+	nvdisp_pb_kickoff(core_user, core_put);
+	rc = kms_gt214_wait_update(dev, core_put, base_put, verbose);
+	if (rc != 0)
+		return rc;
+	hs->hw_active = true;
+	hs->hw_dpy_id = commit->dpy_id;
+	hs->hw_sor = NV_GT214_SOR0;
+	hs->hw_sor_proto = 0U;
+	hs->hw_mode = *m;
+	hs->hw_fb_format = commit->fb_format;
+	if (verbose) {
+		dev->gt_log_count++;
+		pr_info("nvidia_rs_modeset: GT214 head0 landed %ux%u pclk=%u full=%u fmt=0x%x vram=%llx pitch=%u\n",
+			m->hdisplay, m->vdisplay, pclk, full ? 1U : 0U,
+			commit->fb_format,
+			(unsigned long long)commit->primary_mem->vram_offset,
+			commit->fb_pitch);
+		pr_info("nvidia_rs_modeset: GT214 regs route=%08x pclk=%08x raster=%08x size=%08x params=%08x bounds=%08x base_storage=%08x base_params=%08x\n",
+			readl(bar + 0x10794U),
+			readl(bar + 0x10ad0U), readl(bar + 0x10af8U),
+			readl(bar + 0x10b18U), readl(bar + 0x10ac8U),
+			readl(bar + 0x10a18U), readl(bar + 0x10914U),
+			readl(bar + 0x10904U));
+	}
+	return 0;
+}
+
 
 static bool kms_hw_window_usable(const struct nv_rs_kms_device *dev, u32 head)
 {
@@ -8284,6 +9435,8 @@ static int kms_hw_commit_head(struct nv_rs_kms_device *dev,
 	u32 crop_xy = 0U, crop_wh = 0U;
 	bool needs_modeset, cursor_changed, win_usable, will_flip, win_off, have_surface;
 
+	if (dev->caps.disp_class == NV_GT214_DISP_CLASS)
+		return kms_gt214_commit_head(dev, commit);
 	if (dev->rm_disp_ready && !dev->connector_probe_ok && !dev->has_physical_connectors)
 		return -EIO;
 	if (!dev->disp_bar0 || !dev->has_physical_connectors)
@@ -8893,6 +10046,8 @@ static int kms_move_cursor(struct nv_rs_kms_device *dev, u32 head, s32 x, s32 y)
 	struct nv_rs_kms_head_state *hs;
 
 	if (!dev || head >= dev->num_heads)
+		return -EINVAL;
+	if (dev->caps.disp_class == NV_GT214_DISP_CLASS)
 		return -EINVAL;
 
 	mutex_lock(&nv_rs_kms_lock);
@@ -13946,6 +15101,9 @@ static long nv_rs_modeset_get_dpy_attribute(struct nv_rs_modeset_file *f,
 		case NV_RS_KMS_CONN_HDMI:
 		case NV_RS_KMS_CONN_DVI:
 			val = 1; /* NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL_TMDS */
+			break;
+		case NV_RS_KMS_CONN_LVDS:
+			val = 0; /* NV_KMS_DPY_ATTRIBUTE_DIGITAL_SIGNAL_LVDS */
 			break;
 		case NV_RS_KMS_CONN_VGA:
 			val = 0;

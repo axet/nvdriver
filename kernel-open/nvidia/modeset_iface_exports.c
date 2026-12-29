@@ -23,6 +23,13 @@
 #include "../nvidia-modeset/nv_rs_kms_abi.h"
 #include "modeset_iface_exports.h"
 
+extern int nv_rs_rmapi_gpu_bus_master(u32 gpu_id, bool enable);
+
+int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable)
+{
+	return nv_rs_rmapi_gpu_bus_master(gpu_id, enable);
+}
+
 #ifdef __KERNEL__
 unsigned int nv_rs_modeset_audio_dynamic_power_get(struct pci_dev *hda_pdev,
 						   struct device **devs,
@@ -1060,6 +1067,7 @@ EXPORT_SYMBOL(nv_rs_modeset_op);
 EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_query_bound_gpu_caps);
+EXPORT_SYMBOL(nv_rs_modeset_set_bus_master);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_unregister_irq_callback);
 EXPORT_SYMBOL(nv_rs_modeset_rearm_vblank_intr);

@@ -93,6 +93,7 @@ enum nv_rs_kms_connector_type {
 	NV_RS_KMS_CONN_DVI     = 4,
 	NV_RS_KMS_CONN_VGA     = 5,
 	NV_RS_KMS_CONN_VIRTUAL = 6,
+	NV_RS_KMS_CONN_LVDS    = 7,
 };
 
 struct nv_rs_kms_connector_info {

@@ -5365,6 +5365,8 @@ static int nv_rs_drm_connector_type(u32 kms_type)
 		return DRM_MODE_CONNECTOR_DVID;
 	case NV_RS_KMS_CONN_VGA:
 		return DRM_MODE_CONNECTOR_VGA;
+	case NV_RS_KMS_CONN_LVDS:
+		return DRM_MODE_CONNECTOR_LVDS;
 	default:
 		return DRM_MODE_CONNECTOR_DisplayPort;
 	}
@@ -5503,7 +5505,9 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 		struct nv_rs_drm_connector *nv_conn = &nv_dev->connectors[i];
 		int enc_type = (conns[i].type == NV_RS_KMS_CONN_VGA)
 				       ? DRM_MODE_ENCODER_DAC
-				       : DRM_MODE_ENCODER_TMDS;
+				       : (conns[i].type == NV_RS_KMS_CONN_LVDS)
+					       ? DRM_MODE_ENCODER_LVDS
+					       : DRM_MODE_ENCODER_TMDS;
 
 		nv_conn->info = conns[i];
 		nv_conn->encoder.possible_crtcs = 0;

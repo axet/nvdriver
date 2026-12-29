@@ -58,6 +58,10 @@ pub struct DisplayProfile {
 /// display-engine compatibility.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayLayout {
+    /// Tesla 2.0 GT214/GT216 layout (display class `0x8570`, core `0x857d`,
+    /// base `0x857c`).  The 340.108 display engine is the pre-EVO NV50
+    /// family: two heads, four SORs and no composition windows.
+    Gt214,
     /// Earlier Kepler layout (EVO display class `0x9170`, base `0x917c`).
     ///
     /// The NVIDIA 470.256.02 oracle selects the display class with
@@ -87,9 +91,8 @@ pub enum DisplayLayout {
 impl DisplayLayout {
     pub const fn for_family(family: ArchFamily) -> Self {
         match family {
-            // GT216's 340 display layout is not ported yet; use the legacy
-            // Kepler metadata placeholder.
-            ArchFamily::Tesla2 | ArchFamily::Kepler => Self::Evo9170,
+            ArchFamily::Tesla2 => Self::Gt214,
+            ArchFamily::Kepler => Self::Evo9170,
             ArchFamily::Maxwell1 => Self::Evo9470,
             ArchFamily::Maxwell2 => Self::Evo9570,
             ArchFamily::Pascal => Self::Evo9870,
@@ -136,6 +139,21 @@ impl DisplayProfile {
     /// family or enabling a previously absent display engine.
     pub const fn for_layout(family: ArchFamily, layout: DisplayLayout) -> Self {
         match layout {
+            DisplayLayout::Gt214 => Self {
+                family,
+                disp_class: 0x8570,
+                sf_user_class: 0x8571,
+                capabilities_class: 0,
+                core_channel_class: 0x857d,
+                window_channel_class: 0x857c,
+                window_imm_channel_class: 0x857b,
+                cursor_channel_class: 0x857a,
+                overlay_channel_class: 0x857e,
+                max_heads: 2,
+                max_sors: 4,
+                max_windows: 0,
+                is_nvdisplay: false,
+            },
             DisplayLayout::Evo9170 => Self {
                 family,
                 disp_class: 0x9170,
@@ -1115,6 +1133,25 @@ mod tests {
         assert_eq!(
             DisplayLayout::for_chip(ArchFamily::Blackwell2, 0x1b, 0xb),
             DisplayLayout::NvCb70
+        );
+    }
+
+    #[test]
+    fn gt216_uses_the_gt214_display_classes() {
+        let gt216 = DisplayProfile::for_chip(ArchFamily::Tesla2, 0x0a, 5);
+        assert_eq!(gt216.disp_class, 0x8570);
+        assert_eq!(gt216.core_channel_class, 0x857d);
+        assert_eq!(gt216.window_channel_class, 0x857c);
+        assert_eq!(gt216.window_imm_channel_class, 0x857b);
+        assert_eq!(gt216.cursor_channel_class, 0x857a);
+        assert_eq!(gt216.overlay_channel_class, 0x857e);
+        assert_eq!(gt216.max_heads, 2);
+        assert_eq!(gt216.max_sors, 4);
+        assert_eq!(gt216.max_windows, 0);
+        assert!(!gt216.is_nvdisplay);
+        assert_eq!(
+            DisplayLayout::for_family(ArchFamily::Tesla2),
+            DisplayLayout::Gt214
         );
     }
 
