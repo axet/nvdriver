@@ -1226,10 +1226,13 @@ struct nv_rs_kms_device {
 	u32 gt_clock_khz;
 	u32 gt_commit_clock_khz;
 	u32 gt_log_count;
+	struct delayed_work gt_service_work;
+	bool gt_service_run;
 };
 
 static int kms_gt214_init(struct nv_rs_kms_device *dev);
 static void kms_gt214_fini(struct nv_rs_kms_device *dev);
+static void kms_gt214_service_work_fn(struct work_struct *work);
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit);
 static int kms_gt214_vram_alloc_range(struct nv_rs_kms_device *dev, u64 size,
@@ -3316,6 +3319,7 @@ static int kms_open_device(u32 gpu_id, struct nv_rs_kms_device **out_dev)
 		INIT_DELAYED_WORK(&dev->heads[i].vblank_work, kms_vblank_work_fn);
 		kms_virtual_timer_init(&dev->heads[i]);
 	}
+	INIT_DELAYED_WORK(&dev->gt_service_work, kms_gt214_service_work_fn);
 
 	if (gpu_id != 0) {
 		rc = nv_rs_modeset_query_gpu_caps(gpu_id, &dev->caps);
@@ -6030,6 +6034,26 @@ static bool kms_gt214_service(struct nv_rs_kms_device *dev, bool verbose)
 	return true;
 }
 
+/* stock divergence SD-gt214-kms: the display supervisor raises pending stages on
+ * later vblanks, after the commit that queued CORE_UPDATE has returned.  Service
+ * them from the KMS workqueue so a single modeset finishes even when no further
+ * flips arrive. */
+static void kms_gt214_service_work_fn(struct work_struct *work)
+{
+	struct nv_rs_kms_device *dev = container_of(to_delayed_work(work),
+						    struct nv_rs_kms_device,
+						    gt_service_work);
+
+	mutex_lock(&dev->commit_lock);
+	if (dev->gt_service_run && dev->gt_ready && dev->gt_bar) {
+		kms_gt214_service(dev, false);
+		if (dev->gt_service_run)
+			queue_delayed_work(nv_rs_kms_wq, &dev->gt_service_work,
+					   msecs_to_jiffies(10));
+	}
+	mutex_unlock(&dev->commit_lock);
+}
+
 static void kms_gt214_sor_up(struct nv_rs_kms_device *dev)
 {
 	void __iomem *bar = dev->gt_bar;
@@ -6165,6 +6189,10 @@ static void kms_gt214_fini(struct nv_rs_kms_device *dev)
 {
 	if (!dev)
 		return;
+	mutex_lock(&dev->commit_lock);
+	dev->gt_service_run = false;
+	mutex_unlock(&dev->commit_lock);
+	cancel_delayed_work_sync(&dev->gt_service_work);
 	if (dev->gt_ready && dev->gt_bar)
 		(void)kms_gt214_disable_head(dev);
 	if (dev->gt_bar) {
@@ -6414,6 +6442,9 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	dev->gt_commit_clock_khz = 0U;
 	dev->gt_log_count = 0U;
 	dev->gt_ready = true;
+	dev->gt_service_run = true;
+	queue_delayed_work(nv_rs_kms_wq, &dev->gt_service_work,
+			   msecs_to_jiffies(10));
 	pr_info("nvidia_rs_modeset: GT214 KMS ready: inst vram 0x%llx bar1 0x%llx ch ctl %08x/%08x disp=0x%08x SOR0 pwr=%08x cfg=%08x clk=%08x\n",
 		(unsigned long long)inst_off,
 		(unsigned long long)(dev->gt_bar1_phys + inst_off),
@@ -6447,15 +6478,31 @@ static int kms_gt214_reject(const struct nv_rs_kms_head_commit *commit,
 	return -EINVAL;
 }
 
+/* stock divergence SD-gt214-kms: the MacBookPro6,2 internal LVDS panel only locks
+ * to this fixed EDID timing.  All requested modes (including custom/scaler modes)
+ * are output with this native raster and scaled by the head viewport. */
+static const struct nv_rs_kms_mode_timings gt214_native_lvds_mode = {
+	.pixel_clock_khz = 119000U,
+	.hdisplay = 1680U,
+	.hsync_start = 1728U,
+	.hsync_end = 1760U,
+	.htotal = 1840U,
+	.vdisplay = 1050U,
+	.vsync_start = 1053U,
+	.vsync_end = 1059U,
+	.vtotal = 1080U,
+	.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
+};
+
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit)
 {
 	struct nv_rs_kms_head_state *hs;
-	const struct nv_rs_kms_mode_timings *m;
+	const struct nv_rs_kms_mode_timings *m, *hm;
 	void __iomem *bar;
 	void __iomem *core_user, *base_user;
 	u32 head, bpp, hw_fmt, bounds, core_pitch, h, v, hsync_e, hbe, hbs;
-	u32 vsync_e, vbe, vbs, blankus, hw, vw, pclk, core_need, base_need;
+	u32 vsync_e, vbe, vbs, blankus, in_w, in_h, out_w, out_h, pclk, core_need, base_need;
 	u32 core_put, base_put, base_handle, base_offset;
 	s64 tmp;
 	u64 sys_start = 0, sys_limit = 0;
@@ -6516,17 +6563,22 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	core_pitch = ALIGN(commit->fb_width, 64U) * 4U;
 	if ((core_pitch >> 8) > 0x3ffU)
 		return kms_gt214_reject(commit, "core_pitch");
-	pclk = m->pixel_clock_khz;
-	h = m->htotal;
-	v = m->vtotal;
-	hsync_e = m->hsync_end - m->hsync_start - 1U;
-	hbe = m->htotal - m->hsync_start - 1U;
-	hbs = hbe + m->hdisplay;
-	vsync_e = m->vsync_end - m->vsync_start - 1U;
-	vbe = m->vtotal - m->vsync_start - 1U;
-	vbs = vbe + m->vdisplay;
-	tmp = (s64)(m->vtotal - m->vdisplay > 2U ?
-		    m->vtotal - m->vdisplay - 2U : 0U) * h * 1000LL;
+	hm = &gt214_native_lvds_mode;
+	in_w = m->hdisplay;
+	in_h = m->vdisplay;
+	out_w = hm->hdisplay;
+	out_h = hm->vdisplay;
+	pclk = hm->pixel_clock_khz;
+	h = hm->htotal;
+	v = hm->vtotal;
+	hsync_e = hm->hsync_end - hm->hsync_start - 1U;
+	hbe = hm->htotal - hm->hsync_start - 1U;
+	hbs = hbe + hm->hdisplay;
+	vsync_e = hm->vsync_end - hm->vsync_start - 1U;
+	vbe = hm->vtotal - hm->vsync_start - 1U;
+	vbs = vbe + hm->vdisplay;
+	tmp = (s64)(hm->vtotal - hm->vdisplay > 2U ?
+		    hm->vtotal - hm->vdisplay - 2U : 0U) * h * 1000LL;
 	blankus = (u32)div_s64(tmp, pclk) & 0xfffU;
 	hs = &dev->heads[head];
 	full = !hs->hw_active || hs->hw_dpy_id != commit->dpy_id ||
@@ -6555,19 +6607,17 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	}
 
 	if (full) {
-		hw = m->hdisplay;
-		vw = m->vdisplay;
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_SCALER(head), 0U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_VP_SIZE_IN(head),
-				(vw << 16) | hw);
+				(in_h << 16) | in_w);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_VP_SIZE_OUT(head),
-				(vw << 16) | hw);
+				(out_h << 16) | out_w);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_VP_SIZE_OUT_MIN(head),
-				(vw << 16) | hw);
+				(out_h << 16) | out_w);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_PCLK(head), 0x00800000U | pclk);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
@@ -6576,7 +6626,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				NV_GT214_HEAD_OVERSCAN(head), 0U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_RASTER_SIZE(head),
-				(m->vtotal << 16) | m->htotal);
+				(hm->vtotal << 16) | hm->htotal);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_SYNC_END(head),
 				(vsync_e << 16) | hsync_e);
@@ -6626,8 +6676,8 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_CORE_SOR_CTRL(NV_GT214_SOR0),
 				(1U << head) |
-				((m->flags & DRM_MODE_FLAG_NHSYNC) ? (1U << 12) : 0U) |
-				((m->flags & DRM_MODE_FLAG_NVSYNC) ? (1U << 13) : 0U));
+				((hm->flags & DRM_MODE_FLAG_NHSYNC) ? (1U << 12) : 0U) |
+				((hm->flags & DRM_MODE_FLAG_NVSYNC) ? (1U << 13) : 0U));
 		dev->gt_clock_khz = pclk;
 	} else if (fmt_changed) {
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,

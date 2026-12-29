@@ -67,6 +67,7 @@
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_ioctl.h>
 #include <drm/drm_mode_config.h>
+#include <drm/drm_modes.h>
 #include <drm/drm_modeset_helper.h>
 #include <drm/drm_plane.h>
 #include <drm/drm_prime.h>
@@ -5187,6 +5188,83 @@ static int nv_rs_edid_read_block(void *context, u8 *buf, unsigned int block, siz
 }
 #endif
 
+/* stock divergence SD-gt214-kms: GT214 LVDS panels only lock to their native EDID
+ * raster, so lower resolutions are GPU-scaled onto that timing.  Advertise nouveau's
+ * fixed size list as CVT modes at the native refresh, bounded by the native size,
+ * so userspace can select them. */
+static const struct {
+	u16 hdisplay;
+	u16 vdisplay;
+} nv_rs_gt214_scaler_modes[] = {
+	{ 1920, 1200 },
+	{ 1920, 1080 },
+	{ 1680, 1050 },
+	{ 1600, 1200 },
+	{ 1400, 1050 },
+	{ 1280, 1024 },
+	{ 1280, 960 },
+	{ 1152, 864 },
+	{ 1024, 768 },
+	{ 800, 600 },
+	{ 720, 400 },
+	{ 640, 480 },
+	{ 640, 400 },
+	{ 640, 350 },
+};
+
+static struct drm_display_mode *
+nv_rs_conn_native_mode(struct drm_connector *connector)
+{
+	struct drm_display_mode *mode, *largest = NULL;
+	int high_w = 0, high_h = 0, high_v = 0;
+
+	list_for_each_entry(mode, &connector->probed_modes, head) {
+		if (mode->flags & DRM_MODE_FLAG_INTERLACE)
+			continue;
+		if (mode->type & DRM_MODE_TYPE_PREFERRED)
+			return mode;
+		if (mode->hdisplay < high_w)
+			continue;
+		if (mode->hdisplay == high_w && mode->vdisplay < high_h)
+			continue;
+		if (mode->hdisplay == high_w && mode->vdisplay == high_h &&
+		    drm_mode_vrefresh(mode) < high_v)
+			continue;
+		high_w = mode->hdisplay;
+		high_h = mode->vdisplay;
+		high_v = drm_mode_vrefresh(mode);
+		largest = mode;
+	}
+	return largest;
+}
+
+static int nv_rs_gt214_lvds_scaler_modes_add(struct drm_connector *connector)
+{
+	struct drm_display_mode *native = nv_rs_conn_native_mode(connector);
+	unsigned int i;
+	int count = 0;
+
+	if (!native)
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(nv_rs_gt214_scaler_modes); i++) {
+		u16 hdisplay = nv_rs_gt214_scaler_modes[i].hdisplay;
+		u16 vdisplay = nv_rs_gt214_scaler_modes[i].vdisplay;
+		struct drm_display_mode *mode;
+
+		if (hdisplay > native->hdisplay || vdisplay > native->vdisplay)
+			continue;
+		if (hdisplay == native->hdisplay && vdisplay == native->vdisplay)
+			continue;
+		mode = drm_cvt_mode(connector->dev, hdisplay, vdisplay,
+				    drm_mode_vrefresh(native), false, false, false);
+		if (!mode)
+			continue;
+		drm_mode_probed_add(connector, mode);
+		count++;
+	}
+	return count;
+}
+
 static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 				    struct nv_rs_kms_device *kms)
 {
@@ -5241,6 +5319,9 @@ static int nv_rs_conn_get_modes_kms(struct drm_connector *connector,
 		count = drm_add_modes_noedid(connector, 1920, 1080);
 		drm_set_preferred_mode(connector, 1920, 1080);
 	}
+	if (to_nv_drm_dev(connector->dev)->caps.disp_class == 0x8570U &&
+	    connector->connector_type == DRM_MODE_CONNECTOR_LVDS)
+		count += nv_rs_gt214_lvds_scaler_modes_add(connector);
 	return count;
 }
 
