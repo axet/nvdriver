@@ -39,10 +39,34 @@ nouveau owned the card:
 - `lspci`: BAR0 16 MiB, BAR1 256 MiB, BAR3 32 MiB; LVDS 1680x1050,
   DP-1 disconnected; no Intel display controller in `lspci`.
 
+## Exported RM-control catalogue
+
+`tools/decode_rmapi_tables.py` recovers the 340 exported-control tables from
+the same `nv-kernel.o`:
+
+- Each exported method record is 16 bytes in `.rodata`:
+  `{method_id u32 +0, flags_size u32 +4, handler u64 +8}`.  The low 16 bits
+  of `flags_size` are the parameter size and the high 16 bits are flags.
+- Each table is a contiguous 16-byte-aligned `.rodata` run terminated by a
+  zero handler pointer with `flags_size = 0xffff`.  Zero-id placeholder
+  records with a non-zero handler stay in the table.
+- The upper 16 bits of every non-zero method ID name the external class ID.
+  The table's constructor wrapper in `.text` loads its `.rodata` pointer as
+  `rsi` and tail-jumps to `_nv015090rm`; `_nv015092rm` passes it to the
+  lookup at `0x519d60`.
+- 47 classes, 49 method tables (two classes have two tables; `0x307c` has
+  two per-chip handlers for the same ID), 997 exported methods, 992 distinct
+  method IDs.  `evidence/Tesla340RmControlCatalogue.{json,txt}` are the
+  committed metadata fixtures; `src/nvidia/src/rmapi/tesla340_tables.rs` is
+  generated from the JSON and exposed offline through
+  `rmapi::tesla340_abi`.
+
 ## Status
 
 - `chip-tuples.json` and `provenance.json` are extracted fixtures for the
-  `hardware::GT216_CHIPS` overlay.
-- The Rust pre-GSP HAL, R340 userspace ABI profile and display path are not
-  ported yet; GT216 is admitted fail-closed alongside Kepler (diagnostic
-  inventory only, named `pci_target`, first open `-EOPNOTSUPP`).
+  `hardware::GT216_CHIPS` overlay; `rmapi::tesla340_abi` exposes the offline
+  control metadata.
+- The Rust pre-GSP HAL, runtime R340 userspace ABI profile, allocation
+  resource metadata and display path are not ported yet; GT216 is admitted
+  fail-closed alongside Kepler (diagnostic inventory only, named
+  `pci_target`, first open `-EOPNOTSUPP`).

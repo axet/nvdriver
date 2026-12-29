@@ -59,6 +59,8 @@ pub mod server;
 pub mod slab;
 pub mod status;
 pub mod system;
+pub mod tesla340_abi;
+mod tesla340_tables;
 pub mod util_log;
 pub mod vaspace;
 

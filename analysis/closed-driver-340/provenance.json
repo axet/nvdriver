@@ -30,6 +30,25 @@
  "evidence": [
   "REA procedure_pseudo_code rm_is_supported_device on 340.108 nv-kernel.o reads PMC_BOOT_0/PMC_BOOT_42 (BAR0 0x0/0xa00) and passes them to the chip gate",
   "REA procedure_pseudo_code rm_is_legacy_arch and rm_is_legacy_device bound the legacy product/chip tables",
-  "gpio/sysfs resource0 read-only mmap on mbp62: boot0=0x0a5480a2, boot42=0x0a5a2309"
- ]
+  "gpio/sysfs resource0 read-only mmap on mbp62: boot0=0x0a5480a2, boot42=0x0a5a2309",
+  "REA procedure_assembly/procedure_pseudo_code _nv015090rm, _nv015092rm and lookup at 0x519d60: exported tables are 16-byte {id, flags_size, handler} records terminated by zero handler with flags_size 0xffff",
+  "analysis/closed-driver-340/tools/decode_rmapi_tables.py recovered 49 .text-referenced method tables (997 exported methods, 992 distinct ids)"
+ ],
+ "rm_control_catalogue": {
+  "json": "analysis/closed-driver-340/evidence/Tesla340RmControlCatalogue.json",
+  "json_sha256": "6166028ba098af6efb341af1ea8375584bc2a165f31ba68c4306db7b79e7808c",
+  "text": "analysis/closed-driver-340/evidence/Tesla340RmControlCatalogue.txt",
+  "text_sha256": "fff735554c8b34dcc9544eef92567c7edf01ef9edc0fe752274e3d0fc873bf76",
+  "counts": {
+   "classes": 47,
+   "method_tables": 49,
+   "exported_methods": 997,
+   "distinct_method_ids": 992
+  },
+  "layout": {
+   "method_record_size": 16,
+   "method_record": "id u32 +0, flags_size u32 +4, handler u64 +8",
+   "flags_size": "parameter_size low16, flags high16"
+  }
+ }
 }
