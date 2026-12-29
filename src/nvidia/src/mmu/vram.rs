@@ -232,6 +232,28 @@ pub fn read_kepler_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Optio
     (total_mb != 0).then_some(total_mb << 20)
 }
 
+/// `NV_PFB_CSTATUS` word read by the 340.108 GT216/Tesla 2.0 FB setup
+/// (`_nv007078rm` at `.text+0x239e10`).  The 340 function reads it twice,
+/// taking `[31:20]` as the MiB count and bit 0 as an extra 4096 MiB:
+/// `size_mb = (raw >> 20) | ((raw & 1) << 12)`.  On the mbp62 GT216M it
+/// reads `0x20000000`, i.e. 512 MiB.
+pub const TESLA2_FB_CSTATUS: u32 = 0x0010_020c;
+
+/// Read the 340.108 GT216/Tesla 2.0 physical framebuffer size from
+/// [`TESLA2_FB_CSTATUS`].
+///
+/// This is the raw capacity word from `_nv007078rm` before that function's
+/// later engine-side subtraction/override; zero, `0xffffffff` and
+/// `0xbadf....` read back as unreadable, matching the other family readers.
+pub fn read_tesla2_fb_bytes(mut read32: impl FnMut(u32) -> Option<u32>) -> Option<u64> {
+    let raw = read32(TESLA2_FB_CSTATUS)?;
+    if raw == 0 || raw == 0xffff_ffff || (raw >> 20) == 0xbad {
+        return None;
+    }
+    let mb = (raw >> 20) | ((raw & 1) << 12);
+    (mb != 0).then_some(u64::from(mb) << 20)
+}
+
 /// Lower + upper range of `0x100ce0` as GM10x/GM20x RM programs it (`_nv046003rm`): lower
 /// scale `[3:0]` / magnitude `[9:4]` (with the ECC one-sixteenth of [`usable_bytes`]) plus upper
 /// scale `[13:10]` / magnitude `[19:14]`. On a GTX 970 `0x20581386` is 3584 + 512 MiB.
@@ -255,7 +277,8 @@ pub enum VramSizing {
     /// Kepler GK10x/GK11x: per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP
     /// `NUM_FBPAS` partitions, measured on GK107 silicon (probe #2), no fallback.
     Kepler,
-    /// Tesla 2.0 GT216: sizing is not ported from 340.108 yet.
+    /// Tesla 2.0 GT216: 340.108 `_nv007078rm` reads `NV_PFB_CSTATUS` at
+    /// `0x10020c` and forms the MiB count `(raw >> 20) | ((raw & 1) << 12)`.
     Gt216,
 }
 
@@ -275,7 +298,9 @@ impl VramSizing {
     }
 }
 
-/// Tiered VRAM sizing across Kepler–Blackwell:
+/// Tiered VRAM sizing across Tesla 2.0–Blackwell:
+/// - Tesla 2.0 GT216: 340.108 `NV_PFB_CSTATUS` word at `0x10020c`
+///   ([`read_tesla2_fb_bytes`]); no `0x100ce0` or CSTATUS fallback.
 /// - Kepler (GK10x): per-FBPA `NV_PFBPA_CSTATUS` sum over the PTOP `NUM_FBPAS`
 ///   partitions ([`read_kepler_fb_bytes`]); measured on GK107 silicon, no fallback.
 /// - Maxwell (`GM10x`/`GM20x`): `_nv005925rm` wires `_nv041677rm` (NOT_SUPPORTED, no read); the
@@ -302,7 +327,7 @@ pub fn read_vram_bytes(
 ) -> Option<u64> {
     let valid = |v: u32| v != 0 && v != 0xffff_ffff && (v >> 20) != 0xbad;
     let bytes = match sizing {
-        VramSizing::Gt216 => return None,
+        VramSizing::Gt216 => read_tesla2_fb_bytes(&mut read32)?,
         VramSizing::Kepler => read_kepler_fb_bytes(&mut read32)?,
         VramSizing::MaxwellFbpa { gm20x } => {
             // An implausible sum (e.g. a nonzero total below 64 MiB) must still reach the
@@ -1378,6 +1403,24 @@ mod tests {
             read_usable_bytes(|_| Err::<u32, _>(NvStatus(0x65))),
             Err(NvStatus(0x65))
         );
+        // Tesla 2.0 GT216 340.108 `_nv007078rm`: NV_PFB_CSTATUS 0x10020c gives
+        // MiB = (raw >> 20) | ((raw & 1) << 12).  mbp62's GT216M reads 0x20000000.
+        assert_eq!(
+            read_vram_bytes_for_family(crate::gpu::chip_arch::ArchFamily::Tesla2, |reg| {
+                (reg == TESLA2_FB_CSTATUS).then_some(0x2000_0000)
+            }),
+            Some(512 << 20)
+        );
+        assert_eq!(
+            read_vram_bytes_for_family(crate::gpu::chip_arch::ArchFamily::Tesla2, |reg| {
+                (reg == TESLA2_FB_CSTATUS).then_some(0x2000_0001)
+            }),
+            Some(0x1200u64 << 20)
+        );
+        assert_eq!(read_tesla2_fb_bytes(|_| Some(0)), None);
+        assert_eq!(read_tesla2_fb_bytes(|_| Some(0xffff_ffff)), None);
+        assert_eq!(read_tesla2_fb_bytes(|_| Some(0xbadf_0000)), None);
+        assert_eq!(read_tesla2_fb_bytes(|_| None), None);
     }
     #[test]
     fn discovered_protection_ranges_and_owned_allocator_never_overlap() {

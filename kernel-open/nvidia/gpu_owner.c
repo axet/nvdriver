@@ -2269,6 +2269,13 @@ void nv_rs_hardware_inventory_log(struct nv_rs_pci *pci, u32 offset, u32 value)
         return;
     dev_info(nv_rs_pci_device(pci), "inventory %06x %08x\n", offset, value);
 }
+void nv_rs_hardware_inventory_vram(struct nv_rs_pci *pci, u64 bytes)
+{
+    if (!pci)
+        return;
+    dev_info(nv_rs_pci_device(pci), "inventory vram %llu bytes (%llu MiB)\n",
+             (unsigned long long)bytes, (unsigned long long)(bytes >> 20));
+}
 void nv_rs_hardware_inventory_firmware(struct nv_rs_pci *pci, int error, u32 records, u32 bytes)
 {
     if (!pci)

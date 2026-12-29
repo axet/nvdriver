@@ -35,6 +35,8 @@ bool nv_rs_nvlink_enabled(void) { return false; }
 bool nv_rs_disable_ecc(void) { return false; }
 void nv_rs_hardware_inventory_log(void *pci, u32 off, u32 value)
 { (void)pci; (void)off; (void)value; }
+void nv_rs_hardware_inventory_vram(void *pci, u64 bytes)
+{ (void)pci; (void)bytes; }
 void nv_rs_hardware_inventory_firmware(void *pci, int error, u32 records, u32 bytes)
 { (void)pci; (void)error; (void)records; (void)bytes; }
 void nv_rs_clock_system_time(u32 *seconds, u32 *microseconds)

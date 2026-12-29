@@ -100,11 +100,27 @@ unchecked status.  `tools/generate_tesla340_parents.py` renders this into
 `src/nvidia/src/rmapi/tesla340_parents.rs` exposed through
 `rmapi::tesla340_abi::find_parent_rule`.
 
+## GT216 VRAM sizing
+
+The 340.108 GPU HAL template used by the Tesla/Tesla 2.0 family entries carries
+`_nv007078rm` at template offset `+0xf08` (`.rodata+0x21848`).  It reads
+`NV_PFB_CSTATUS` at BAR0 `0x10020c` and forms the MiB count
+`(raw >> 20) | ((raw & 1) << 12)`, then scales by `0x100000` before later
+engine-side subtraction.  On mbp62 (`10de:0a29`) the register reads
+`0x20000000` = 512 MiB, while the Pascal/Kepler/Maxwell words `0x100ce0` and
+`0x11020c` read zero.  `mmu::vram::VramSizing::Gt216` implements this exact
+formula and the diagnostic inventory path logs the raw register and decoded
+capacity under `hardware_inventory=1`.
+
 ## Status
 
 - `chip-tuples.json` and `provenance.json` are extracted fixtures for the
   `hardware::GT216_CHIPS` overlay; `rmapi::tesla340_abi` exposes the offline
   control, allocation-parameter, class-descriptor and parent-rule metadata.
-- The Rust pre-GSP HAL, runtime R340 userspace ABI profile and display path
-  are not ported yet; GT216 is admitted fail-closed alongside Kepler
-  (diagnostic inventory only, named `pci_target`, first open `-EOPNOTSUPP`).
+- GT216 first open reads and logs the 340-derived VRAM size in diagnostic
+  inventory mode.  Live on mbp62 (2026-12-29) the new driver logged
+  `inventory 10020c 20000000` and `inventory vram 536870912 bytes
+  (512 MiB)`, matching nouveau's independent `fb: 512 MiB GDDR3` report.
+  The Rust pre-GSP HAL, runtime R340 userspace ABI profile and display path
+  are not ported yet, so first open remains fail-closed with `-EOPNOTSUPP`
+  (named `pci_target` plus `hardware_inventory=1`).

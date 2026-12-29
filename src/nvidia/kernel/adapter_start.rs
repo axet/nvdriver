@@ -88,6 +88,7 @@ unsafe extern "C" {
     fn nv_rs_pci_bar2_map(pci: *mut core::ffi::c_void, bytes: u64) -> i32;
     fn nv_rs_pci_bar2_unmap(pci: *mut core::ffi::c_void);
     fn nv_rs_hardware_inventory_log(pci: *mut core::ffi::c_void, offset: u32, value: u32);
+    fn nv_rs_hardware_inventory_vram(pci: *mut core::ffi::c_void, bytes: u64);
     fn nv_rs_hardware_inventory_firmware(
         pci: *mut core::ffi::c_void,
         error: i32,
@@ -312,6 +313,42 @@ fn log_register_inventory(lease: &GpuLease) -> Result<(), i32> {
             let value = guard.read(offset)?;
             unsafe { nv_rs_hardware_inventory_log(guard.pci_token(), offset, value) };
         }
+    }
+    Ok(())
+}
+
+/// Read-only Tesla 2.0 (`GT216`) registers logged when `hardware_inventory=1`.
+///
+/// 340.108 `_nv007078rm` reads `NV_PFB_CSTATUS` at `0x10020c`: bits `[31:20]`
+/// are the MiB count and bit 0 adds 4096 MiB. No write is made.
+static TESLA2_INVENTORY: [(u32, u32); 3] = [
+    (0x0000_0000, 2), // PMC_BOOT_0/1
+    (0x0000_0a00, 1), // PMC_BOOT_42
+    (0x0010_020c, 1), // NV_PFB_CSTATUS, GT216 framebuffer size word
+];
+
+/// Diagnostic only: read GT216 identity/size and log the 340-derived VRAM
+/// capacity. No write is made.
+fn log_tesla2_inventory(lease: &GpuLease) -> Result<(), i32> {
+    let mut guard = unsafe { lease.lock_register_io() }?;
+    let pci = guard.pci_token();
+    for &(first, count) in TESLA2_INVENTORY.iter() {
+        for index in 0..count {
+            let offset = first + index * 4;
+            let value = guard.read(offset)?;
+            // SAFETY: `pci` is the live token of `guard`'s lease; the callee
+            // only logs the immediate words.
+            unsafe { nv_rs_hardware_inventory_log(pci, offset, value) };
+        }
+    }
+    let bytes = nv_rs_core::mmu::vram::read_vram_bytes_for_family(
+        nv_rs_core::gpu::chip_arch::ArchFamily::Tesla2,
+        |reg| guard.read(reg).ok(),
+    );
+    if let Some(bytes) = bytes {
+        // SAFETY: `pci` is the live token of `guard`'s lease; the callee only
+        // logs the immediate byte count.
+        unsafe { nv_rs_hardware_inventory_vram(pci, bytes) };
     }
     Ok(())
 }
@@ -4874,7 +4911,9 @@ pub unsafe extern "C" fn nv_rs_gpu_first_open(key: *const gpu_registry::Key) -> 
                     if nv_rs_hardware_inventory() {
                         if legacy_profile.id.is_kepler() {
                             log_kepler_inventory(&lease)?;
-                        } else if !legacy_profile.id.is_tesla2() {
+                        } else if legacy_profile.id.is_tesla2() {
+                            log_tesla2_inventory(&lease)?;
+                        } else {
                             log_register_inventory(&lease)?;
                         }
                     }
