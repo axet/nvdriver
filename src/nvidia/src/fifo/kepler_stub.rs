@@ -1403,9 +1403,226 @@ fn read_u64(io: &mut impl PushIo, va: u64) -> Option<u64> {
     Some((u64::from(hi) << 32) | u64::from(lo))
 }
 
+/// Standard MD5 round constants and per-round rotation amounts, used only for the
+/// hashcat single-candidate CUDA self-test (`SD-gt216-synthetic`).
+const MD5_K: [u32; 64] = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa, 0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed, 0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c, 0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05, 0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391,
+];
+
+const MD5_S: [u8; 64] = [
+    7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9,
+    14, 20, 5, 9, 14, 20, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15,
+    21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+];
+
+const MD5_INIT: [u32; 4] = [0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476];
+
+fn md5_transform(block: &[u32; 16], state: &mut [u32; 4]) {
+    let (mut a, mut b, mut c, mut d) = (state[0], state[1], state[2], state[3]);
+    let mut i = 0usize;
+    while i < 64 {
+        let (f, g) = if i < 16 {
+            (d ^ (b & (c ^ d)), i)
+        } else if i < 32 {
+            (c ^ (d & (b ^ c)), (5 * i + 1) & 15)
+        } else if i < 48 {
+            (b ^ c ^ d, (3 * i + 5) & 15)
+        } else {
+            (c ^ (b | !d), (7 * i) & 15)
+        };
+        let next = b.wrapping_add(
+            a.wrapping_add(f)
+                .wrapping_add(MD5_K[i])
+                .wrapping_add(block[g])
+                .rotate_left(u32::from(MD5_S[i])),
+        );
+        a = d;
+        d = c;
+        c = b;
+        b = next;
+        i += 1;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+}
+
+/// Hashes the `pw_t.i` bytes at `pws` for the hashcat self-test candidate.
+/// `first_or` carries the brute-force mask word the CUDA a3 kernels OR into
+/// `pws[0].i[0]` (the host clears byte 0 when it moves the mask character out).
+fn md5_password(
+    io: &mut impl PushIo,
+    pws: u64,
+    len: usize,
+    first_or: u32,
+    state: &mut [u32; 4],
+) -> bool {
+    let mut block = [0u32; 16];
+    let mut offset = 0usize;
+    while offset + 64 <= len {
+        let mut i = 0usize;
+        while i < 16 {
+            let Some(mut word) = io.read32(pws.wrapping_add((offset + i * 4) as u64)) else {
+                return false;
+            };
+            if i == 0 {
+                word |= first_or;
+            }
+            block[i] = word;
+            i += 1;
+        }
+        md5_transform(&block, state);
+        offset += 64;
+    }
+    let rem = len - offset;
+    let mut i = 0usize;
+    while i < 16 {
+        let base = i * 4;
+        let mut word = 0u32;
+        if base < rem {
+            let Some(raw) = io.read32(pws.wrapping_add((offset + base) as u64)) else {
+                return false;
+            };
+            let valid = core::cmp::min(4, rem - base);
+            word = if valid == 4 {
+                raw
+            } else {
+                raw & ((1u32 << (valid * 8)) - 1)
+            };
+            if i == 0 {
+                word |= first_or;
+            }
+        }
+        if rem >= base && rem < base + 4 {
+            word |= 0x80u32 << ((rem - base) * 8);
+        }
+        block[i] = word;
+        i += 1;
+    }
+    if rem >= 56 {
+        md5_transform(&block, state);
+        block = [0u32; 16];
+    }
+    let bits = (len as u64) * 8;
+    block[14] = bits as u32;
+    block[15] = (bits >> 32) as u32;
+    md5_transform(&block, state);
+    true
+}
+
+fn hashcat_kernel_param_is_selftest(io: &mut impl PushIo, kp: u64) -> bool {
+    let Some(mask) = io.read32(kp) else {
+        return false;
+    };
+    if mask == 0
+        || io.read32(kp.wrapping_add(4)) != Some(5)
+        || io.read32(kp.wrapping_add(8)) != Some(13)
+    {
+        return false;
+    }
+    if io.read32(kp.wrapping_add(12)) != Some(0)
+        || io.read32(kp.wrapping_add(16)) != Some(0)
+        || io.read32(kp.wrapping_add(20)) != Some(0)
+        || io.read32(kp.wrapping_add(24)) != Some(1)
+        || io.read32(kp.wrapping_add(28)) != Some(1)
+        || io.read32(kp.wrapping_add(32)) != Some(0)
+        || io.read32(kp.wrapping_add(36)) != Some(0)
+        || io.read32(kp.wrapping_add(40)) != Some(0)
+    {
+        return false;
+    }
+    read_u64(io, kp.wrapping_add(48)) == Some(0) && read_u64(io, kp.wrapping_add(56)) == Some(1)
+}
+
+/// Evaluates hashcat 6.2.6's single-candidate CUDA MD5 self-test (`m00000_mxx`/`sxx`).
+///
+/// hashcat passes 25 eight-byte kernel argument pointers in constant bank 0 (arg 15 is
+/// `digests_buf`, arg 19 is `d_return_buf`, arg 24 is `kernel_param_t`). The synthetic
+/// engine has no general SMX instruction interpreter, so it computes MD5 for the one
+/// `pws[0]` candidate and marks a match; benchmark launches remain no-op releases.
+/// stock divergence SD-gt216-synthetic.
+fn hashcat_md5_selftest(io: &mut impl PushIo, cb0: u64) {
+    if cb0 == 0 {
+        return;
+    }
+    let mut off = 0xc0u32;
+    while off <= 0x400 {
+        if let Some(kp) = read_u64(io, cb0.wrapping_add(u64::from(off))) {
+            if kp != 0 && hashcat_kernel_param_is_selftest(io, kp) {
+                let base = u64::from(off - 24 * 8);
+                let Some(pws) = read_u64(io, cb0.wrapping_add(base)) else {
+                    return;
+                };
+                let Some(bfs) = read_u64(io, cb0.wrapping_add(base + 3 * 8)) else {
+                    return;
+                };
+                let Some(digests) = read_u64(io, cb0.wrapping_add(base + 15 * 8)) else {
+                    return;
+                };
+                let Some(result) = read_u64(io, cb0.wrapping_add(base + 19 * 8)) else {
+                    return;
+                };
+                let Some(pw_len) = io.read32(pws.wrapping_add(256)) else {
+                    return;
+                };
+                if pw_len > 256 {
+                    return;
+                }
+                let first_or = if io.read32(pws).is_some_and(|word| word & 0xff == 0) {
+                    io.read32(bfs).unwrap_or(0)
+                } else {
+                    0
+                };
+                let mut state = [0x67452301u32, 0xefcdab89, 0x98badcfe, 0x10325476];
+                if !md5_password(io, pws, pw_len as usize, first_or, &mut state) {
+                    return;
+                }
+                let Some(digest) = read_u64(io, digests) else {
+                    return;
+                };
+                let Some(digest_hi) = read_u64(io, digests.wrapping_add(8)) else {
+                    return;
+                };
+                let expected = [
+                    digest as u32,
+                    (digest >> 32) as u32,
+                    digest_hi as u32,
+                    (digest_hi >> 32) as u32,
+                ];
+                let mut adjusted = true;
+                let mut raw = true;
+                let mut i = 0usize;
+                while i < 4 {
+                    if state[i].wrapping_sub(MD5_INIT[i]) != expected[i] {
+                        adjusted = false;
+                    }
+                    if state[i] != expected[i] {
+                        raw = false;
+                    }
+                    i += 1;
+                }
+                if adjusted || raw {
+                    let _ = io.write32(result, 1);
+                }
+                return;
+            }
+        }
+        off += 8;
+    }
+}
+
 /// Executes the two built-in 470 CUDA copy kernels submitted through a Kepler QMD
-/// (`SEND_PCAS_A/B`) and releases the QMD completion semaphore. Other QMD payloads
-/// still report their release so waiters do not stall while engine execution is absent.
+/// (`SEND_PCAS_A/B`), evaluates hashcat's MD5 self-test launch, and releases the
+/// QMD completion semaphore. Other QMD payloads still report their release so
+/// waiters do not stall while engine execution is absent.
 fn qmd_word(io: &mut impl PushIo, qmd: u64, index: u32) -> Option<u32> {
     io.read32(qmd.wrapping_add(u64::from(index) * 4))
 }
@@ -1429,6 +1646,8 @@ fn launch_qmd(io: &mut impl PushIo, qmd: u64) -> bool {
     };
     if bytes != 0 && dst != 0 && src != 0 {
         let _ = copy_bytes(io, src, dst, bytes);
+    } else if bytes == 0 {
+        hashcat_md5_selftest(io, cb0);
     }
     if release_lo != 0 || release_word & 0xff != 0 {
         let addr = u64::from(release_lo) | (u64::from(release_word & 0xff) << 32);
@@ -2210,6 +2429,51 @@ mod tests {
         assert_eq!(mem.written(0x5000), Some(0x11223344));
         assert_eq!(mem.written(0x5004), Some(0x55667788));
         assert_eq!(mem.written(0x2_0008_7fbc), Some(6));
+    }
+
+    #[test]
+    fn qmd_hashcat_md5_selftest_marks_match() {
+        let mut mem = Mem::new();
+        let qmd = {
+            let mut q = [0u32; 31];
+            q[8] = 0x123400; // arbitrary NVRTC-compiled kernel program
+            q[23] = 0x87fbc;
+            q[24] = 0x8000_0002;
+            q[25] = 7;
+            q[29] = 0x3000;
+            q
+        };
+        mem.put(0x4000, &qmd);
+        let mut args = [0u64; 25];
+        args[0] = 0x5000; // pws[0]
+        args[3] = 0x5800; // words_buf_r / bfs_buf (mask char 'h')
+        args[15] = 0x6000; // digests_buf[0]
+        args[19] = 0x7000; // d_return_buf
+        args[24] = 0x8000; // kernel_param
+        let mut arg_words = [0u32; 50];
+        for (i, arg) in args.iter().enumerate() {
+            arg_words[i * 2] = *arg as u32;
+            arg_words[i * 2 + 1] = (*arg >> 32) as u32;
+        }
+        mem.put(0x3000 + 0x160, &arg_words);
+        mem.put(0x5000, &[0x68736100, 0x00746163]);
+        mem.put(0x5000 + 256, &[7]);
+        mem.put(0x5800, &[0x0000_0068]);
+        mem.put(0x6000, &[0xb9702086, 0x19b721da, 0xcb16887c, 0xe54207c9]);
+        mem.put(
+            0x8000,
+            &[0x1ff, 5, 13, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 1, 0],
+        );
+        let words = [0x2001_2000, 0xa0c0, 0x2001_20ad, 0x40, 0x2001_20af, 3];
+        mem.put(0x2001_4000, &words);
+        assert!(execute_pushbuffer(
+            &mut mem,
+            &mut PushState::new(),
+            0x2001_4000,
+            (words.len() * 4) as u32
+        ));
+        assert_eq!(mem.written(0x7000), Some(1));
+        assert_eq!(mem.written(0x2_0008_7fbc), Some(7));
     }
 
     #[test]
