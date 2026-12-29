@@ -16,6 +16,11 @@
 //! * `_nv015092rm` / the lookup at 0x519d60 searches a class table by full
 //!   method ID and checks a non-zero parameter-size word against the request
 //!   size (`0x25` on mismatch).
+//! * The older 340 allocation path looks a class up in the 133-row
+//!   `.rodata+0x17c3c0` descriptor table (110 live classes, 23 empty rows),
+//!   with 64-byte rows carrying pre/alloc/post/free `.text` handlers and raw
+//!   class flag words.  All live rows use the same internal and external
+//!   class ID; three fallback descriptors follow the table.
 //!
 //! All handlers are still unported: [`Tesla340RmApi::dispatch_offline`] refuses
 //! every command with `NOT_SUPPORTED` and leaves the parameter block untouched.
@@ -23,6 +28,10 @@
 use crate::rmapi::status;
 use nv_rs_abi::NvStatus;
 
+pub use super::tesla340_classes::{
+    Tesla340ClassInfo, Tesla340FallbackClassInfo, CLASS_INFO, CLASS_JSON_SHA256, EMPTY_ROW_COUNT,
+    FALLBACKS, LIVE_CLASSES, TABLE_COUNT_OFFSET, TABLE_RODATA_OFFSET, TABLE_ROWS,
+};
 pub use super::tesla340_resources::{
     Tesla340ResourceParameter, RESOURCE_JSON_SHA256, RESOURCE_PARAMETERS,
 };
@@ -82,6 +91,19 @@ pub fn find_resource_parameter(class_id: u16) -> Option<&'static Tesla340Resourc
         .binary_search_by(|row| row.class_id.cmp(&class_id))
         .ok()?;
     RESOURCE_PARAMETERS.get(index)
+}
+
+/// Find a live 340 RM class descriptor by its external class ID.
+///
+/// Classes absent from the 133-row static table (for example `0x90c0`) are
+/// not generic `NV_ESC_RM_ALLOC` classes; callers must use the appropriate
+/// memory/internal allocation path.  The empty `0xffffffff` rows are not
+/// indexed here.
+pub fn find_class_info(class_id: u16) -> Option<&'static Tesla340ClassInfo> {
+    let index = CLASS_INFO
+        .binary_search_by(|row| row.class_id.cmp(&class_id))
+        .ok()?;
+    CLASS_INFO.get(index)
 }
 
 /// Resolve the 340 allocation parameter-size gate for `class_id`.
@@ -289,6 +311,144 @@ mod tests {
             (16, false)
         );
         assert!(find_resource_parameter(0xffff).is_none());
+    }
+
+    #[test]
+    fn class_descriptors_match_the_340_table() {
+        assert_eq!(
+            CLASS_JSON_SHA256,
+            "144b4a51f7a3a13fa5d6c477cb14fcda941baffcf9c1c50da1c1ad0f7eaf12c8"
+        );
+        assert_eq!(TABLE_ROWS, 133);
+        assert_eq!(LIVE_CLASSES, 110);
+        assert_eq!(EMPTY_ROW_COUNT, 23);
+        assert_eq!(TABLE_RODATA_OFFSET, 0x17c3c0);
+        assert_eq!(TABLE_COUNT_OFFSET, 0x17e500);
+        assert_eq!(CLASS_INFO.len(), LIVE_CLASSES as usize);
+        for pair in CLASS_INFO.windows(2) {
+            assert!(pair[0].class_id < pair[1].class_id);
+        }
+        for row in &CLASS_INFO {
+            assert_eq!(row.internal_class_id, u32::from(row.class_id));
+            assert_ne!(row.alloc_handler, 0);
+            assert_ne!(row.pre_handler, 0);
+            assert_ne!(row.post_handler, 0);
+            assert_ne!(row.free_handler, 0);
+        }
+
+        let root = find_class_info(0x41).expect("root class");
+        assert_eq!(
+            (
+                root.alloc_handler,
+                root.pre_handler,
+                root.post_handler,
+                root.free_handler,
+                root.flags,
+                root.teardown_flags,
+            ),
+            (0x4ff9d0, 0x4ff780, 0x4ff7b0, 0x504780, 0, 1)
+        );
+        let device = find_class_info(0x80).expect("device class");
+        assert_eq!(
+            (
+                device.alloc_handler,
+                device.free_handler,
+                device.flags,
+                device.teardown_flags,
+            ),
+            (0x4ffc30, 0x504ae0, 0, 1)
+        );
+        let subdevice = find_class_info(0x2080).expect("subdevice class");
+        assert_eq!(
+            (
+                subdevice.alloc_handler,
+                subdevice.free_handler,
+                subdevice.flags,
+                subdevice.teardown_flags,
+            ),
+            (0x4fff60, 0x5051a0, 0, 1)
+        );
+        let display = find_class_info(0x73).expect("display class");
+        assert_eq!(
+            (display.alloc_handler, display.free_handler, display.flags),
+            (0x503a70, 0x505f10, 1)
+        );
+        let channel = find_class_info(0x906f).expect("channel class");
+        assert_eq!(
+            (
+                channel.alloc_handler,
+                channel.pre_handler,
+                channel.free_handler
+            ),
+            (0x501350, 0x4ff7e0, 0x506270)
+        );
+        let typed_parent = find_class_info(0x208f).expect("device-parented class");
+        assert_eq!(
+            (
+                typed_parent.alloc_handler,
+                typed_parent.pre_handler,
+                typed_parent.free_handler,
+            ),
+            (0x500030, 0x4ff8b0, 0x505620)
+        );
+        assert!(find_class_info(0x90c0).is_none());
+        assert!(find_class_info(0xffff).is_none());
+
+        assert_eq!(FALLBACKS.len(), 3);
+        assert_eq!(
+            (
+                FALLBACKS[0].role,
+                FALLBACKS[0].section_offset,
+                FALLBACKS[0].class_id,
+                FALLBACKS[0].alloc_handler,
+                FALLBACKS[0].free_handler,
+                FALLBACKS[0].flags,
+            ),
+            (
+                "class4-parent-type9",
+                0x17e520,
+                0x0004,
+                0x503370,
+                0x5057f0,
+                0
+            )
+        );
+        assert_eq!(
+            (
+                FALLBACKS[1].role,
+                FALLBACKS[1].section_offset,
+                FALLBACKS[1].class_id,
+                FALLBACKS[1].alloc_handler,
+                FALLBACKS[1].free_handler,
+                FALLBACKS[1].flags,
+            ),
+            (
+                "class4-parent-type10",
+                0x17e560,
+                0x0000,
+                0x503600,
+                0x5075f0,
+                1
+            )
+        );
+        assert_eq!(
+            (
+                FALLBACKS[2].role,
+                FALLBACKS[2].section_offset,
+                FALLBACKS[2].class_id,
+                FALLBACKS[2].alloc_handler,
+                FALLBACKS[2].pre_handler,
+                FALLBACKS[2].free_handler,
+            ),
+            (
+                "missing-class-default",
+                0x17e5a0,
+                0x0030,
+                0x4fddc0,
+                0x4fddd0,
+                0x4fdf00
+            )
+        );
     }
 
     #[test]

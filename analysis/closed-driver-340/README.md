@@ -72,12 +72,28 @@ word into request `+0x14` and rejects a missing required pointer with `0x0d`.
 committed fixture and `src/nvidia/src/rmapi/tesla340_resources.rs` exposes it
 offline through `rmapi::tesla340_abi`.
 
+## Class descriptors
+
+`tools/extract_class_metadata.py` decodes the old 340 RM class-descriptor
+table at `.rodata + 0x17c3c0`: 133 rows of 64 bytes (count word `0x85` at
+`.rodata + 0x17e500`), with 110 live class rows and 23 empty `0xffffffff`
+rows.  Each live row carries the class ID, the matching internal class ID
+(`+0x28`), pre/alloc/post/free `.text` handlers and two raw flag words.
+Three fallback descriptors follow the table at `.rodata + 0x17e520`,
+`+0x17e560` and `+0x17e5a0`; the class lookup misses in `FUN_005fdde0`
+select them from the parent handle record type.  `evidence/
+Tesla340ClassMetadata.json` is the committed fixture and
+`src/nvidia/src/rmapi/tesla340_classes.rs` exposes it offline through
+`rmapi::tesla340_abi`.
+
 ## Status
 
 - `chip-tuples.json` and `provenance.json` are extracted fixtures for the
   `hardware::GT216_CHIPS` overlay; `rmapi::tesla340_abi` exposes the offline
-  control and allocation-parameter metadata.
-- The Rust pre-GSP HAL, runtime R340 userspace ABI profile, full parent/
-  resource descriptors and display path are not ported yet; GT216 is admitted
+  control, allocation-parameter and class-descriptor metadata.
+- Parent validation is distributed across the pre-handlers and class
+  constructors (340 has no centralized allowed-parent table), and still has
+  to be recovered per class.  The Rust pre-GSP HAL, runtime R340 userspace
+  ABI profile and display path are not ported yet; GT216 is admitted
   fail-closed alongside Kepler (diagnostic inventory only, named
   `pci_target`, first open `-EOPNOTSUPP`).
