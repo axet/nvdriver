@@ -580,9 +580,11 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_GT214_VRAM_BITMAP_WORDS      64U
 #define NV_GT214_HANDLE_VRAM            0xf0000001U
 #define NV_GT214_HANDLE_FB_LINEAR       0xfb000000U
+#define NV_GT214_HANDLE_FB_SYSTEM       0xfb000001U
 #define NV_GT214_CTX_CORE               0x00001000U
 #define NV_GT214_CTX_BASE               0x00001020U
 #define NV_GT214_CTX_FB                 0x00001040U
+#define NV_GT214_CTX_FB_SYSTEM          0x00001060U
 #define NV_GT214_CH_CORE                0U
 #define NV_GT214_CH_BASE                1U
 #define NV_GT214_SOR0                   0U
@@ -665,8 +667,9 @@ static bool nv_rs_sysfs_nvidia_modeset_linked;
 #define NV_GT214_BASE_SURF_STORAGE      0x080cU
 #define NV_GT214_BASE_SURF_PARAMS       0x0810U
 
-/* NV50 ctxdma (usernv50.c): VRAM, user-space part 256, pitch kind, RW. */
-#define NV_GT214_DMA_FLAGS0_VRAM        0x0019003dU
+/* NV50 ctxdma (usernv50.c): user-space, part 256, pitch kind, RW, class 0x3d. */
+#define NV_GT214_DMA_FLAGS0_VRAM        0x0019003dU /* NV_MEM_TARGET_VRAM */
+#define NV_GT214_DMA_FLAGS0_SYSTEM      0x001a003dU /* NV_MEM_TARGET_PCI */
 #define NV_GT214_DMA_FLAGS5_PART256     0x00010000U
 
 /* Exact NvDisplay Core / Window / CursorImm method byte offsets (580.178.04 REA). */
@@ -6265,6 +6268,8 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
 	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_FB,
 			       NV_GT214_DMA_FLAGS0_VRAM, 0, vram_limit);
+	kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_FB_SYSTEM,
+			       NV_GT214_DMA_FLAGS0_SYSTEM, 0, 0xffffffffULL);
 	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_CORE,
 				    NV_GT214_HANDLE_VRAM, NV_GT214_CTX_CORE);
 	if (rc != 0)
@@ -6275,6 +6280,10 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 		goto fail;
 	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_BASE,
 				    NV_GT214_HANDLE_FB_LINEAR, NV_GT214_CTX_FB);
+	if (rc != 0)
+		goto fail;
+	rc = kms_gt214_ramht_insert(dev, NV_GT214_CH_BASE,
+				    NV_GT214_HANDLE_FB_SYSTEM, NV_GT214_CTX_FB_SYSTEM);
 	if (rc != 0)
 		goto fail;
 	wmb();
@@ -6373,6 +6382,22 @@ fail:
 	return rc;
 }
 
+static int kms_gt214_reject(const struct nv_rs_kms_head_commit *commit,
+			    const char *why)
+{
+	pr_warn_ratelimited("nvidia_rs_modeset: GT214 commit rejected (%s): head=%u sor=%u dpy=%u en=%u fmt=0x%x %ux%u pitch=%u off=%u mem=%px vid=%u bar1=%llx mode=%ux%u pclk=%u flags=0x%x\n",
+			    why, commit->head, commit->sor_index, commit->dpy_id,
+			    commit->enable, commit->fb_format, commit->fb_width,
+			    commit->fb_height, commit->fb_pitch, commit->fb_offset,
+			    commit->primary_mem,
+			    commit->primary_mem ? commit->primary_mem->is_vidmem : 0,
+			    (unsigned long long)(commit->primary_mem ?
+						  commit->primary_mem->bar1_phys : 0),
+			    commit->mode.hdisplay, commit->mode.vdisplay,
+			    commit->mode.pixel_clock_khz, commit->mode.flags);
+	return -EINVAL;
+}
+
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit)
 {
@@ -6382,26 +6407,48 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *core_user, *base_user;
 	u32 head, bpp, hw_fmt, bounds, core_pitch, h, v, hsync_e, hbe, hbs;
 	u32 vsync_e, vbe, vbs, blankus, hw, vw, pclk, core_need, base_need;
-	u32 core_put, base_put;
+	u32 core_put, base_put, base_handle, base_offset;
 	s64 tmp;
-	bool full, fmt_changed, verbose;
+	u64 sys_start = 0, sys_limit = 0;
+	bool full, fmt_changed, verbose, sys_scanout = false;
 	int rc;
 
 	if (!dev || !commit || !dev->gt_ready || !dev->gt_bar)
 		return -EIO;
 	head = commit->head;
 	if (head != NV_GT214_HEAD0 || commit->sor_index != NV_GT214_SOR0)
-		return -EINVAL;
+		return kms_gt214_reject(commit, "head/sor");
 	if (!commit->enable)
 		return kms_gt214_disable_head(dev);
-	if (!commit->primary_mem || !commit->primary_mem->is_vidmem ||
-	    !commit->primary_mem->bar1_phys || commit->fb_width == 0 ||
-	    commit->fb_height == 0 || commit->fb_pitch == 0)
-		return -EINVAL;
+	if (commit->fb_width == 0 || commit->fb_height == 0 ||
+	    commit->fb_pitch == 0)
+		return kms_gt214_reject(commit, "primary");
+	if (commit->primary_mem && commit->primary_mem->is_vidmem &&
+	    commit->primary_mem->bar1_phys) {
+		base_handle = NV_GT214_HANDLE_FB_LINEAR;
+		base_offset = (u32)((commit->primary_mem->vram_offset +
+				     commit->fb_offset) >> 8);
+	} else if (!commit->primary_mem && commit->primary_dma_addr != 0 &&
+		   (commit->fb_offset & 0xffU) == 0) {
+		u64 span = (u64)commit->fb_pitch * commit->fb_height +
+			   commit->fb_offset;
+		const u64 dma_max = 0xffffffffffULL; /* NV50 ctxdma start/limit are 40-bit */
+
+		if (!span || commit->primary_dma_addr > dma_max ||
+		    span > dma_max - commit->primary_dma_addr + 1U)
+			return kms_gt214_reject(commit, "dma40");
+		sys_start = commit->primary_dma_addr;
+		sys_limit = sys_start + span - 1U;
+		sys_scanout = true;
+		base_handle = NV_GT214_HANDLE_FB_SYSTEM;
+		base_offset = commit->fb_offset >> 8;
+	} else {
+		return kms_gt214_reject(commit, "primary");
+	}
 	if (kms_gt214_format(commit->fb_format, &bpp, &hw_fmt, &bounds) != 0) {
 		pr_warn_ratelimited("nvidia_rs_modeset: GT214 unsupported pixel format 0x%x\n",
 				    commit->fb_format);
-		return -EINVAL;
+		return kms_gt214_reject(commit, "format");
 	}
 	(void)bpp;
 	m = &commit->mode;
@@ -6412,14 +6459,14 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	    m->hsync_end > m->htotal ||
 	    m->vsync_start < m->vdisplay || m->vsync_end <= m->vsync_start ||
 	    m->vsync_end > m->vtotal)
-		return -EINVAL;
+		return kms_gt214_reject(commit, "mode");
 	if (m->htotal > 0x3fffU || m->vtotal > 0x3fffU ||
 	    commit->fb_width > 0x7fffU || commit->fb_height > 0x7fffU ||
 	    (commit->fb_pitch >> 8) > 0x3ffU)
-		return -EINVAL;
+		return kms_gt214_reject(commit, "range");
 	core_pitch = ALIGN(commit->fb_width, 64U) * 4U;
 	if ((core_pitch >> 8) > 0x3ffU)
-		return -EINVAL;
+		return kms_gt214_reject(commit, "core_pitch");
 	pclk = m->pixel_clock_khz;
 	h = m->htotal;
 	v = m->vtotal;
@@ -6447,6 +6494,16 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	    !nvdisp_pb_make_room(core_user, &dev->gt_core_pb, &dev->gt_core_put,
 				 core_need))
 		return -EBUSY;
+
+	if (sys_scanout) {
+		/* Imported linear DMA-BUF: program its bus address into the system-memory
+		 * ctxdma before the base channel reads the armed surface. */
+		kms_gt214_ctxdma_write(dev->gt_inst, NV_GT214_CTX_FB_SYSTEM,
+				       NV_GT214_DMA_FLAGS0_SYSTEM,
+				       sys_start, sys_limit);
+		wmb();
+		(void)readl(dev->gt_inst + NV_GT214_CTX_FB_SYSTEM + 4U);
+	}
 
 	if (full) {
 		hw = m->hdisplay;
@@ -6544,16 +6601,13 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 			NV_GT214_BASE_PRESENT_CTRL,
 			commit->tearing ? 0x00000100U : 0x00000010U);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
-			NV_GT214_BASE_CTX_DMA_ISO,
-			NV_GT214_HANDLE_FB_LINEAR);
+			NV_GT214_BASE_CTX_DMA_ISO, base_handle);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
 			NV_GT214_BASE_PROCESSING, 0U);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
 			NV_GT214_BASE_CONVERSION, 0U);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
-			NV_GT214_BASE_SURF_OFFSET0,
-			(u32)((commit->primary_mem->vram_offset +
-			       commit->fb_offset) >> 8));
+			NV_GT214_BASE_SURF_OFFSET0, base_offset);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
 			NV_GT214_BASE_SURF_OFFSET1, 0U);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
@@ -6584,11 +6638,13 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	hs->hw_fb_format = commit->fb_format;
 	if (verbose) {
 		dev->gt_log_count++;
-		pr_info("nvidia_rs_modeset: GT214 head0 landed %ux%u pclk=%u full=%u fmt=0x%x vram=%llx pitch=%u\n",
+		pr_info("nvidia_rs_modeset: GT214 head0 landed %ux%u pclk=%u full=%u fmt=0x%x addr=%llx sys=%u pitch=%u\n",
 			m->hdisplay, m->vdisplay, pclk, full ? 1U : 0U,
 			commit->fb_format,
-			(unsigned long long)commit->primary_mem->vram_offset,
-			commit->fb_pitch);
+			(unsigned long long)(commit->primary_mem ?
+				commit->primary_mem->vram_offset :
+				commit->primary_dma_addr),
+			sys_scanout ? 1U : 0U, commit->fb_pitch);
 		pr_info("nvidia_rs_modeset: GT214 regs route=%08x pclk=%08x raster=%08x size=%08x params=%08x bounds=%08x base_storage=%08x base_params=%08x\n",
 			readl(bar + 0x10794U),
 			readl(bar + 0x10ad0U), readl(bar + 0x10af8U),

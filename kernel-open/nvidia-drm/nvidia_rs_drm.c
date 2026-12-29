@@ -1592,6 +1592,15 @@ static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
 	if (!nv_gem)
 		return ERR_PTR(-ENOMEM);
 
+	/* The GT214 pre-GSP display scans a system-memory DMA-BUF through one PCI ctxdma,
+	 * which needs one physically contiguous segment.  Refuse a scattered import so the
+	 * compositor disables zero-copy and uses its own local VRAM dumb buffers instead of
+	 * failing every flip at plane check. */
+	if (nv_dev->caps.disp_class == 0x8570U && (!sgt || sgt->nents != 1)) {
+		kfree(nv_gem);
+		return ERR_PTR(-EOPNOTSUPP);
+	}
+
 	nv_gem->nv_dev = nv_dev;
 	nv_gem->kind = NV_RS_GEM_DMABUF;
 	nv_gem->import_sgt = sgt;
@@ -2766,6 +2775,7 @@ extern bool nv_rs_rmapi_sgt_needs_sync(struct pci_dev *pdev,
 				       const struct sg_table *sgt,
 				       struct page *const *pages,
 				       u32 page_count);
+extern void nv_rs_modeset_ensure_default_dma(u32 gpu_id);
 
 struct nv_rs_drm_nvkms_sgt_rel {
 	struct drm_gem_object *obj;
@@ -3935,7 +3945,8 @@ static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 	if (nv_gem->kind == NV_RS_GEM_DMABUF)
 		return nv_gem->import_sgt->nents == 1 &&
 		       (!nv_rs_has_window(nv_dev) ||
-			nv_dev->caps.window_channel_class >= 0xc97eU);
+			nv_dev->caps.window_channel_class >= 0xc97eU ||
+			nv_dev->caps.disp_class == 0x8570U);
 	return !nv_rs_has_window(nv_dev);
 }
 
@@ -5407,8 +5418,10 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 	dev->mode_config.min_height = 1;
 	dev->mode_config.max_width = 16384;
 	dev->mode_config.max_height = 16384;
-	dev->mode_config.cursor_width = 256;
-	dev->mode_config.cursor_height = 256;
+	if (nv_dev->caps.disp_class != 0x8570U) {
+		dev->mode_config.cursor_width = 256;
+		dev->mode_config.cursor_height = 256;
+	}
 	dev->mode_config.preferred_depth = 24;
 	dev->mode_config.async_page_flip = true;
 #if LINUX_VERSION_CODE < KERNEL_VERSION(5, 18, 0) && !NV_RS_RHEL_RELEASE_GE(9, 8)
@@ -5448,25 +5461,31 @@ static int nv_rs_setup_kms_objects(struct nv_rs_drm_device *nv_dev)
 						     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
 
-		ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
-					       crtc_mask, &nv_rs_plane_funcs,
-					       nv_rs_cursor_formats,
-					       ARRAY_SIZE(nv_rs_cursor_formats),
-					       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
-		if (ret)
-			goto err_cleanup;
-		drm_plane_helper_add(&nv_dev->cursor_planes[i],
-				     &nv_rs_cursor_plane_helper_funcs);
+		/* GT214 has no cursor channel programmed in the local pre-GSP KMS path.
+		 * Do not advertise a cursor plane that cannot display; compositors then
+		 * fall back to a software cursor rendered into the primary surface. */
+		if (nv_dev->caps.disp_class != 0x8570U) {
+			ret = drm_universal_plane_init(dev, &nv_dev->cursor_planes[i],
+						       crtc_mask, &nv_rs_plane_funcs,
+						       nv_rs_cursor_formats,
+						       ARRAY_SIZE(nv_rs_cursor_formats),
+						       NULL, DRM_PLANE_TYPE_CURSOR, NULL);
+			if (ret)
+				goto err_cleanup;
+			drm_plane_helper_add(&nv_dev->cursor_planes[i],
+					     &nv_rs_cursor_plane_helper_funcs);
 #ifdef DRM_MODE_BLEND_PREMULTI
-		drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
-						     BIT(DRM_MODE_BLEND_PREMULTI));
+			drm_plane_create_blend_mode_property(&nv_dev->cursor_planes[i],
+							     BIT(DRM_MODE_BLEND_PREMULTI));
 #endif
+		}
 
 		nv_dev->crtcs[i].head = i;
 		mutex_init(&nv_dev->crtcs[i].cursor_lock);
 		ret = drm_crtc_init_with_planes(dev, &nv_dev->crtcs[i].base,
 						&nv_dev->primary_planes[i],
-						&nv_dev->cursor_planes[i],
+						nv_dev->caps.disp_class == 0x8570U ?
+							NULL : &nv_dev->cursor_planes[i],
 						&nv_rs_crtc_funcs, NULL);
 		if (ret)
 			goto err_cleanup;
@@ -5590,9 +5609,14 @@ err_cleanup:
 
 static int nv_rs_drm_open(struct drm_device *dev, struct drm_file *file_priv)
 {
+	struct nv_rs_drm_device *nv_dev = to_nv_drm_dev(dev);
 	struct nv_rs_drm_file_priv *fp;
 
-	(void)dev;
+	/* PRIME imports map foreign dma-buf pages through this PCI device before the import
+	 * callback sees them.  The probe starts with a 32-bit streaming mask; raise it to the
+	 * GPU's default width so Wayland compositors' buffers are not bounced through swiotlb. */
+	if (nv_dev)
+		nv_rs_modeset_ensure_default_dma(nv_dev->gpu_id);
 	fp = kzalloc(sizeof(*fp), GFP_KERNEL);
 	if (!fp)
 		return -ENOMEM;
