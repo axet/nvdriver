@@ -60,9 +60,12 @@ class TestModeset0x40Nvos02Flags(unittest.TestCase):
         self.assertIn("u32 alloc_flags = 0U;", alloc_fn)
 
         # Verify #1272 ordering in the !ctx_ok rollback path: bar1_unmap before RM_FREE.
+        rollback_start = alloc_fn.index(
+            "if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)"
+        )
         rollback_block = alloc_fn[
-            alloc_fn.index("if (!ctx_ok && dev->caps.window_channel_class < 0xc97eU)") : alloc_fn.index(
-                "mutex_lock(&nv_rs_kms_lock);"
+            rollback_start : alloc_fn.index(
+                "mutex_lock(&nv_rs_kms_lock);", rollback_start
             )
         ]
         self.assertLess(
@@ -119,6 +122,7 @@ typedef int64_t atomic64_t;
 #define NV_KMS_H_WIN_CH_BASE 0x80030U
 #define NV_KMS_H_FB_MEM_BASE 0x80080U
 #define NV_KMS_H_FB_CTX_BASE 0x80090U
+#define NV_GT214_DISP_CLASS 0x00008570U
 #define READ_ONCE(x) (x)
 static int kms_fail_calls;
 static u32 kms_fail_rc;
@@ -224,9 +228,10 @@ struct nv_rs_kms_mem_entry {
     bool vram_retained;
     u32 retained_gpu;
     int kep_hw_ref;
+    bool gt_vram_local;
 };
 static spinlock_t nv_rs_kms_disowned_lock;
-struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; u32 disp_class; u8 is_gsp_rm; };
+struct nv_rs_kms_gpu_caps { u64 bar1_phys; u32 generic_page_kind; u32 window_channel_class; u32 disp_class; u8 is_gsp_rm; u64 vram_user_last; };
 struct nv_rs_kms_device {
     u32 gpu_id; u32 h_client;
     bool rm_open; bool rm_disp_ready; bool hw_channels_ready; bool kep_quiesce_confirmed;
@@ -298,6 +303,8 @@ static void kms_release_sysmem_pages(struct nv_rs_kms_mem_entry *e) {
     e->mem.pages = NULL;
 }
 static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
+static struct nv_rs_kms_memory *kms_gt214_alloc_memory(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e, u64 sz, u8 bl) { (void)d; (void)e; (void)sz; (void)bl; abort(); }
+static void kms_gt214_vram_free(struct nv_rs_kms_device *d, u64 off, u64 sz) { (void)d; (void)off; (void)sz; abort(); }
 static void iounmap(void __iomem *p) { (void)p; }
 static void vunmap(void *p) { (void)p; }
 static int kms_attach_sysmem_rm_handle(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) {

@@ -2058,7 +2058,14 @@ int main(void) {
         gamma.length = 256U * sizeof(struct drm_color_lut);
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
         gamma.length = 1024U * sizeof(struct drm_color_lut);
+        assert(nv_rs_crtc_atomic_check(&crtc, &st) == -EINVAL);
+        /* The Kepler output LUT accepts 1024 entries; leave the output inactive
+         * so this probe does not need a scanout plane/connector fixture. */
+        st.active = false;
+        mock_nv_dev.caps.disp_class = 0x9170U;
         assert(nv_rs_crtc_atomic_check(&crtc, &st) == 0);
+        mock_nv_dev.caps.disp_class = 0;
+        st.active = true;
         st.gamma_lut = NULL;
     }
 
@@ -3037,6 +3044,7 @@ struct nv_rs_kms_device {{
     bool hw_channels_ready, dp_manual_enabled, kep_quiesce_confirmed;
     u32 ca_boot_dpy, ca_boot_head;
     struct {{ u32 core_channel_class, window_channel_class, cursor_channel_class, disp_class; }} caps;
+    int gt_vram_lock;
 {CLOSE_CHANNEL_FIELDS}
     u32 dsc_teardown_sink_mask;
     u32 dsc_teardown_fec_mask;
@@ -3155,6 +3163,7 @@ static bool kms_dp_teardown_dsc_gsp(struct nv_rs_kms_device *dev, u32 dpy_id) {{
 }}
 static bool kms_kepler_b1_quiesce(struct nv_rs_kms_device *dev) {{ (void)dev; return true; }}
 static void kms_kepler_b1_fini(struct nv_rs_kms_device *dev) {{ (void)dev; }}
+static bool kms_gt214_fini(struct nv_rs_kms_device *dev) {{ (void)dev; return true; }}
 
 {mark_fn}
 {pending_fn}
@@ -3352,6 +3361,9 @@ typedef uint64_t u64;
 {nv0073_macros}
 #define NV_RS_KMS_CONN_DP                   1U
 #define NV_RS_KMS_CONN_EDP                  3U
+#define NV_RS_KMS_CONN_LVDS                 7U
+#define NV_GT214_DISP_CLASS                 0x00008570U
+#define NV_GT214_SOR0                       0U
 
 struct nv0073_get_supported_params {{ u32 sub_device_instance, display_mask, display_mask_ddc; }};
 struct nv0073_get_connect_state_params {{ u32 sub_device_instance, flags, display_mask, retry_time_ms; }};
@@ -3801,6 +3813,8 @@ struct nv_rs_kms_device {{
     struct list_head mem_list;
     int fb_slot_ida;
     mutex_t scanout_bind_lock, commit_lock, dp_aux_lock[32];
+    mutex_t gt_vram_lock;
+    int gt_service_work;
     spinlock_t retained_mem_lock;
     struct list_head retained_mem_list;
     struct list_head vblank_sem_list;
@@ -3818,6 +3832,10 @@ static atomic_uint_fast64_t nv_rs_retire_seq_gen = 0;
 static int virtual_heads = 2;
 #define NV_RS_KMS_MAX_GPUS 32U
 #define lockdep_assert_held(l) ((void)(l))
+#define NV_GT214_DISP_CLASS 0x00008570U
+static bool kms_gt214_fini(struct nv_rs_kms_device *d) {{ (void)d; return true; }}
+static int kms_gt214_init(struct nv_rs_kms_device *d) {{ (void)d; return 0; }}
+static void kms_gt214_service_work_fn(void *w) {{ (void)w; }}
 {removal_state}
 
 static void *kzalloc(size_t sz, int gfp) {{ (void)gfp; return calloc(1, sz); }}
@@ -4474,6 +4492,7 @@ typedef int32_t s32;
 #define NVDISP_CORE_WIN_USAGE_BOUNDS_OFF 0x10U
 #define NVDISP_CORE_UPDATE 0x0200U
 #define NVDISP_SCALE_FACTOR_1X_XY 0x00100010U
+#define NV_GT214_DISP_CLASS 0x00008570U
 {head_defines}
 #define NVDISP_WIN_SET_SIZE 0x0100U
 #define NVDISP_WIN_SET_STORAGE 0x0104U
@@ -4573,6 +4592,10 @@ struct nv_rs_kms_mem_entry {{ u32 pad; struct nv_rs_kms_memory mem; u8 scanout_v
 static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
                                     const struct nv_rs_kms_head_commit *c) {{
     (void)d; (void)c; return 0;
+}}
+static int kms_gt214_commit_head(struct nv_rs_kms_device *d,
+                                 const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; abort();
 }}
 static bool mock_make_room_ok = true;
 static bool mock_win_room_ok = true;
@@ -7252,6 +7275,7 @@ typedef int32_t s32;
 #define NV_RS_KMS_CONN_HDMI 2U
 #define NV_RS_KMS_CONN_DP   3U
 #define NV_RS_KMS_CONN_EDP  4U
+#define NV_GT214_DISP_CLASS 0x00008570U
 {extract_block(source, "#define NV_UDISP_CHANNEL_STRIDE", "#define NVDISP_WIN_SET_SURF_LO_ISO0    0x0670U")}
 {extract_block(source, "#define NVDISP_HEAD_SET_CONTEXT_DMA_CRC", "#define NVDISP_HEAD_SET_CRC_CONTROL     0x0184U")}
 #ifndef ETIMEDOUT
@@ -7506,7 +7530,10 @@ static int kms_kepler_b1_commit_head(struct nv_rs_kms_device *d,
                                      const struct nv_rs_kms_head_commit *c) {{
     (void)d; (void)c; return 0;
 }}
-
+static int kms_gt214_commit_head(struct nv_rs_kms_device *d,
+                                 const struct nv_rs_kms_head_commit *c) {{
+    (void)d; (void)c; abort();
+}}
 #define BIT(n) (1U << (n))
 #define msleep(ms) ((void)(ms))
 static bool ca_multi, ca_rgb8;

@@ -88,6 +88,9 @@ use nv_rs_abi::NvStatus;
 #[cfg(test)]
 extern crate std;
 
+/// Largest `GPU_EXEC_REG_OPS` list the 470 synthetic handler stages.
+pub const EXEC_REG_OPS_MAX: u32 = 64;
+
 pub const CLASS_DEVICE: u32 = 0x80;
 pub const CLASS_SUBDEVICE: u32 = 0x2080;
 pub const CLASS_BINARY_API: u32 = 0x2081;
@@ -4026,7 +4029,7 @@ impl GpuFacts {
     }
     /// GT216 (`arch 0x0a0`, implementation 5) or GK107 under the R470 interface:
     /// the pre-GSP synthetic channel engine that serves 470 userspace with the
-    /// fixed GK107 query answers (stock divergence SD-gt216-synthetic).
+    /// fixed GK107 query answers (stock divergence SD-4979b).
     pub fn is_r470_stub(&self) -> bool {
         let [architecture, implementation, _] = self.arch();
         crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470
@@ -4416,7 +4419,10 @@ impl GpuFacts {
         // registers, including `0x21c04` (display fuse) and the PCE-LCE words,
         // to populate GPU facts; it does not configure the live display
         // engine.
-        matches!(self.arch()[0], 0x0a0 | 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) || self.is_gv11b()
+        matches!(
+            self.arch()[0],
+            0x0a0 | 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140
+        ) || self.is_gv11b()
     }
     /// An Ampere GA10x GPU (GA102..GA107), driven through GSP-RM.
     pub fn is_ga10x(&self) -> bool {
@@ -5181,7 +5187,7 @@ pub fn arch_info(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
     let [architecture, implementation, revision] = gpu.arch();
     // 470 userspace selects its chip code paths from this answer; the synthetic
     // GT216 path runs the GK107 470 class/engine set (stock divergence
-    // SD-gt216-synthetic).
+    // SD-4979b).
     let (architecture, implementation) = if gpu.is_r470_stub() && architecture == 0x0a0 {
         (0x0e0, 7)
     } else {
@@ -5329,27 +5335,27 @@ pub fn gpu_short_name_string(gpu: &GpuFacts, params: &mut [u8]) -> NvStatus {
         b"GK107"
     } else {
         match arch {
-        // 470.256.02 on GK107 (10de:0fe9, PMC_BOOT_0 0x0e72_90a2).
-        0x0e7 => b"GK107",
-        0x117 if matches!(gpu.pci_device_id >> 16, 0x1380 | 0x1391) => b"GM107-A",
-        0x110..=0x11f => b"GM10x",
-        0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
-        0x120..=0x12f => b"GM20x",
-        0x130 if gpu.pci_device_id >> 16 == 0x15f8 => b"GP100GL-A",
-        0x130 => b"GP100",
-        0x132 if gpu.pci_device_id >> 16 == 0x1b38 => b"GP102GL-A",
-        0x132 if gpu.pci_device_id >> 16 == 0x1b06 => b"GP102-A",
-        0x131..=0x13f => b"GP10x",
-        0x140..=0x14f => b"GV100GL-A",
-        0x15b => b"GV11B",
-        0x150..=0x15f => b"GV11x",
-        0x160..=0x16f => b"TU10x",
-        0x170 => b"GA100",
-        0x171..=0x17f => b"GA10x",
-        0x180..=0x18f => b"GH100",
-        0x190..=0x19f => b"AD10x",
-        0x1a0..=0x1bf => b"GB10x",
-        _ => b"NVIDIA",
+            // 470.256.02 on GK107 (10de:0fe9, PMC_BOOT_0 0x0e72_90a2).
+            0x0e7 => b"GK107",
+            0x117 if matches!(gpu.pci_device_id >> 16, 0x1380 | 0x1391) => b"GM107-A",
+            0x110..=0x11f => b"GM10x",
+            0x124 if gpu.pci_device_id >> 16 == 0x13f2 => b"GM204GL-A",
+            0x120..=0x12f => b"GM20x",
+            0x130 if gpu.pci_device_id >> 16 == 0x15f8 => b"GP100GL-A",
+            0x130 => b"GP100",
+            0x132 if gpu.pci_device_id >> 16 == 0x1b38 => b"GP102GL-A",
+            0x132 if gpu.pci_device_id >> 16 == 0x1b06 => b"GP102-A",
+            0x131..=0x13f => b"GP10x",
+            0x140..=0x14f => b"GV100GL-A",
+            0x15b => b"GV11B",
+            0x150..=0x15f => b"GV11x",
+            0x160..=0x16f => b"TU10x",
+            0x170 => b"GA100",
+            0x171..=0x17f => b"GA10x",
+            0x180..=0x18f => b"GH100",
+            0x190..=0x19f => b"AD10x",
+            0x1a0..=0x1bf => b"GB10x",
+            _ => b"NVIDIA",
         }
     };
     for (index, &byte) in short.iter().enumerate() {
@@ -5901,6 +5907,144 @@ fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
     crate::le::idx::put_u16(nested, 0, cap);
     status::OK
 }
+
+/// 470 `0x20800122` `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS` (48 bytes): applies the
+/// staged `NV2080_CTRL_GPU_REG_OP` list to BAR0. GLOBAL and FB register types
+/// are executed through the GPU's BAR0 path; other register groups cannot be
+/// executed without a live GR context, so the request answers `NOT_SUPPORTED`
+/// rather than reporting success for work it did not perform.
+fn exec_reg_ops_470(
+    gpu: u32,
+    params: &[u8],
+    nested: &mut [u8],
+    engine: &mut dyn Engine,
+) -> NvStatus {
+    if params.len() < 48 {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = get(params, 0x14);
+    if count == 0 || count > EXEC_REG_OPS_MAX {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if (get(params, 0) == 0) != (get(params, 4) == 0) {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    if quad(params, 0x18) == 0 || nested.len() < 32 * count as usize {
+        return status::INVALID_PARAM_STRUCT;
+    }
+    let count = count as usize;
+    let mut all_valid = true;
+    for i in 0..count {
+        let base = i * 32;
+        let op = nested[base];
+        let kind = nested[base + 1];
+        let status = if op > 5 {
+            REG_OP_STATUS_INVALID_OP
+        } else if kind != 0 && kind != 0x20 {
+            return status::NOT_SUPPORTED;
+        } else {
+            REG_OP_STATUS_SUCCESS
+        };
+        nested[base + 2] = status;
+        if status != REG_OP_STATUS_SUCCESS {
+            all_valid = false;
+        }
+    }
+    if !all_valid && get(params, 8) == 0 {
+        return status::OK;
+    }
+    for i in 0..count {
+        let base = i * 32;
+        if nested[base + 2] != REG_OP_STATUS_SUCCESS {
+            continue;
+        }
+        let op = nested[base];
+        let offset = crate::le::idx::u32(nested, base + 0x0c);
+        match op {
+            0 => match engine.read_bar0(gpu, offset) {
+                Ok(value) => crate::le::idx::put_u32(nested, base + 0x14, value),
+                Err(st) => return st,
+            },
+            1 => {
+                let value = crate::le::idx::u32(nested, base + 0x14);
+                let mask = crate::le::idx::u32(nested, base + 0x1c);
+                let old = match engine.read_bar0(gpu, offset) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let new = (old & !mask) | value;
+                if let Err(st) = engine.write_bar0(gpu, offset, new) {
+                    return st;
+                }
+            }
+            2 => {
+                let lo = match engine.read_bar0(gpu, offset) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let hi = match engine.read_bar0(gpu, offset.wrapping_add(4)) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                crate::le::idx::put_u32(nested, base + 0x14, lo);
+                crate::le::idx::put_u32(nested, base + 0x10, hi);
+            }
+            3 => {
+                let lo = crate::le::idx::u32(nested, base + 0x14);
+                let hi = crate::le::idx::u32(nested, base + 0x10);
+                let mask_lo = crate::le::idx::u32(nested, base + 0x1c);
+                let mask_hi = crate::le::idx::u32(nested, base + 0x18);
+                let old_lo = match engine.read_bar0(gpu, offset) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let old_hi = match engine.read_bar0(gpu, offset.wrapping_add(4)) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let new_lo = (old_lo & !mask_lo) | lo;
+                let new_hi = (old_hi & !mask_hi) | hi;
+                if let Err(st) = engine.write_bar0(gpu, offset, new_lo) {
+                    return st;
+                }
+                if let Err(st) = engine.write_bar0(gpu, offset.wrapping_add(4), new_hi) {
+                    return st;
+                }
+            }
+            4 => {
+                let word = offset & !3;
+                let shift = (offset & 3) * 8;
+                let value = match engine.read_bar0(gpu, word) {
+                    Ok(v) => (v >> shift) & 0xff,
+                    Err(st) => return st,
+                };
+                crate::le::idx::put_u32(nested, base + 0x14, value);
+                crate::le::idx::put_u32(nested, base + 0x10, 0);
+            }
+            5 => {
+                let word = offset & !3;
+                let shift = (offset & 3) * 8;
+                let value = crate::le::idx::u32(nested, base + 0x14) & 0xff;
+                let mask = crate::le::idx::u32(nested, base + 0x1c) & 0xff;
+                let old = match engine.read_bar0(gpu, word) {
+                    Ok(v) => v,
+                    Err(st) => return st,
+                };
+                let old_byte = (old >> shift) & 0xff;
+                let new_byte = (old_byte & !mask) | value;
+                let new = (old & !(0xffu32 << shift)) | ((new_byte & 0xff) << shift);
+                if let Err(st) = engine.write_bar0(gpu, word, new) {
+                    return st;
+                }
+            }
+            _ => return status::INVALID_STATE,
+        }
+    }
+    status::OK
+}
+
+const REG_OP_STATUS_SUCCESS: u8 = 0;
+const REG_OP_STATUS_INVALID_OP: u8 = 1;
 
 /// 470 `0x90720101` `NV9072_CTRL_CMD_NOTIFY_ON_VBLANK` (8 bytes: `data` +0,
 /// `bHeadDisabled` +4). The 470 fallback handler `_nv018987rm` validates `data` is 0 or 1,
@@ -7040,12 +7184,12 @@ pub fn write_uuid_text(out: &mut [u8], prefix: &[u8], uuid: &[u8; 16]) -> usize 
 pub const fn gr_arch_sm_params(arch: [u32; 3]) -> (u32, u32) {
     match (arch[0], arch[1]) {
         (0x0a0, _) | (0x0e0, _) => (1, 0x300), // synthetic stub reports GK10x SM 3.0
-        (0x110, _) => (1, 0x500),   // GM10x (SM 5.0)
-        (0x120, _) => (1, 0x502),   // GM20x (SM 5.2)
-        (0x130, 0) => (1, 0x600),   // GP100 (SM 6.0)
-        (0x130, _) => (1, 0x601),   // GP102..GP108 (SM 6.1)
-        (0x150, 0xb) => (2, 0x702), // GV11B (Xavier, SM 7.2)
-        _ => (2, 0x700),            // GV100 (SM 7.0)
+        (0x110, _) => (1, 0x500),              // GM10x (SM 5.0)
+        (0x120, _) => (1, 0x502),              // GM20x (SM 5.2)
+        (0x130, 0) => (1, 0x600),              // GP100 (SM 6.0)
+        (0x130, _) => (1, 0x601),              // GP102..GP108 (SM 6.1)
+        (0x150, 0xb) => (2, 0x702),            // GV11B (Xavier, SM 7.2)
+        _ => (2, 0x700),                       // GV100 (SM 7.0)
     }
 }
 
@@ -18435,9 +18579,7 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             }
             // 470.256.02 on GK107 has no NVLink: `_nv038631rm` zeroes the 5896-byte
             // 470 NVLINK_STATUS reply and returns OK [O].
-            CMD_NVLINK_STATUS
-                if gpu.is_r470_stub() && params.len() == 5896 =>
-            {
+            CMD_NVLINK_STATUS if gpu.is_r470_stub() && params.len() == 5896 => {
                 clear(params);
                 status::OK
             }
@@ -18897,13 +19039,9 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
             CMD_PERF_470_2016 if gpu.is_r470_stub() => perf_470_2016(params, &mut *self.nested),
             CMD_PERF_470_2084 if gpu.is_r470_stub() => perf_470_2084(params),
             CMD_PERF_470_2209 if gpu.is_r470_stub() => perf_470_2209(params),
-            CMD_CE_GET_CAPS_470 if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 => {
-                ce_get_caps_470(params, self.nested)
-            }
+            CMD_CE_GET_CAPS_470 if gpu.is_r470_stub() => ce_get_caps_470(params, self.nested),
             ctrl_ext7::CMD_SUBDEV_0122 if gpu.is_r470_stub() => {
-                // 470 GPU_EXEC_REG_OPS (`_nv038867rm`) accepts the userspace list and
-                // returns OK; the traced GK107 CUDA context creation sends one op.
-                status::OK
+                exec_reg_ops_470(entry.gpu_id, params, self.nested, &mut *self.engine)
             }
             ctrl_ext3::CMD_GPU_0147 if gpu.is_r470_stub() => gpu_engine_partnerlist_470(params),
             ctrl_ext6::CMD_GR_1208 if gpu.is_r470_stub() => gr_ctxsw_zcull_bind_470(params),
@@ -18927,12 +19065,8 @@ impl<const N: usize, A: RmAlloc> Objects for Bound<'_, N, A> {
                 clear(&mut params[..952]);
                 status::OK
             }
-            ctrl_ext6::CMD_CE_2A03 if gpu.is_r470_stub() => {
-                ce_get_caps_v2_470(params)
-            }
-            ctrl_ext10::CMD_CLS_9096_0106 if gpu.is_r470_stub() => {
-                zbc_clear_table_size_470(params)
-            }
+            ctrl_ext6::CMD_CE_2A03 if gpu.is_r470_stub() => ce_get_caps_v2_470(params),
+            ctrl_ext10::CMD_CLS_9096_0106 if gpu.is_r470_stub() => zbc_clear_table_size_470(params),
             ctrl_ext10::CMD_CLS_9096_0107 if gpu.is_r470_stub() => {
                 zbc_clear_table_entry_470(params)
             }

@@ -67,6 +67,7 @@ typedef uint64_t u64;
 
 #define NVDISP_CORE_UPDATE    0x0200U
 #define NVDISP_CORE_HEAD_BASE 0x2000U
+#define NV_GT214_DISP_CLASS   0x00008570U
 
 struct mutex { int held; };
 static inline void mutex_lock(struct mutex *m) { m->held++; }

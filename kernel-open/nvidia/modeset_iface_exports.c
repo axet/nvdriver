@@ -73,6 +73,8 @@ extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_query_gpu_caps_v2(u32 gpu_id,
 					   struct nv_rs_kms_gpu_caps *out_caps);
 extern int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_modeset_query_bound_gpu_caps_v2(u32 gpu_id,
+							 struct nv_rs_kms_gpu_caps *out_caps);
 extern bool nv_rs_modeset_dma_note_gpu_quiescence(u32 gpu_id, bool quiesced);
 extern bool nv_rs_modeset_dma_gpu_stop_confirmed(u32 gpu_id);
 extern int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable);
@@ -1098,6 +1100,7 @@ EXPORT_SYMBOL(nv_rs_modeset_set_callbacks);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps);
 EXPORT_SYMBOL(nv_rs_modeset_query_gpu_caps_v2);
 EXPORT_SYMBOL(nv_rs_modeset_query_bound_gpu_caps);
+EXPORT_SYMBOL(nv_rs_modeset_query_bound_gpu_caps_v2);
 EXPORT_SYMBOL(nv_rs_modeset_set_bus_master);
 EXPORT_SYMBOL(nv_rs_modeset_ensure_default_dma);
 EXPORT_SYMBOL(nv_rs_modeset_register_irq_callback);

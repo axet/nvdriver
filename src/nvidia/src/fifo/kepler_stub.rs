@@ -93,71 +93,66 @@ const CE_LAUNCH_DMA: u32 = 0x300;
 const REMAP_CONST_A: u32 = 4;
 const REMAP_CONST_B: u32 = 5;
 
-fn copy_bytes(io: &mut impl PushIo, mut src: u64, mut dst: u64, mut len: u32) -> bool {
-    let mut buf = [0u8; 64];
-    while len != 0 {
-        let count = core::cmp::min(len, buf.len() as u32) as usize;
-        if !io.read_bytes(src, &mut buf[..count]) {
-            return false;
-        }
-        if !io.write_bytes(dst, &buf[..count]) {
-            return false;
-        }
-        src = src.wrapping_add(count as u64);
-        dst = dst.wrapping_add(count as u64);
-        len -= count as u32;
-    }
-    true
+const WORK_NONE: u8 = 0;
+const WORK_QMD: u8 = 1;
+const WORK_CE: u8 = 2;
+const WORK_RENDER: u8 = 3;
+const WORK_TWOD: u8 = 4;
+
+const WORK_QMD_RELEASE: u8 = 1;
+const WORK_CE_REMAP: u8 = 1;
+
+const WORK_CHUNK_BYTES: u32 = 64;
+
+/// Progress of a bounded software-engine operation. Work is saved in [`PushState`]
+/// so a service pass can yield the RM and cursor locks between chunks (`SD-1951f`).
+#[derive(Clone, Copy)]
+struct Work {
+    kind: u8,
+    flags: u8,
+    element_bytes: u8,
+    element: [u8; 8],
+    row: u32,
+    col: u32,
+    rows: u32,
+    width: u32,
+    src: u64,
+    dst: u64,
+    len: u64,
+    done: u64,
+    pitch_in: u64,
+    pitch_out: u64,
+    sem_kind: u32,
+    release_addr: u64,
+    release_payload: u32,
+    scene_time: i32,
 }
 
-fn remap_memset(
-    io: &mut impl PushIo,
-    dst: u64,
-    line_length: u32,
-    line_count: u32,
-    components: u32,
-    const_a: u32,
-    const_b: u32,
-) -> bool {
-    let lines = line_count.max(1);
-    let elements = u64::from(line_length) * u64::from(lines);
-    let component_bytes = ((components >> 16) & 3) + 1;
-    let num_dst = ((components >> 24) & 3) + 1;
-    if num_dst > 2 {
-        return false;
-    }
-    let element_bytes = (component_bytes * num_dst) as usize;
-    let mut element = [0u8; 8];
-    let mut comp = 0u32;
-    while comp < num_dst {
-        let selector = if comp == 0 {
-            components & 7
-        } else {
-            (components >> 4) & 7
-        };
-        let value = match selector {
-            REMAP_CONST_A => const_a,
-            REMAP_CONST_B => const_b,
-            _ => return false,
-        };
-        let mut word = [0u8; 4];
-        crate::le::idx::put_u32(&mut word, 0, value);
-        let base = (comp * component_bytes) as usize;
-        let len = component_bytes as usize;
-        crate::le::idx::copy(&mut element[base..base + len], &word[..len]);
-        comp += 1;
-    }
-    let mut index = 0u64;
-    while index < elements {
-        if !io.write_bytes(
-            dst.wrapping_add(index.wrapping_mul(element_bytes as u64)),
-            &element[..element_bytes],
-        ) {
-            return false;
-        }
-        index += 1;
-    }
-    true
+const EMPTY_WORK: Work = Work {
+    kind: WORK_NONE,
+    flags: 0,
+    element_bytes: 0,
+    element: [0; 8],
+    row: 0,
+    col: 0,
+    rows: 0,
+    width: 0,
+    src: 0,
+    dst: 0,
+    len: 0,
+    done: 0,
+    pitch_in: 0,
+    pitch_out: 0,
+    sem_kind: 0,
+    release_addr: 0,
+    release_payload: 0,
+    scene_time: 0,
+};
+
+enum WorkStatus {
+    Done,
+    Paused,
+    Error,
 }
 
 /// Decodes a Kepler GPFIFO entry into `(pushbuffer_va, byte_length)`.
@@ -351,7 +346,7 @@ impl SceneInput {
         }
         let steps_q = f32_bits_to_q12(words[1]);
         let steps = if steps_q > 0 {
-            ((steps_q + 2048) >> 12).clamp(16, 256) as u32
+            (steps_q.saturating_add(2048) >> 12).clamp(16, 256) as u32
         } else {
             96
         };
@@ -1326,6 +1321,8 @@ pub struct PushState {
     pending_index: u32,
     pending_count: u32,
     pending_first_method: u32,
+    resume_offset: u32,
+    work: Work,
 }
 
 impl Default for PushState {
@@ -1393,7 +1390,15 @@ impl PushState {
             pending_index: 0,
             pending_count: 0,
             pending_first_method: 0,
+            resume_offset: 0,
+            work: EMPTY_WORK,
         }
+    }
+
+    /// Whether a budgeted operation yielded mid-way and must be resumed before the
+    /// current GPFIFO entry can be retired.
+    pub fn has_pending_work(&self) -> bool {
+        self.work.kind != WORK_NONE
     }
 }
 
@@ -1404,7 +1409,7 @@ fn read_u64(io: &mut impl PushIo, va: u64) -> Option<u64> {
 }
 
 /// Standard MD5 round constants and per-round rotation amounts, used only for the
-/// hashcat single-candidate CUDA self-test (`SD-gt216-synthetic`).
+/// hashcat single-candidate CUDA self-test (`SD-4979b`).
 const MD5_K: [u32; 64] = [
     0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee, 0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
     0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be, 0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
@@ -1548,7 +1553,7 @@ fn hashcat_kernel_param_is_selftest(io: &mut impl PushIo, kp: u64) -> bool {
 /// `digests_buf`, arg 19 is `d_return_buf`, arg 24 is `kernel_param_t`). The synthetic
 /// engine has no general SMX instruction interpreter, so it computes MD5 for the one
 /// `pws[0]` candidate and marks a match; benchmark launches remain no-op releases.
-/// stock divergence SD-gt216-synthetic.
+/// stock divergence SD-4979b.
 fn hashcat_md5_selftest(io: &mut impl PushIo, cb0: u64) {
     if cb0 == 0 {
         return;
@@ -1627,7 +1632,35 @@ fn qmd_word(io: &mut impl PushIo, qmd: u64, index: u32) -> Option<u32> {
     io.read32(qmd.wrapping_add(u64::from(index) * 4))
 }
 
-fn launch_qmd(io: &mut impl PushIo, qmd: u64) -> bool {
+fn spend_budget(budget: &mut u32) -> bool {
+    if *budget == 0 {
+        false
+    } else {
+        *budget -= 1;
+        true
+    }
+}
+
+#[inline]
+fn copy_chunk(
+    io: &mut impl PushIo,
+    src: u64,
+    dst: u64,
+    len: usize,
+    buf: &mut [u8; WORK_CHUNK_BYTES as usize],
+) -> bool {
+    if !io.read_bytes(src, &mut buf[..len]) {
+        return false;
+    }
+    io.write_bytes(dst, &buf[..len])
+}
+
+fn launch_qmd(
+    io: &mut impl PushIo,
+    state: &mut PushState,
+    qmd: u64,
+    budget: &mut u32,
+) -> WorkStatus {
     let program = qmd_word(io, qmd, 8).unwrap_or(0);
     let cta_width = qmd_word(io, qmd, 12).unwrap_or(0);
     let release_lo = qmd_word(io, qmd, 23).unwrap_or(0);
@@ -1644,18 +1677,34 @@ fn launch_qmd(io: &mut impl PushIo, qmd: u64) -> bool {
         0x6cc80 => cta_width.saturating_mul(4096),
         _ => 0,
     };
+    let release_addr = if release_lo != 0 || release_word & 0xff != 0 {
+        u64::from(release_lo) | (u64::from(release_word & 0xff) << 32)
+    } else {
+        0
+    };
     if bytes != 0 && dst != 0 && src != 0 {
-        let _ = copy_bytes(io, src, dst, bytes);
-    } else if bytes == 0 {
+        let work = &mut state.work;
+        work.kind = WORK_QMD;
+        work.flags = if release_addr != 0 {
+            WORK_QMD_RELEASE
+        } else {
+            0
+        };
+        work.src = src;
+        work.dst = dst;
+        work.len = u64::from(bytes);
+        work.done = 0;
+        work.release_addr = release_addr;
+        work.release_payload = release_payload;
+        return step_work(io, state, budget);
+    }
+    if bytes == 0 {
         hashcat_md5_selftest(io, cb0);
     }
-    if release_lo != 0 || release_word & 0xff != 0 {
-        let addr = u64::from(release_lo) | (u64::from(release_word & 0xff) << 32);
-        if addr != 0 {
-            let _ = io.write32(addr, release_payload);
-        }
+    if release_addr != 0 && !io.write32(release_addr, release_payload) {
+        return WorkStatus::Error;
     }
-    true
+    WorkStatus::Done
 }
 
 /// Writes the 16-byte `NvNotification` the GPU's `NOTIFY` method emits at `addr`:
@@ -1668,16 +1717,15 @@ fn write_notify(io: &mut impl PushIo, addr: u64) -> bool {
         && io.write32(addr.wrapping_add(12), 0)
 }
 
-/// Software-renders rustmark's raymarched fur torus into the selected 3D colour
-/// target. Large targets render at a reduced internal resolution and expand into
-/// blocks so the fixed-point raymarch stays interactive (`SD-1951f`).
-#[inline(never)]
-fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
+/// Starts a bounded software render of rustmark's raymarched fur torus into the
+/// selected 3D colour target (`SD-1951f`). Progress is kept in `state.work` so a
+/// large or repeated draw yields between service passes.
+fn render_3d_target(io: &mut impl PushIo, state: &mut PushState, budget: &mut u32) -> WorkStatus {
     let stride = state.t3d_target_width;
     let target_height = state.t3d_target_height;
     let format = state.t3d_target_format;
     if stride == 0 || target_height == 0 || stride > 4096 || target_height > 4096 {
-        return;
+        return WorkStatus::Done;
     }
     let width = if state.t3d_clip_width != 0 {
         core::cmp::min(state.t3d_clip_width, stride)
@@ -1690,16 +1738,14 @@ fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
         target_height
     };
     if width == 0 || height == 0 {
-        return;
+        return WorkStatus::Done;
     }
-    let bpp = match format {
-        FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
-        FMT_RGBA16F => 8usize,
-        _ => return,
-    };
+    if !matches!(format, FMT_A8R8G8B8 | FMT_A8B8G8R8 | FMT_RGBA16F) {
+        return WorkStatus::Done;
+    }
     let base = (u64::from(state.t3d_target_hi) << 32) | u64::from(state.t3d_target_lo);
     if base == 0 {
-        return;
+        return WorkStatus::Done;
     }
     let now_ns = io.monotonic_ns();
     if state.t3d_start_ns == 0 && now_ns != 0 {
@@ -1714,68 +1760,18 @@ fn render_3d_target(io: &mut impl PushIo, state: &mut PushState) {
     } else {
         (state.t3d_draw_count & 0x7fff) as i32 * 96
     };
-    let input = match io.scene_uniforms() {
-        Some(words) => SceneInput::from_words(&words).unwrap_or_else(|| SceneInput::fallback(time)),
-        None => SceneInput::fallback(time),
-    };
-    let scene = scene_params(width, height, &input);
-    let scale = if width > 640 {
-        4u32
-    } else if width > 320 {
-        2u32
-    } else {
-        1u32
-    };
-    let low_w = width.div_ceil(scale);
-    let low_h = height.div_ceil(scale);
-    let max_out = 128 / bpp;
-    let low_chunk = core::cmp::max(1, max_out / scale as usize);
-    let mut ly = 0u32;
-    while ly < low_h {
-        let mut lx = 0u32;
-        while lx < low_w {
-            let count = core::cmp::min(low_chunk as u32, low_w - lx) as usize;
-            let mut bytes = [0u8; 128];
-            let mut i = 0usize;
-            while i < count {
-                let (r, g, b, a) =
-                    render_scene_pixel(lx + i as u32, ly, scale, width, height, &scene);
-                let mut s = 0u32;
-                while s < scale {
-                    let _ = write_scene_pixel(
-                        &mut bytes[(i * scale as usize + s as usize) * bpp..],
-                        format,
-                        r,
-                        g,
-                        b,
-                        a,
-                    );
-                    s += 1;
-                }
-                i += 1;
-            }
-            let out_len = count * scale as usize * bpp;
-            let x0 = lx * scale;
-            let mut sy = 0u32;
-            while sy < scale {
-                let y = ly * scale + sy;
-                if y < height {
-                    let offset = (u64::from(y) * u64::from(stride) + u64::from(x0)) * bpp as u64;
-                    let _ = io.write_bytes(base.wrapping_add(offset), &bytes[..out_len]);
-                }
-                sy += 1;
-            }
-            lx += count as u32;
-        }
-        ly += 1;
-    }
+    let work = &mut state.work;
+    work.kind = WORK_RENDER;
+    work.flags = 0;
+    work.row = 0;
+    work.col = 0;
+    work.scene_time = time;
+    step_work(io, state, budget)
 }
 
-/// Copies the configured 2D source surface rectangle to the destination surface.
-/// This is the Fermi/Kepler TWOD "pixels from memory" SRCCOPY path used by X11 WSI
+/// Starts the Fermi/Kepler TWOD "pixels from memory" SRCCOPY path used by X11 WSI
 /// to move a rendered swapchain image into its presentation buffer (`SD-1951f`).
-#[inline(never)]
-fn twod_blit(io: &mut impl PushIo, state: &mut PushState) {
+fn twod_blit(io: &mut impl PushIo, state: &mut PushState, budget: &mut u32) -> WorkStatus {
     let src = (u64::from(state.twod_src_hi) << 32) | u64::from(state.twod_src_lo);
     let dst = (u64::from(state.twod_dst_hi) << 32) | u64::from(state.twod_dst_lo);
     let src_w = state.twod_src_width;
@@ -1798,13 +1794,13 @@ fn twod_blit(io: &mut impl PushIo, state: &mut PushState) {
         || blit_w > 4096
         || blit_h > 4096
     {
-        return;
+        return WorkStatus::Done;
     }
     let src_bpp = match state.twod_src_format {
         FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
         _ => match state.twod_dst_format {
             FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
-            _ => return,
+            _ => return WorkStatus::Done,
         },
     };
     let dst_bpp = match state.twod_dst_format {
@@ -1812,24 +1808,461 @@ fn twod_blit(io: &mut impl PushIo, state: &mut PushState) {
         _ => src_bpp,
     };
     if src_bpp != dst_bpp || (state.twod_operation != 0 && state.twod_operation != 3) {
-        return;
+        return WorkStatus::Done;
     }
-    let mut row = 0u32;
-    while row < blit_h {
-        let sy = state.twod_src_y0.wrapping_add(row);
-        let dy = state.twod_dst_y0.wrapping_add(row);
-        let src_off =
-            (u64::from(sy) * u64::from(src_w) + u64::from(state.twod_src_x0)) * src_bpp as u64;
-        let dst_off =
-            (u64::from(dy) * u64::from(dst_w) + u64::from(state.twod_dst_x0)) * dst_bpp as u64;
-        let _ = copy_bytes(
-            io,
-            src.wrapping_add(src_off),
-            dst.wrapping_add(dst_off),
-            blit_w * src_bpp as u32,
-        );
-        row += 1;
+    let Some(src_pitch) = u64::from(src_w).checked_mul(src_bpp as u64) else {
+        return WorkStatus::Done;
+    };
+    let Some(dst_pitch) = u64::from(dst_w).checked_mul(dst_bpp as u64) else {
+        return WorkStatus::Done;
+    };
+    let Some(row_bytes) = blit_w.checked_mul(src_bpp as u32) else {
+        return WorkStatus::Done;
+    };
+    let Some(src_origin) = u64::from(state.twod_src_y0)
+        .checked_mul(src_pitch)
+        .and_then(|v| v.checked_add(u64::from(state.twod_src_x0).checked_mul(src_bpp as u64)?))
+    else {
+        return WorkStatus::Done;
+    };
+    let Some(dst_origin) = u64::from(state.twod_dst_y0)
+        .checked_mul(dst_pitch)
+        .and_then(|v| v.checked_add(u64::from(state.twod_dst_x0).checked_mul(dst_bpp as u64)?))
+    else {
+        return WorkStatus::Done;
+    };
+    let Some(src_start) = src.checked_add(src_origin) else {
+        return WorkStatus::Done;
+    };
+    let Some(dst_start) = dst.checked_add(dst_origin) else {
+        return WorkStatus::Done;
+    };
+    let last_row = u64::from(blit_h - 1);
+    let Some(src_last) = last_row
+        .checked_mul(src_pitch)
+        .and_then(|v| src_start.checked_add(v))
+        .and_then(|v| v.checked_add(u64::from(row_bytes)))
+    else {
+        return WorkStatus::Done;
+    };
+    let Some(dst_last) = last_row
+        .checked_mul(dst_pitch)
+        .and_then(|v| dst_start.checked_add(v))
+        .and_then(|v| v.checked_add(u64::from(row_bytes)))
+    else {
+        return WorkStatus::Done;
+    };
+    if src_last == 0 || dst_last == 0 {
+        return WorkStatus::Done;
     }
+    let work = &mut state.work;
+    work.kind = WORK_TWOD;
+    work.flags = 0;
+    work.row = 0;
+    work.col = 0;
+    work.rows = blit_h;
+    work.width = row_bytes;
+    work.src = src_start;
+    work.dst = dst_start;
+    work.pitch_in = src_pitch;
+    work.pitch_out = dst_pitch;
+    step_work(io, state, budget)
+}
+
+fn remap_component_element(components: u32, const_a: u32, const_b: u32) -> Option<(u8, [u8; 8])> {
+    let component_bytes = ((components >> 16) & 3) + 1;
+    let num_dst = ((components >> 24) & 3) + 1;
+    if num_dst > 2 {
+        return None;
+    }
+    let mut element = [0u8; 8];
+    let mut comp = 0u32;
+    while comp < num_dst {
+        let selector = if comp == 0 {
+            components & 7
+        } else {
+            (components >> 4) & 7
+        };
+        let value = match selector {
+            REMAP_CONST_A => const_a,
+            REMAP_CONST_B => const_b,
+            _ => return None,
+        };
+        let mut word = [0u8; 4];
+        crate::le::idx::put_u32(&mut word, 0, value);
+        let base = (comp * component_bytes) as usize;
+        let len = component_bytes as usize;
+        crate::le::idx::copy(&mut element[base..base + len], &word[..len]);
+        comp += 1;
+    }
+    Some(((component_bytes * num_dst) as u8, element))
+}
+
+/// Starts a CE `LAUNCH_DMA` transfer (line copy or remap memset) and its
+/// completion semaphore. A failed transfer skips the semaphore and reports a
+/// channel error instead of a false completion.
+fn ce_launch(
+    io: &mut impl PushIo,
+    state: &mut PushState,
+    value: u32,
+    budget: &mut u32,
+) -> WorkStatus {
+    let remap = value & (1 << 10) != 0;
+    let dtype = value & 3;
+    let sem_kind = (value >> 3) & 3;
+    if dtype != 0 {
+        let src = (u64::from(state.ce_src_hi) << 32) | u64::from(state.ce_src_lo);
+        let dst = (u64::from(state.ce_dst_hi) << 32) | u64::from(state.ce_dst_lo);
+        let multi = value & (1 << 9) != 0;
+        let line_length = state.ce_line_length;
+        if remap {
+            let Some((element_bytes, element)) = remap_component_element(
+                state.ce_remap_components,
+                state.ce_remap_a,
+                state.ce_remap_b,
+            ) else {
+                return WorkStatus::Error;
+            };
+            let lines = if multi { state.ce_line_count.max(1) } else { 1 };
+            let rows = if line_length == 0 { 0 } else { lines };
+            let row_stride = if state.ce_pitch_out != 0 {
+                u64::from(state.ce_pitch_out)
+            } else {
+                u64::from(line_length) * u64::from(element_bytes)
+            };
+            let work = &mut state.work;
+            work.kind = WORK_CE;
+            work.flags = WORK_CE_REMAP;
+            work.element_bytes = element_bytes;
+            let mut k = 0usize;
+            while k < element.len() {
+                work.element[k] = element[k];
+                k += 1;
+            }
+            work.row = 0;
+            work.col = 0;
+            work.rows = rows;
+            work.width = line_length;
+            work.dst = dst;
+            work.pitch_out = row_stride;
+            work.sem_kind = sem_kind;
+        } else if line_length != 0 {
+            let pitch_out = if state.ce_pitch_out != 0 {
+                state.ce_pitch_out
+            } else {
+                line_length
+            };
+            let pitch_in = if state.ce_pitch_in != 0 {
+                state.ce_pitch_in
+            } else {
+                line_length
+            };
+            let lines = if multi { state.ce_line_count.max(1) } else { 1 };
+            let work = &mut state.work;
+            work.kind = WORK_CE;
+            work.flags = 0;
+            work.row = 0;
+            work.col = 0;
+            work.rows = lines;
+            work.width = line_length;
+            work.src = src;
+            work.dst = dst;
+            work.pitch_in = u64::from(pitch_in);
+            work.pitch_out = u64::from(pitch_out);
+            work.sem_kind = sem_kind;
+        }
+        if state.work.kind == WORK_CE {
+            return step_work(io, state, budget);
+        }
+    }
+    if sem_kind != 0 {
+        let addr = (u64::from(state.ce_sem_hi) << 32) | u64::from(state.ce_sem_lo);
+        if !io.write32(addr, state.ce_payload) {
+            return WorkStatus::Error;
+        }
+    }
+    WorkStatus::Done
+}
+
+fn step_work(io: &mut impl PushIo, state: &mut PushState, budget: &mut u32) -> WorkStatus {
+    let kind = state.work.kind;
+    let status = match kind {
+        WORK_QMD => {
+            let mut buf = [0u8; WORK_CHUNK_BYTES as usize];
+            loop {
+                let (done, len, src, dst, release, addr, payload) = {
+                    let work = &state.work;
+                    (
+                        work.done,
+                        work.len,
+                        work.src,
+                        work.dst,
+                        work.flags & WORK_QMD_RELEASE != 0,
+                        work.release_addr,
+                        work.release_payload,
+                    )
+                };
+                if done < len {
+                    if !spend_budget(budget) {
+                        return WorkStatus::Paused;
+                    }
+                    let remaining = len - done;
+                    let count = core::cmp::min(remaining, u64::from(WORK_CHUNK_BYTES)) as usize;
+                    if !copy_chunk(
+                        io,
+                        src.wrapping_add(done),
+                        dst.wrapping_add(done),
+                        count,
+                        &mut buf,
+                    ) {
+                        return WorkStatus::Error;
+                    }
+                    state.work.done = done + count as u64;
+                } else {
+                    if release && !io.write32(addr, payload) {
+                        return WorkStatus::Error;
+                    }
+                    break;
+                }
+            }
+            WorkStatus::Done
+        }
+        WORK_CE if state.work.flags & WORK_CE_REMAP != 0 => {
+            loop {
+                let (row, rows, col, width, dst, pitch, element_bytes, sem_kind) = {
+                    let work = &state.work;
+                    (
+                        work.row,
+                        work.rows,
+                        work.col,
+                        work.width,
+                        work.dst,
+                        work.pitch_out,
+                        work.element_bytes,
+                        work.sem_kind,
+                    )
+                };
+                if row < rows {
+                    if !spend_budget(budget) {
+                        return WorkStatus::Paused;
+                    }
+                    let row_base = dst.wrapping_add(u64::from(row).wrapping_mul(pitch));
+                    let addr = row_base
+                        .wrapping_add(u64::from(col).wrapping_mul(u64::from(element_bytes)));
+                    let len = usize::from(element_bytes);
+                    let element = state.work.element;
+                    if !io.write_bytes(addr, &element[..len]) {
+                        return WorkStatus::Error;
+                    }
+                    let work = &mut state.work;
+                    work.col += 1;
+                    if work.col >= width {
+                        work.col = 0;
+                        work.row += 1;
+                    }
+                } else {
+                    if sem_kind != 0 {
+                        let addr = (u64::from(state.ce_sem_hi) << 32) | u64::from(state.ce_sem_lo);
+                        if !io.write32(addr, state.ce_payload) {
+                            return WorkStatus::Error;
+                        }
+                    }
+                    break;
+                }
+            }
+            WorkStatus::Done
+        }
+        WORK_CE => {
+            let mut buf = [0u8; WORK_CHUNK_BYTES as usize];
+            loop {
+                let (row, rows, col, width, src, dst, pitch_in, pitch_out, sem_kind) = {
+                    let work = &state.work;
+                    (
+                        work.row,
+                        work.rows,
+                        work.col,
+                        work.width,
+                        work.src,
+                        work.dst,
+                        work.pitch_in,
+                        work.pitch_out,
+                        work.sem_kind,
+                    )
+                };
+                if row < rows {
+                    if !spend_budget(budget) {
+                        return WorkStatus::Paused;
+                    }
+                    let remaining = width - col;
+                    let count = core::cmp::min(remaining, WORK_CHUNK_BYTES) as usize;
+                    let src_addr = src
+                        .wrapping_add(u64::from(row).wrapping_mul(pitch_in))
+                        .wrapping_add(u64::from(col));
+                    let dst_addr = dst
+                        .wrapping_add(u64::from(row).wrapping_mul(pitch_out))
+                        .wrapping_add(u64::from(col));
+                    if !copy_chunk(io, src_addr, dst_addr, count, &mut buf) {
+                        return WorkStatus::Error;
+                    }
+                    let new_col = col + count as u32;
+                    let work = &mut state.work;
+                    if new_col >= width {
+                        work.col = 0;
+                        work.row = row + 1;
+                    } else {
+                        work.col = new_col;
+                    }
+                } else {
+                    if sem_kind != 0 {
+                        let addr = (u64::from(state.ce_sem_hi) << 32) | u64::from(state.ce_sem_lo);
+                        if !io.write32(addr, state.ce_payload) {
+                            return WorkStatus::Error;
+                        }
+                    }
+                    break;
+                }
+            }
+            WorkStatus::Done
+        }
+        WORK_TWOD => {
+            let mut buf = [0u8; WORK_CHUNK_BYTES as usize];
+            loop {
+                let (row, rows, col, width, src, dst, pitch_in, pitch_out) = {
+                    let work = &state.work;
+                    (
+                        work.row,
+                        work.rows,
+                        work.col,
+                        work.width,
+                        work.src,
+                        work.dst,
+                        work.pitch_in,
+                        work.pitch_out,
+                    )
+                };
+                if row < rows {
+                    if !spend_budget(budget) {
+                        return WorkStatus::Paused;
+                    }
+                    let remaining = width - col;
+                    let count = core::cmp::min(remaining, WORK_CHUNK_BYTES) as usize;
+                    let src_addr = src
+                        .wrapping_add(u64::from(row).wrapping_mul(pitch_in))
+                        .wrapping_add(u64::from(col));
+                    let dst_addr = dst
+                        .wrapping_add(u64::from(row).wrapping_mul(pitch_out))
+                        .wrapping_add(u64::from(col));
+                    if !copy_chunk(io, src_addr, dst_addr, count, &mut buf) {
+                        return WorkStatus::Error;
+                    }
+                    let new_col = col + count as u32;
+                    let work = &mut state.work;
+                    if new_col >= width {
+                        work.col = 0;
+                        work.row = row + 1;
+                    } else {
+                        work.col = new_col;
+                    }
+                } else {
+                    break;
+                }
+            }
+            WorkStatus::Done
+        }
+        WORK_RENDER => {
+            let stride = state.t3d_target_width;
+            let target_height = state.t3d_target_height;
+            let format = state.t3d_target_format;
+            let width = if state.t3d_clip_width != 0 {
+                core::cmp::min(state.t3d_clip_width, stride)
+            } else {
+                stride
+            };
+            let height = if state.t3d_clip_height != 0 {
+                core::cmp::min(state.t3d_clip_height, target_height)
+            } else {
+                target_height
+            };
+            let bpp = match format {
+                FMT_A8R8G8B8 | FMT_A8B8G8R8 => 4usize,
+                FMT_RGBA16F => 8usize,
+                _ => 8usize,
+            };
+            let base = (u64::from(state.t3d_target_hi) << 32) | u64::from(state.t3d_target_lo);
+            let scene_time = state.work.scene_time;
+            let input = match io.scene_uniforms() {
+                Some(words) => SceneInput::from_words(&words)
+                    .unwrap_or_else(|| SceneInput::fallback(scene_time)),
+                None => SceneInput::fallback(scene_time),
+            };
+            let scene = scene_params(width, height, &input);
+            let scale = if width > 640 {
+                4u32
+            } else if width > 320 {
+                2u32
+            } else {
+                1u32
+            };
+            let low_w = width.div_ceil(scale);
+            let low_h = height.div_ceil(scale);
+            let max_out = 128 / bpp;
+            let low_chunk = core::cmp::max(1, max_out / scale as usize) as u32;
+            let mut ly = state.work.row;
+            let mut lx = state.work.col;
+            while ly < low_h {
+                if *budget == 0 {
+                    state.work.row = ly;
+                    state.work.col = lx;
+                    return WorkStatus::Paused;
+                }
+                let count = core::cmp::min(low_chunk, low_w - lx) as usize;
+                let mut bytes = [0u8; 128];
+                let mut i = 0usize;
+                while i < count {
+                    let (r, g, b, a) =
+                        render_scene_pixel(lx + i as u32, ly, scale, width, height, &scene);
+                    let mut s = 0u32;
+                    while s < scale {
+                        let _ = write_scene_pixel(
+                            &mut bytes[(i * scale as usize + s as usize) * bpp..],
+                            format,
+                            r,
+                            g,
+                            b,
+                            a,
+                        );
+                        s += 1;
+                    }
+                    i += 1;
+                }
+                let x0 = lx * scale;
+                let out_pixels = core::cmp::min(count as u32 * scale, width - x0);
+                let out_len = out_pixels as usize * bpp;
+                let mut sy = 0u32;
+                while sy < scale {
+                    let y = ly * scale + sy;
+                    if y < height {
+                        let offset =
+                            (u64::from(y) * u64::from(stride) + u64::from(x0)) * bpp as u64;
+                        let _ = io.write_bytes(base.wrapping_add(offset), &bytes[..out_len]);
+                    }
+                    sy += 1;
+                }
+                lx += count as u32;
+                if lx >= low_w {
+                    lx = 0;
+                    ly += 1;
+                }
+                *budget = budget.saturating_sub(count as u32);
+            }
+            WorkStatus::Done
+        }
+        _ => WorkStatus::Done,
+    };
+    if matches!(status, WorkStatus::Done) {
+        state.work.kind = WORK_NONE;
+    }
+    status
 }
 
 fn apply_method(
@@ -1840,17 +2273,18 @@ fn apply_method(
     sub: usize,
     i: u32,
     value: u32,
-) {
+    budget: &mut u32,
+) -> WorkStatus {
     let method = match opcode {
         1 => first_method + i * 4,
         3 | 4 => first_method,
         5 if i == 0 => first_method,
         5 => first_method + 4,
-        _ => return,
+        _ => return WorkStatus::Done,
     };
     if sub < state.classes.len() && method == 0 && i == 0 {
         state.classes[sub] = value;
-        return;
+        return WorkStatus::Done;
     }
     // Host (`A06F`) methods ignore the subchannel field of their header.
     match method {
@@ -1907,7 +2341,8 @@ fn apply_method(
             }
             0x2b4 => state.gr_qmd = u64::from(value) << 8,
             0x2bc if value != 0 => {
-                let _ = launch_qmd(io, state.gr_qmd);
+                let qmd = state.gr_qmd;
+                return launch_qmd(io, state, qmd, budget);
             }
             0x800 if class == CLASS_3D_KEPLER => {
                 state.t3d_target_hi = value & 0xff;
@@ -1919,11 +2354,11 @@ fn apply_method(
             0xff4 if class == CLASS_3D_KEPLER => state.t3d_clip_width = value >> 16,
             0xff8 if class == CLASS_3D_KEPLER => state.t3d_clip_height = value >> 16,
             0x0d78 | 0x1214 | 0x1218 if class == CLASS_3D_KEPLER => {
-                render_3d_target(io, state);
+                return render_3d_target(io, state, budget);
             }
             // Macro slot 41 is the 470 Vulkan driver's full-screen-triangle draw.
             0x3a08 if class == CLASS_3D_KEPLER && value == 0x10 => {
-                render_3d_target(io, state);
+                return render_3d_target(io, state, budget);
             }
             _ => {}
         }
@@ -1947,7 +2382,7 @@ fn apply_method(
             0x8d4 => state.twod_src_x0 = value,
             0x8dc => {
                 state.twod_src_y0 = value;
-                twod_blit(io, state);
+                return twod_blit(io, state, budget);
             }
             _ => {}
         }
@@ -1967,96 +2402,76 @@ fn apply_method(
             0x700 => state.ce_remap_a = value,
             0x704 => state.ce_remap_b = value,
             0x708 => state.ce_remap_components = value,
-            CE_LAUNCH_DMA => {
-                let remap = value & (1 << 10) != 0;
-                let dtype = value & 3;
-                if dtype != 0 {
-                    let src = (u64::from(state.ce_src_hi) << 32) | u64::from(state.ce_src_lo);
-                    let dst = (u64::from(state.ce_dst_hi) << 32) | u64::from(state.ce_dst_lo);
-                    if remap {
-                        let _ = remap_memset(
-                            io,
-                            dst,
-                            state.ce_line_length,
-                            state.ce_line_count,
-                            state.ce_remap_components,
-                            state.ce_remap_a,
-                            state.ce_remap_b,
-                        );
-                    } else if state.ce_line_length != 0 {
-                        let multi = value & (1 << 9) != 0;
-                        let pitch_out = if state.ce_pitch_out != 0 {
-                            state.ce_pitch_out
-                        } else {
-                            state.ce_line_length
-                        };
-                        let pitch_in = if state.ce_pitch_in != 0 {
-                            state.ce_pitch_in
-                        } else {
-                            state.ce_line_length
-                        };
-                        let lines = if multi { state.ce_line_count.max(1) } else { 1 };
-                        let mut row = 0u32;
-                        while row < lines {
-                            let src_row =
-                                src.wrapping_add(u64::from(row).wrapping_mul(u64::from(pitch_in)));
-                            let dst_row =
-                                dst.wrapping_add(u64::from(row).wrapping_mul(u64::from(pitch_out)));
-                            let _ = copy_bytes(io, src_row, dst_row, state.ce_line_length);
-                            row += 1;
-                        }
-                    }
-                }
-                let kind = (value >> 3) & 3;
-                if kind != 0 {
-                    let addr = (u64::from(state.ce_sem_hi) << 32) | u64::from(state.ce_sem_lo);
-                    let _ = io.write32(addr, state.ce_payload);
-                }
-            }
+            CE_LAUNCH_DMA => return ce_launch(io, state, value, budget),
             _ => {}
         }
     }
+    WorkStatus::Done
 }
 
-/// Executes the pushbuffer `[base, base + bytes)` through `io`, updating `state`.
-///
-/// Method data may continue in the next GPFIFO entry's pushbuffer segment: an
-/// unfinished header body leaves its remaining word count in `state` and this
-/// call returns `true` after the segment's bytes are consumed. Returns `false`
-/// on a short/garbled read or an unknown header opcode.
-pub fn execute_pushbuffer(
+/// Outcome of one budgeted pushbuffer execution pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PushOutcome {
+    /// The segment was consumed (or ended with `pending_count` for the next entry).
+    Done,
+    /// The work budget ran out; call again with the same segment to resume.
+    Paused,
+    /// A malformed segment or failed memory operation stopped the channel.
+    Error,
+}
+
+/// Executes `[base, base + bytes)` through `io` with a bounded work budget
+/// (`SD-1951f`). Work left by a previous pass is resumed before parsing continues.
+pub fn execute_pushbuffer_budget(
     io: &mut impl PushIo,
     state: &mut PushState,
     base: u64,
     bytes: u32,
-) -> bool {
-    let mut offset = 0u32;
+    budget: &mut u32,
+) -> PushOutcome {
+    let mut offset = if state.work.kind != WORK_NONE {
+        match step_work(io, state, budget) {
+            WorkStatus::Done => state.resume_offset,
+            WorkStatus::Paused => return PushOutcome::Paused,
+            WorkStatus::Error => return PushOutcome::Error,
+        }
+    } else {
+        0
+    };
     loop {
         if offset >= bytes {
-            return true;
+            state.resume_offset = 0;
+            return PushOutcome::Done;
         }
         if state.pending_count != 0 {
             let Some(value) = io.read32(base + u64::from(offset)) else {
-                return false;
+                return PushOutcome::Error;
             };
             offset += 4;
             let opcode = u32::from(state.pending_opcode);
             let first = state.pending_first_method;
             let sub = usize::from(state.pending_sub);
             let index = state.pending_index;
-            apply_method(io, state, opcode, first, sub, index, value);
             state.pending_index += 1;
             state.pending_count -= 1;
             if state.pending_count == 0 {
                 state.pending_index = 0;
             }
+            match apply_method(io, state, opcode, first, sub, index, value, budget) {
+                WorkStatus::Done => {}
+                WorkStatus::Paused => {
+                    state.resume_offset = offset;
+                    return PushOutcome::Paused;
+                }
+                WorkStatus::Error => return PushOutcome::Error,
+            }
             continue;
         }
         if bytes - offset < 4 {
-            return false;
+            return PushOutcome::Error;
         }
         let Some(header) = io.read32(base + u64::from(offset)) else {
-            return false;
+            return PushOutcome::Error;
         };
         offset += 4;
         let opcode = header >> 29;
@@ -2067,7 +2482,8 @@ pub fn execute_pushbuffer(
         }
         // END_PB_SEGMENT: no later entry of this pushbuffer is decoded.
         if opcode == 7 {
-            return true;
+            state.resume_offset = 0;
+            return PushOutcome::Done;
         }
         let immediate = opcode == 4;
         let count = if immediate {
@@ -2082,30 +2498,74 @@ pub fn execute_pushbuffer(
             continue;
         }
         if !matches!(opcode, 1 | 3 | 4 | 5) {
-            return false;
+            return PushOutcome::Error;
         }
         if immediate {
             let value = (header >> 16) & 0x1fff;
-            apply_method(io, state, opcode, first_method, sub, 0, value);
+            match apply_method(io, state, opcode, first_method, sub, 0, value, budget) {
+                WorkStatus::Done => {}
+                WorkStatus::Paused => {
+                    state.resume_offset = offset;
+                    return PushOutcome::Paused;
+                }
+                WorkStatus::Error => return PushOutcome::Error,
+            }
             continue;
         }
         let words = count.min((bytes - offset) / 4);
-        for i in 0..words {
-            let Some(value) = io.read32(base + u64::from(offset) + u64::from(i) * 4) else {
-                return false;
+        let mut i = 0u32;
+        while i < words {
+            let Some(value) = io.read32(base + u64::from(offset)) else {
+                return PushOutcome::Error;
             };
-            apply_method(io, state, opcode, first_method, sub, i, value);
+            offset += 4;
+            match apply_method(io, state, opcode, first_method, sub, i, value, budget) {
+                WorkStatus::Done => {}
+                WorkStatus::Paused => {
+                    let remaining = count - i - 1;
+                    if remaining != 0 {
+                        state.pending_opcode = opcode as u8;
+                        state.pending_sub = sub as u8;
+                        state.pending_index = i + 1;
+                        state.pending_count = remaining;
+                        state.pending_first_method = first_method;
+                    } else {
+                        state.pending_count = 0;
+                        state.pending_index = 0;
+                    }
+                    state.resume_offset = offset;
+                    return PushOutcome::Paused;
+                }
+                WorkStatus::Error => return PushOutcome::Error,
+            }
+            i += 1;
         }
-        offset += words * 4;
         if words < count {
             state.pending_opcode = opcode as u8;
             state.pending_sub = sub as u8;
             state.pending_index = words;
             state.pending_count = count - words;
             state.pending_first_method = first_method;
-            return true;
+            state.resume_offset = 0;
+            return PushOutcome::Done;
         }
     }
+}
+
+/// Executes the pushbuffer `[base, base + bytes)` through `io`, updating `state`.
+///
+/// Method data may continue in the next GPFIFO entry's pushbuffer segment: an
+/// unfinished header body leaves its remaining word count in `state` and this
+/// call returns `true` after the segment's bytes are consumed. Returns `false`
+/// on a short/garbled read, an unknown header opcode or a failed operation.
+pub fn execute_pushbuffer(
+    io: &mut impl PushIo,
+    state: &mut PushState,
+    base: u64,
+    bytes: u32,
+) -> bool {
+    let mut budget = u32::MAX;
+    execute_pushbuffer_budget(io, state, base, bytes, &mut budget) != PushOutcome::Error
 }
 
 #[cfg(test)]
@@ -2889,6 +3349,204 @@ mod tests {
         // dark background of the wide camera.
         let center = focused.word(0x1_0000 + (32 * 64 + 32) * 4);
         assert_ne!(center & 0x00ff_ffff, 0);
+    }
+
+    #[test]
+    fn ce_copy_budget_pauses_and_resumes_before_semaphore() {
+        let mut mem = FbMem::new();
+        let source: Vec<u32> = (0..25u32).map(|i| 0x1000_0000 + i).collect();
+        mem.put(0x8000, &source);
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_COPY_KEPLER, 4);
+        set_method(&mut words, 0x400, 0, 4);
+        set_method(&mut words, 0x404, 0x8000, 4);
+        set_method(&mut words, 0x408, 0, 4);
+        set_method(&mut words, 0x40c, 0x9000, 4);
+        set_method(&mut words, 0x414, 100, 4);
+        set_method(&mut words, 0x418, 100, 4);
+        set_method(&mut words, 0x41c, 1, 4);
+        set_method(&mut words, 0x240, 0, 4);
+        set_method(&mut words, 0x244, 0x2ffe0, 4);
+        set_method(&mut words, 0x248, 7, 4);
+        set_method(&mut words, CE_LAUNCH_DMA, 0x1a, 4);
+        let words = words;
+        mem.put(0x1000, &words);
+        let bytes = (words.len() * 4) as u32;
+        let mut state = PushState::new();
+        let mut budget = 1;
+        assert_eq!(
+            execute_pushbuffer_budget(&mut mem, &mut state, 0x1000, bytes, &mut budget),
+            PushOutcome::Paused
+        );
+        assert_eq!(mem.word(0x9000), 0x1000_0000);
+        assert_eq!(mem.word(0x9000 + 16 * 4), 0);
+        assert_eq!(mem.word(0x2ffe0), 0);
+        assert!(state.has_pending_work());
+        let mut budget = 1000;
+        assert_eq!(
+            execute_pushbuffer_budget(&mut mem, &mut state, 0x1000, bytes, &mut budget),
+            PushOutcome::Done
+        );
+        for (i, value) in source.iter().enumerate() {
+            assert_eq!(mem.word(0x9000 + i as u64 * 4), *value);
+        }
+        assert_eq!(mem.word(0x2ffe0), 7);
+        assert!(!state.has_pending_work());
+    }
+
+    #[test]
+    fn ce_remap_honors_single_line_and_output_pitch() {
+        let mut mem = FbMem::new();
+        let src: Vec<u32> = (0..8u32).map(|i| 0xa000_0000 + i).collect();
+        mem.put(0x8000, &src);
+        let sentinel = vec![0x5555_5555u32; 32];
+        mem.put(0xa000, &sentinel);
+        mem.put(0xb000, &sentinel);
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_COPY_KEPLER, 4);
+        // Multi-line copy, 8 rows of 4 bytes with an 8-byte destination pitch.
+        set_method(&mut words, 0x400, 0, 4);
+        set_method(&mut words, 0x404, 0x8000, 4);
+        set_method(&mut words, 0x408, 0, 4);
+        set_method(&mut words, 0x40c, 0x9000, 4);
+        set_method(&mut words, 0x414, 8, 4);
+        set_method(&mut words, 0x418, 4, 4);
+        set_method(&mut words, 0x41c, 8, 4);
+        set_method(&mut words, CE_LAUNCH_DMA, 0x202, 4);
+        // Single-line remap after a multi-line copy: only one row is filled.
+        set_method(&mut words, 0x700, 0x1122_3344, 4);
+        set_method(&mut words, 0x708, 0x0003_0004, 4);
+        set_method(&mut words, 0x408, 0, 4);
+        set_method(&mut words, 0x40c, 0xa000, 4);
+        set_method(&mut words, 0x414, 8, 4);
+        set_method(&mut words, 0x418, 1, 4);
+        set_method(&mut words, CE_LAUNCH_DMA, 0x402, 4);
+        // Multi-line remap with a pitched destination: 3 rows of 1 element.
+        set_method(&mut words, 0x700, 0x5566_7788, 4);
+        set_method(&mut words, 0x40c, 0xb000, 4);
+        set_method(&mut words, 0x414, 8, 4);
+        set_method(&mut words, 0x418, 1, 4);
+        set_method(&mut words, 0x41c, 3, 4);
+        set_method(&mut words, CE_LAUNCH_DMA, 0x602, 4);
+        run_words(&mut mem, &words);
+        for (row, value) in src.iter().enumerate() {
+            assert_eq!(mem.word(0x9000 + row as u64 * 8), *value);
+            assert_eq!(mem.word(0x9000 + row as u64 * 8 + 4), 0);
+        }
+        assert_eq!(mem.word(0xa000), 0x1122_3344);
+        assert_eq!(mem.word(0xa004), 0x5555_5555);
+        for row in 0..3u64 {
+            assert_eq!(mem.word(0xb000 + row * 8), 0x5566_7788);
+        }
+        assert_eq!(mem.word(0xb004), 0x5555_5555);
+        assert_eq!(mem.word(0xb00c), 0x5555_5555);
+    }
+
+    #[test]
+    fn failed_copy_and_qmd_skip_release_and_report_error() {
+        let mut io = Mem::new();
+        let copy_words = [
+            0x2001_8000,
+            0xa0b5,
+            0x2004_8100,
+            0,
+            0x5000, // unmapped source
+            0,
+            0x6000,
+            0x2003_8106,
+            8,
+            1,
+            0,
+            0x2003_8090,
+            0,
+            0x2ffe0,
+            7,
+            0x2001_80c0,
+            0x1a, // copy + release semaphore
+        ];
+        io.put(0x2001_4000, &copy_words);
+        assert!(!execute_pushbuffer(
+            &mut io,
+            &mut PushState::new(),
+            0x2001_4000,
+            (copy_words.len() * 4) as u32
+        ));
+        assert_eq!(io.written(0x2ffe0), None);
+
+        let mut mem = Mem::new();
+        let mut qmd = [0u32; 31];
+        qmd[8] = 0x6b700;
+        qmd[12] = 1;
+        qmd[23] = 0x87fbc;
+        qmd[24] = 0x8000_0002;
+        qmd[25] = 6;
+        qmd[29] = 0x3000;
+        mem.put(0x4000, &qmd);
+        let mut args = [0u32; 6];
+        args[0] = 0x5000; // unmapped source
+        args[2] = 0x6000;
+        args[4] = 2;
+        mem.put(0x3140, &args);
+        let words = [0x2001_2000, 0xa0c0, 0x2001_20ad, 0x40, 0x2001_20af, 3];
+        mem.put(0x2001_4000, &words);
+        assert!(!execute_pushbuffer(
+            &mut mem,
+            &mut PushState::new(),
+            0x2001_4000,
+            (words.len() * 4) as u32
+        ));
+        assert_eq!(mem.written(0x2_0008_7fbc), None);
+    }
+
+    #[test]
+    fn twod_overflow_is_bounded_and_render_clips_to_source_width() {
+        let mut mem = FbMem::new();
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_TWOD_FERMI, 3);
+        set_method(&mut words, 0x230, FMT_A8R8G8B8, 3);
+        set_method(&mut words, 0x248, 0xffff_ffff, 3);
+        set_method(&mut words, 0x24c, 0xffff_ffff, 3);
+        set_method(&mut words, 0x250, 0, 3);
+        set_method(&mut words, 0x254, 0x1_0000, 3);
+        set_method(&mut words, 0x200, FMT_A8R8G8B8, 3);
+        set_method(&mut words, 0x218, 16, 3);
+        set_method(&mut words, 0x21c, 16, 3);
+        set_method(&mut words, 0x220, 0, 3);
+        set_method(&mut words, 0x224, 0x2_0000, 3);
+        set_method(&mut words, 0x8b0, 0, 3);
+        set_method(&mut words, 0x8b4, 0, 3);
+        set_method(&mut words, 0x8b8, 16, 3);
+        set_method(&mut words, 0x8bc, 16, 3);
+        set_method(&mut words, 0x8d4, 0xffff_ffff, 3);
+        set_method(&mut words, 0x8dc, 0xffff_ffff, 3);
+        run_words(&mut mem, &words);
+
+        let mut mem = FbMem::new();
+        let mut words = Vec::new();
+        set_object(&mut words, CLASS_3D_KEPLER, 0);
+        set_method(&mut words, 0x800, 0, 0);
+        set_method(&mut words, 0x804, 0x1_0000, 0);
+        set_method(&mut words, 0x808, 644, 0); // stride wider than clip
+        set_method(&mut words, 0x80c, 4, 0);
+        set_method(&mut words, 0x810, FMT_A8R8G8B8, 0);
+        set_method(&mut words, 0xff4, 641 << 16, 0);
+        set_method(&mut words, 0xff8, 4 << 16, 0);
+        words.push(method_header(4, 0, 0x3a08, 0) | (0x10 << 16));
+        run_words(&mut mem, &words);
+        for y in 0..4u64 {
+            for x in 641..644u64 {
+                assert_eq!(mem.word(0x1_0000 + (y * 644 + x) * 4), 0, "y={y} x={x}");
+            }
+        }
+        assert_ne!(mem.word(0x1_0000 + 640 * 4), 0);
+    }
+
+    #[test]
+    fn scene_steps_saturate_on_large_uniform() {
+        let mut words = rustmark_words(0.0, 0.0, 0.0, 0.0, 0.0);
+        words[1] = f32::MAX.to_bits();
+        let input = SceneInput::from_words(&words).unwrap();
+        assert_eq!(input.steps, 256);
     }
 
     #[test]

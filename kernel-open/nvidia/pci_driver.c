@@ -44,6 +44,7 @@ extern bool nv_rs_gpu_pm_is_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage);
 extern bool nv_rs_gpu_pm_has_resume_failed(const void *storage);
 extern bool nv_rs_gpu_is_diagnostic_only(const void *storage);
+extern bool nv_rs_gpu_aer_restores_bus_master(const void *storage);
 extern int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active,
                                         const bool *worker_parked);
 extern int nv_rs_gpu_pm_runtime_resume_begin(void *storage, u32 *out_flags);
@@ -1746,7 +1747,7 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
             return PCI_ERS_RESULT_DISCONNECT;
         }
         {
-            bool diagnostic_only = nv_rs_gpu_is_diagnostic_only(nv_rs_gpu_owner_state(owner));
+            bool restore_dma = nv_rs_gpu_aer_restores_bus_master(nv_rs_gpu_owner_state(owner));
             bool was_revoked = false;
             int bm_err;
 
@@ -1762,11 +1763,10 @@ static pci_ers_result_t nv_rs_aer_slot_reset(struct pci_dev *pdev)
                             gpu_id);
                     return PCI_ERS_RESULT_DISCONNECT;
                 }
-                /* A diagnostic-only GPU keeps Bus Master off, so its DMA stays revoked too. */
-                if (!diagnostic_only)
+                if (restore_dma)
                     was_revoked = nv_rs_pci_clear_suspend_dma_revoked(lease);
             }
-            if (!diagnostic_only) {
+            if (restore_dma) {
                 bm_err = nv_rs_pci_bus_master(lease, true);
                 if (bm_err) {
                     if (was_revoked)

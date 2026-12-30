@@ -449,9 +449,9 @@ struct nv_rs_drm_crtc {
 	struct drm_crtc base;
 	u32 head;
 	struct mutex cursor_lock;
-	/* Event of a commit whose hardware update failed or was not applied yet.
-	 * Protected by crtc->dev->event_lock; delivered on the next confirmed
-	 * commit (or disable) because a duplicated CRTC state clears event. */
+	/* Older event carried across a failed commit when one is still pending.
+	 * Protected by crtc->dev->event_lock; cleared by the next confirmed
+	 * commit or disable. */
 	struct drm_pending_vblank_event *pending_event;
 	u32 hw_cursor_fb_id;
 	/* Active hardware-cursor bytes saved before D3hot: VRAM contents do not
@@ -5926,11 +5926,15 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			if (!commit_rc && new_cs && cs && cs->fb && cs->visible)
 				commit_rc = nv_rs_gem_kepler_shadow_sync_bar1(
 					to_nv_fb(cs->fb)->nv_gem);
-			for (tries = 0; !commit_rc && tries < 3; tries++) {
-				commit_rc = nv_kms.commit_head(kms, &commit);
-				if (commit_rc != -EBUSY)
-					break;
-				usleep_range(1000, 2000);
+			/* Check the shadow copy before entering the retry loop, then let
+			 * -EBUSY retry up to three attempts. */
+			if (!commit_rc) {
+				for (tries = 0; tries < 3; tries++) {
+					commit_rc = nv_kms.commit_head(kms, &commit);
+					if (commit_rc != -EBUSY)
+						break;
+					usleep_range(1000, 2000);
+				}
 			}
 			/* Flip-done delivery is traced by drm:drm_vblank_event_delivered. */
 			nv_rs_trace_kms_flip(commit_rc ? NV_RS_FLIP_FAIL : NV_RS_FLIP_COMMIT, commit.head,
@@ -5961,10 +5965,11 @@ flush_done:
 		;
 	}
 
-	/* Only a confirmed enabled commit may signal completion. A failed commit
-	 * moves its event to the per-CRTC slot (a duplicated CRTC state clears
-	 * state->event, so leaving it there would lose it); the next successful
-	 * commit completes it, or an explicit disable finishes it. */
+	/* Only a confirmed enabled commit may arm its event on a vblank. A failed
+	 * commit cannot leave crtc_state->event behind (a duplicated CRTC state
+	 * clears it), so complete the event immediately and independently of any
+	 * later commit or normal vblank delivery. Framebuffer retention above is
+	 * kept separate from event completion. */
 	if (kms && crtc_state && crtc_state->active) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		if (commit_rc == 0) {
@@ -5985,11 +5990,15 @@ flush_done:
 					crtc_state->async_flip);
 				crtc_state->event = NULL;
 			}
-		} else if (crtc_state->event) {
-			if (nv_crtc->pending_event)
+		} else {
+			if (nv_crtc->pending_event) {
 				drm_crtc_send_vblank_event(crtc, nv_crtc->pending_event);
-			nv_crtc->pending_event = crtc_state->event;
-			crtc_state->event = NULL;
+				nv_crtc->pending_event = NULL;
+			}
+			if (crtc_state->event) {
+				drm_crtc_send_vblank_event(crtc, crtc_state->event);
+				crtc_state->event = NULL;
+			}
 		}
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 	}
@@ -6051,7 +6060,7 @@ static int nv_rs_edid_read_block(void *context, u8 *buf, unsigned int block, siz
 }
 #endif
 
-/* stock divergence SD-gt214-kms: GT214 LVDS panels only lock to their native EDID
+/* stock divergence SD-4979: GT214 LVDS panels only lock to their native EDID
  * raster, so lower resolutions are GPU-scaled onto that timing.  Advertise nouveau's
  * fixed size list as CVT modes at the native refresh, bounded by the native size,
  * so userspace can select them. */

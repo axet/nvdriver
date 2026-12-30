@@ -456,7 +456,7 @@ class FramebufferPlaneSizeTest(unittest.TestCase):
         plane_size = definition(source, "static int nv_rs_fb_plane_size(", "\n}")
         with tempfile.TemporaryDirectory() as directory:
             probe = Path(directory) / "probe"
-            subprocess.run(["cc", "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror", "-x", "c", "-", "-o", probe],
                            input="\n".join([PLANE_SIZE_MOCK, plane_size, PLANE_SIZE_CASES]),
                            text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)

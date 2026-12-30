@@ -45739,3 +45739,92 @@ fn kepler_r470_and_r580_gpu_info_v1_use_the_active_abi_index_set() {
     );
     crate::rmapi::abi::set_thread_override(None);
 }
+
+/// 470 `GPU_EXEC_REG_OPS` (0x20800122) executes the staged 32-byte `NV2080_CTRL_GPU_REG_OP`
+/// list on the synthetic GPU's BAR0 path instead of returning OK with no effect.
+#[test]
+fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
+    use super::channel_tests::RecordingEngine;
+    let (mut node, call, owner, _device, subdevice) = pre_gsp_caps_node(0x0e72_90a2, 0x0fe9_10de);
+    let mut engine = RecordingEngine::default();
+    engine.bar0.insert(0x10, 0x1122_3344);
+    engine.bar0.insert(0x20, 0x89ab_cdef);
+    engine.bar0.insert(0x24, 0x0123_4567);
+    engine.bar0.insert(0x30, 0xaa00_bbcc);
+    let mut params = [0u8; 48];
+    params[0x14..0x18].copy_from_slice(&6u32.to_le_bytes());
+    params[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
+    let mut nested = [0u8; 32 * 6];
+    let op = |nested: &mut [u8],
+              index: usize,
+              kind: u8,
+              offset: u32,
+              hi: u32,
+              lo: u32,
+              mask_hi: u32,
+              mask_lo: u32| {
+        let base = index * 32;
+        nested[base] = kind;
+        nested[base + 1] = 0; // GLOBAL / FB BAR0 path
+        nested[base + 0x0c..base + 0x10].copy_from_slice(&offset.to_le_bytes());
+        nested[base + 0x10..base + 0x14].copy_from_slice(&hi.to_le_bytes());
+        nested[base + 0x14..base + 0x18].copy_from_slice(&lo.to_le_bytes());
+        nested[base + 0x18..base + 0x1c].copy_from_slice(&mask_hi.to_le_bytes());
+        nested[base + 0x1c..base + 0x20].copy_from_slice(&mask_lo.to_le_bytes());
+    };
+    op(&mut nested, 0, 0, 0x10, 0, 0, 0, 0); // read32
+    op(&mut nested, 1, 1, 0x10, 0, 0x5566_7788, 0, 0xffff_ffff); // write32 masked
+    op(&mut nested, 2, 2, 0x20, 0, 0, 0, 0); // read64
+    op(
+        &mut nested,
+        3,
+        3,
+        0x20,
+        0x1111_2222,
+        0x3333_4444,
+        0xffff_ffff,
+        0xffff_ffff,
+    );
+    op(&mut nested, 4, 4, 0x33, 0, 0, 0, 0); // read8 at offset 0x33
+    op(&mut nested, 5, 5, 0x31, 0, 0x77, 0, 0xff); // write8 at offset 0x31
+    crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
+    let st = capability_control(
+        &mut node,
+        &mut engine,
+        &call,
+        [owner, subdevice],
+        0x2080_0122,
+        &mut params,
+        &mut nested,
+    );
+    crate::rmapi::abi::set_thread_override(None);
+    assert_eq!(st, 0);
+    for i in 0..6 {
+        assert_eq!(nested[i * 32 + 2], 0, "op {i} status");
+    }
+    let word =
+        |bytes: &[u8], off: usize| u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+    assert_eq!(word(&nested, 0x14), 0x1122_3344);
+    assert_eq!(word(&nested, 0x10), 0);
+    assert_eq!(word(&nested, 0x14 + 2 * 32), 0x89ab_cdef);
+    assert_eq!(word(&nested, 0x10 + 2 * 32), 0x0123_4567);
+    assert_eq!(word(&nested, 0x14 + 4 * 32), 0xaa);
+    assert_eq!(word(&nested, 0x10 + 4 * 32), 0);
+    let log = engine.take();
+    assert!(
+        log.iter().any(|line| line == "bar0 0x10 = 0x55667788"),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line == "bar0 0x20 = 0x33334444"),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line == "bar0 0x24 = 0x11112222"),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line == "bar0 0x30 = 0xaa0077cc"),
+        "{log:?}"
+    );
+}

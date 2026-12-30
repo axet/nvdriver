@@ -489,6 +489,31 @@ impl GpuTable {
                 gpu.card.minor_number < 32 && caller.gpu_access >> gpu.card.minor_number & 1 != 0
             })
     }
+    /// Automatic version family for the pre-GSP GPUs currently bound: R580 takes
+    /// precedence when any Maxwell/Pascal/Volta GPU is present (so a mixed host has
+    /// one deterministic interface), else R470 for Kepler/GT216 only. `None` when no
+    /// pre-GSP GPU remains.
+    pub fn auto_pre_gsp_driver_version(&self) -> Option<&'static [u8]> {
+        let mut r580 = false;
+        let mut kepler = false;
+        for gpu in self.gpus.iter().flatten() {
+            let Some(facts) = gpu.facts.as_ref() else {
+                continue;
+            };
+            match facts.arch()[0] {
+                0x0a0 | 0x0e0 => kepler = true,
+                0x110 | 0x120 | 0x130 | 0x140 => r580 = true,
+                _ => {}
+            }
+        }
+        if r580 {
+            Some(crate::rmapi::client::PRE_GSP_AUTO_DRIVER_VERSION)
+        } else if kepler {
+            Some(crate::rmapi::client::KEPLER_AUTO_DRIVER_VERSION)
+        } else {
+            None
+        }
+    }
     pub fn facts(&self, gpu_id: u32) -> Option<&GpuFacts> {
         self.gpus
             .iter()
@@ -1132,6 +1157,40 @@ mod tests {
         assert_eq!(table.add(gpu(0x03, 2)), Ok(1));
         assert_eq!(table.external_kernel_clients(0x300), 0);
     }
+    #[test]
+    fn auto_pre_gsp_driver_version_contains_both_families_without_order_dependence() {
+        let mut table = GpuTable::new();
+        let mk = |bus: u8, minor: u32, boot0: u32| Gpu {
+            card: card(bus, minor),
+            extra: 0,
+            excluded: false,
+            attached: None,
+            facts: Some(GpuFacts::new(boot0, 0x10de_0000, 0, 0xa1)),
+            opens: 0,
+        };
+        // GT216 (0x0a0), GK107 (0x0e0), Maxwell (0x110), Pascal (0x130).
+        assert_eq!(table.add(mk(1, 0, 0x0a54_80a2)), Ok(0));
+        assert!(table.auto_pre_gsp_driver_version() == Some(b"470.256.02"));
+        assert_eq!(table.add(mk(2, 1, 0x0e72_90a2)), Ok(1));
+        assert!(table.auto_pre_gsp_driver_version() == Some(b"470.256.02"));
+        // Any Maxwell/Pascal/Volta GPU selects R580 for the whole host in either add order.
+        assert_eq!(table.add(mk(3, 2, 0x1170_00a2)), Ok(2));
+        assert!(table.auto_pre_gsp_driver_version() == Some(b"580.178.04"));
+        assert_eq!(table.remove(0x300), Ok(()));
+        assert!(table.auto_pre_gsp_driver_version() == Some(b"470.256.02"));
+        let mut reverse = GpuTable::new();
+        assert_eq!(reverse.add(mk(4, 0, 0x1300_00a1)), Ok(0));
+        assert!(reverse.auto_pre_gsp_driver_version() == Some(b"580.178.04"));
+        assert_eq!(reverse.add(mk(5, 1, 0x0a54_80a2)), Ok(1));
+        assert!(reverse.auto_pre_gsp_driver_version() == Some(b"580.178.04"));
+        // Removing the last pre-GSP GPU clears the preference; a GSP GPU does not select one.
+        assert_eq!(table.remove(0x200), Ok(()));
+        assert_eq!(table.remove(0x100), Ok(()));
+        assert_eq!(table.auto_pre_gsp_driver_version(), None);
+        assert_eq!(table.add(mk(6, 0, 0x1620_00a1)), Ok(0));
+        assert_eq!(table.auto_pre_gsp_driver_version(), None);
+    }
+
     #[test]
     fn table_keeps_probe_order() {
         let mut table = GpuTable::new();

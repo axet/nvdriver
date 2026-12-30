@@ -315,6 +315,10 @@ class TestModesetGt216S3(unittest.TestCase):
             suspend.index("kms_gt214_save_resume_regs(dev);"),
             suspend.index("kms_gt214_teardown(dev, true);"),
         )
+        self.assertIn("NV_GT216_MBP62_SUBSYSTEM_ID  0x00c7106bU", source)
+        self.assertIn("NV_GK107_MBP113_SUBSYSTEM_ID 0x0135106bU", source)
+        self.assertIn("kms_board_subsystem_is(dev, NV_GT216_MBP62_SUBSYSTEM_ID)", resume)
+        self.assertIn("kms_board_subsystem_is(dev, NV_GK107_MBP113_SUBSYSTEM_ID)", resume)
         self.assertLess(
             resume.index("gt216_vbios_display_init(dev);"),
             resume.index("kms_gt214_restore_resume_regs(dev);"),

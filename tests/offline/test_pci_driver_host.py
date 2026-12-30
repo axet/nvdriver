@@ -503,7 +503,7 @@ struct nv_rs_gpu_owner {
     int state_tok;
     bool aer_recovering;
     bool diag_locked;
-    bool diagnostic_only;
+    bool restore_bus_master;
 };
 
 static struct nv_rs_pci mock_lease;
@@ -725,7 +725,8 @@ void nv_rs_gpu_pm_mark_suspend_teardown_skipped(u32 gpu_id) { (void)gpu_id; mock
 u32 nv_rs_gpu_pm_quarantine_state(u32 gpu_id) { (void)gpu_id; return mock_quarantine_state; }
 int nv_rs_gpu_pm_retry_retained_cleanup(u32 gpu_id) { (void)gpu_id; mock_retry_retained_calls++; return 0; }
 int nv_rs_gpu_pm_verify_alive(void *storage) { (void)storage; return mock_verify_alive_ret; }
-bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return mock_owner.diagnostic_only; }
+bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return false; }
+bool nv_rs_gpu_aer_restores_bus_master(const void *storage) { (void)storage; return mock_owner.restore_bus_master; }
 
 static bool mock_has_retained_val = false;
 static unsigned int mock_free_retained_calls = 0;
@@ -954,7 +955,7 @@ static void test_aer_recovery(void)
     mock_verify_alive_ret = 0;
 
     /* 5. slot_reset: bus-master restore failure re-revokes suspend DMA and disables device */
-    mock_owner.diagnostic_only = false;
+    mock_owner.restore_bus_master = true;
     mock_lease.suspend_dma_revoked = true;
     mock_lease.bm_set_ret = -EIO;
     mock_disable_dev_calls = 0;
@@ -962,8 +963,8 @@ static void test_aer_recovery(void)
     assert(mock_lease.suspend_dma_revoked && !pdev.enabled && mock_disable_dev_calls == 1);
     mock_lease.bm_set_ret = 0;
 
-    /* 6. slot_reset: diagnostic_only GPU keeps bus master OFF and DMA revoked, returns RECOVERED */
-    mock_owner.diagnostic_only = true;
+    /* 6. slot_reset: DMA-free GPU keeps bus master OFF and DMA revoked, returns RECOVERED */
+    mock_owner.restore_bus_master = false;
     mock_lease.suspend_dma_revoked = true;
     mock_lease.bm_enabled = false;
     mock_rmapi_engine_events_calls = 0;
@@ -971,7 +972,7 @@ static void test_aer_recovery(void)
     assert(mock_lease.suspend_dma_revoked && !mock_lease.bm_enabled && mock_rmapi_engine_events_calls == 0);
 
     /* 7. slot_reset: full GPU clears suspend DMA revocation, restores bus master, schedules events */
-    mock_owner.diagnostic_only = false;
+    mock_owner.restore_bus_master = true;
     assert(eh->slot_reset(&pdev) == PCI_ERS_RESULT_RECOVERED);
     assert(!mock_lease.suspend_dma_revoked && mock_lease.bm_enabled && mock_rmapi_engine_events_calls == 1);
 

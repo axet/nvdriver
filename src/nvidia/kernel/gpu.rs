@@ -4147,6 +4147,19 @@ pub unsafe extern "C" fn nv_rs_gpu_is_diagnostic_only(storage: *const KernelGpu)
     }
 }
 
+/// Whether AER recovery must restore PCI Bus Master and clear suspend DMA
+/// revocation for this GPU. This is the DMA-restoration policy, separate from
+/// the unported hardware-HAL classification in
+/// [`nv_rs_gpu_is_diagnostic_only`]: GT216 and Kepler are diagnostic-only for
+/// first-open/hardware activation, but both run sysmem display DMA channels and
+/// therefore require Bus Master after AER recovery.
+/// # Safety
+/// `storage` is a live `KernelGpu` or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nv_rs_gpu_aer_restores_bus_master(storage: *const KernelGpu) -> bool {
+    valid(storage)
+}
+
 const _: () = assert!(mem::size_of::<ProbeInfo>() == 20);
 
 /// Serialize users of `RETAINED_GP104_RECOVERY` across the PM tests and the DMA fixture.

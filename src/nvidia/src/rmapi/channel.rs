@@ -368,11 +368,18 @@ pub trait Engine {
     /// manager, engine table, runlist buffers, scheduling enabled).
     fn present(&self, gpu: u32) -> bool;
 
-    /// Notifies the engine that a DMA mapping now covers `[va, va + length)` backed by
-    /// `backing` at `offset` within that backing (`SD-1951f` synthetic Kepler execution).
+    /// Preflights synthetic mapping metadata for `[va, va + length)` in `space_id`
+    /// before the mapping or an overlapped record is changed. False: no capacity.
+    fn kepler_dma_reserve(&mut self, _gpu: u32, _space_id: u64, _va: u64, _length: u64) -> bool {
+        true
+    }
+
+    /// Notifies the engine that a DMA mapping now covers `[va, va + length)` in
+    /// `space_id`, backed by `backing` at `offset` within that backing (`SD-1951f`).
     fn kepler_dma_map(
         &mut self,
         _gpu: u32,
+        _space_id: u64,
         _va: u64,
         _length: u64,
         _offset: u64,
@@ -380,8 +387,20 @@ pub trait Engine {
     ) {
     }
 
-    /// Notifies the engine that the DMA mapping of `[va, va + length)` was removed.
-    fn kepler_dma_unmap(&mut self, _gpu: u32, _va: u64, _length: u64) {}
+    /// Preflights metadata for removing/splitting `[va, va + length)` in `space_id`.
+    fn kepler_dma_unmap_reserve(
+        &mut self,
+        _gpu: u32,
+        _space_id: u64,
+        _va: u64,
+        _length: u64,
+    ) -> bool {
+        true
+    }
+
+    /// Notifies the engine that the DMA mapping of `[va, va + length)` in `space_id`
+    /// was removed.
+    fn kepler_dma_unmap(&mut self, _gpu: u32, _space_id: u64, _va: u64, _length: u64) {}
 
     /// The ids of the kernel channels and groups alive on the GPU
     /// (`kfifoChidMgrAllocChid_IMPL` isolation domain HOST_KERNEL; group bitmap

@@ -1304,6 +1304,9 @@ pub struct NvRsKmsGpuCaps {
     /// Inclusive last usable VRAM byte (`nvkm` `ram_user - 1` equivalent) for
     /// the whole-VRAM display ctxdma the pre-GSP Kepler path builds.
     pub vram_user_last: u64,
+    /// PCI subsystem ID (`subsystem_device << 16 | subsystem_vendor`) of the
+    /// bound board, used to qualify embedded board-specific VBIOS replay.
+    pub subsystem_id: u32,
 }
 
 /// Legacy 88-byte prefix of `NvRsKmsGpuCaps` exposed by the unversioned
@@ -1387,6 +1390,7 @@ unsafe fn query_gpu_caps_locked(
             bar1_size,
             uses_gsp,
             vram_user_last,
+            subsystem_id,
         )) = hw_facts
         else {
             return -19;
@@ -1443,6 +1447,7 @@ unsafe fn query_gpu_caps_locked(
             bar1_size,
             os_device_ptr: info.os_device_ptr,
             vram_user_last,
+            subsystem_id,
         };
         0
     }
@@ -1522,15 +1527,70 @@ pub unsafe extern "C" fn nv_rs_modeset_query_gpu_caps_v2(
 }
 
 /// Queries the capabilities of `gpu_id` only if `nvidia_rs` has bound it and its removal has not begun, checking both
-/// under `nv_rs_rm_api_lock` with the caps lookup. Returns `0` on success, or `-19` (`-ENODEV`) when it is not bound
+/// under `nv_rs_rm_api_lock` with the caps lookup. Fills the legacy 88-byte layout for older callers; current callers
+/// use [`nv_rs_modeset_query_bound_gpu_caps_v2`]. Returns `0` on success, or `-19` (`-ENODEV`) when it is not bound
 /// or `-22` (`-EINVAL`) on a null output.
 #[unsafe(no_mangle)]
 #[inline(never)]
 pub unsafe extern "C" fn nv_rs_modeset_query_bound_gpu_caps(
     gpu_id: u32,
+    out: *mut core::ffi::c_void,
+) -> i32 {
+    // SAFETY: the C caller passes null or a pointer to a writable 88-byte `NvRsKmsGpuCapsLegacy`, and this takes the
+    // core lock before checking the removal flag and reading the hardware facts.
+    unsafe {
+        if out.is_null() {
+            return -22;
+        }
+        let mut caps = core::mem::MaybeUninit::<NvRsKmsGpuCaps>::uninit();
+        let rc = {
+            let _guard = LockGuard::acquire();
+            query_gpu_caps_locked(gpu_id, caps.as_mut_ptr(), true)
+        };
+        if rc != 0 {
+            return rc;
+        }
+        let caps = caps.assume_init();
+        ptr::write(
+            out as *mut NvRsKmsGpuCapsLegacy,
+            NvRsKmsGpuCapsLegacy {
+                gpu_id: caps.gpu_id,
+                boot0: caps.boot0,
+                arch_family: caps.arch_family,
+                display_present: caps.display_present,
+                is_gsp_rm: caps.is_gsp_rm,
+                max_heads: caps.max_heads,
+                max_sors: caps.max_sors,
+                max_windows: caps.max_windows,
+                generic_page_kind: caps.generic_page_kind,
+                page_kind_generation: caps.page_kind_generation,
+                sector_layout: caps.sector_layout,
+                disp_class: caps.disp_class,
+                sf_user_class: caps.sf_user_class,
+                core_channel_class: caps.core_channel_class,
+                window_channel_class: caps.window_channel_class,
+                window_imm_channel_class: caps.window_imm_channel_class,
+                cursor_channel_class: caps.cursor_channel_class,
+                rm_abi_flags: caps.rm_abi_flags,
+                bar0_phys: caps.bar0_phys,
+                bar0_size: caps.bar0_size,
+                bar1_phys: caps.bar1_phys,
+                bar1_size: caps.bar1_size,
+                os_device_ptr: caps.os_device_ptr,
+            },
+        );
+        0
+    }
+}
+
+/// Current bound-GPU capability query including `vram_user_last`.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub unsafe extern "C" fn nv_rs_modeset_query_bound_gpu_caps_v2(
+    gpu_id: u32,
     out: *mut NvRsKmsGpuCaps,
 ) -> i32 {
-    // SAFETY: the C caller passes null or a pointer to a writable `NvRsKmsGpuCaps`, and this takes the core lock
+    // SAFETY: the C caller passes a non-null writable `NvRsKmsGpuCaps`, and this takes the core lock
     // before checking the removal flag and reading the hardware facts.
     unsafe {
         let _guard = LockGuard::acquire();
@@ -1567,8 +1627,8 @@ pub unsafe extern "C" fn nv_rs_kepler_publish_vram(
             return -22;
         }
         let _guard = LockGuard::acquire();
-        // SAFETY: the RM API lock is held; the helper takes the node lock itself.
-        let gt216 = unsafe { crate::rmapi_node::gpu_is_gt216(gpu_id) };
+        // The RM API lock is held; the helper takes the node lock itself.
+        let gt216 = crate::rmapi_node::gpu_is_gt216(gpu_id);
         let mut read = |offset: u32| {
             let mut value = 0u32;
             if read32(cookie, offset, &mut value) == 0 {

@@ -258,9 +258,7 @@ static bool kms_gpu_removing_locked(u32 gpu_id) {
     assert(nv_rs_kms_lock.dummy);
     return g_gpu_removing;
 }
-static int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out) {
-    struct nv_rs_kms_gpu_caps *caps = out;
-
+static int nv_rs_modeset_query_bound_gpu_caps_v2(u32 gpu_id, struct nv_rs_kms_gpu_caps *caps) {
     (void)gpu_id;
     assert(!nv_rs_kms_lock.dummy);
     /* the core still has the caps of a listed GPU while its removal has begun, but does not answer them as bound */

@@ -4416,7 +4416,7 @@ impl LiveEngine {
     /// so a later retry clears and retires it.
     #[inline(never)]
     fn unlink_native_space_pdb_tree(&mut self, root: u64) -> bool {
-        let mut detach = |this: &mut Self,
+        let detach = |this: &mut Self,
                           pde3_index: u8,
                           slot: u64,
                           child: u64,
@@ -13335,12 +13335,19 @@ impl LiveEnginePool {
         false
     }
 
-    /// Returns the stub GPU at `index` in registration order, stopping at the first empty slot.
+    /// Returns the `index`-th occupied stub GPU in registration order, skipping
+    /// slots cleared by a removed GPU so later GPUs stay reachable.
     pub(crate) fn kepler_stub_gpu(&self, index: usize) -> Option<u32> {
-        self.kepler_stubs
-            .get(index)
-            .copied()
-            .filter(|&gpu| gpu != u32::MAX)
+        let mut seen = 0usize;
+        for &gpu in &self.kepler_stubs {
+            if gpu != u32::MAX {
+                if seen == index {
+                    return Some(gpu);
+                }
+                seen += 1;
+            }
+        }
+        None
     }
 
     /// Registers `gpu_id` as a Kepler GPU whose RM API has no live engine; caller
@@ -15558,9 +15565,22 @@ impl Engine for LiveEnginePool {
         self.by_gpu(gpu).is_some() || self.kepler_stub(gpu)
     }
 
+    fn kepler_dma_reserve(&mut self, gpu: u32, space_id: u64, va: u64, length: u64) -> bool {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            return crate::rmapi_node::kepler_external_map_reserve_record(
+                gpu, space_id, va, length,
+            );
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, space_id, va, length);
+        true
+    }
+
     fn kepler_dma_map(
         &mut self,
         gpu: u32,
+        space_id: u64,
         va: u64,
         length: u64,
         offset: u64,
@@ -15574,21 +15594,39 @@ impl Engine for LiveEnginePool {
                 Backing::Video { offset, .. } => (offset, true),
                 _ => return,
             };
-            crate::rmapi_node::kepler_external_map_record(
-                gpu, va, length, offset, token, is_video,
+            let _ = crate::rmapi_node::kepler_external_map_record(
+                gpu, space_id, va, length, offset, token, is_video,
             );
         }
         #[cfg(nv_rs_edu_guest)]
-        let _ = (gpu, va, length, offset, backing);
+        let _ = (gpu, space_id, va, length, offset, backing);
     }
 
-    fn kepler_dma_unmap(&mut self, gpu: u32, va: u64, length: u64) {
+    fn kepler_dma_unmap_reserve(
+        &mut self,
+        gpu: u32,
+        space_id: u64,
+        va: u64,
+        length: u64,
+    ) -> bool {
         #[cfg(not(nv_rs_edu_guest))]
         if self.kepler_stub(gpu) {
-            crate::rmapi_node::kepler_external_map_forget(gpu, va, length);
+            return crate::rmapi_node::kepler_external_map_reserve_forget(
+                gpu, space_id, va, length,
+            );
         }
         #[cfg(nv_rs_edu_guest)]
-        let _ = (gpu, va, length);
+        let _ = (gpu, space_id, va, length);
+        true
+    }
+
+    fn kepler_dma_unmap(&mut self, gpu: u32, space_id: u64, va: u64, length: u64) {
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            let _ = crate::rmapi_node::kepler_external_map_forget(gpu, space_id, va, length);
+        }
+        #[cfg(nv_rs_edu_guest)]
+        let _ = (gpu, space_id, va, length);
     }
 
     fn kernel_ids(&mut self, gpu: u32) -> KernelIds {
@@ -15706,13 +15744,25 @@ impl Engine for LiveEnginePool {
     }
 
     fn read_bar0(&mut self, gpu: u32, register: u32) -> Result<u32, NvStatus> {
-        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
-        pci_read32_checked(engine.pci, u64::from(register))
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            return pci_read32_checked(engine.pci, u64::from(register));
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            return crate::rmapi_node::kepler_bar0_read(gpu, register);
+        }
+        Err(status::NOT_SUPPORTED)
     }
 
     fn write_bar0(&mut self, gpu: u32, register: u32, value: u32) -> Result<(), NvStatus> {
-        let engine = self.by_gpu_mut(gpu).ok_or(status::NOT_SUPPORTED)?;
-        pci_write32_checked(engine.pci, u64::from(register), value)
+        if let Some(engine) = self.by_gpu_mut(gpu) {
+            return pci_write32_checked(engine.pci, u64::from(register), value);
+        }
+        #[cfg(not(nv_rs_edu_guest))]
+        if self.kepler_stub(gpu) {
+            return crate::rmapi_node::kepler_bar0_write(gpu, register, value);
+        }
+        Err(status::NOT_SUPPORTED)
     }
 
     fn services_replayable_faults(&mut self, gpu: u32) -> bool {
@@ -31500,6 +31550,21 @@ mod tests {
         assert_eq!(contexts[0].size, 0x198000);
         pool.disable_kepler_stub(GPU);
         assert!(!pool.present(GPU));
+    }
+
+    #[test]
+    fn kepler_stub_gpu_enumerates_occupied_slots_after_removal() {
+        let mut pool = LiveEnginePool::new();
+        pool.enable_kepler_stub(0x100);
+        pool.enable_kepler_stub(0x200);
+        assert_eq!(pool.kepler_stub_gpu(0), Some(0x100));
+        assert_eq!(pool.kepler_stub_gpu(1), Some(0x200));
+        assert_eq!(pool.kepler_stub_gpu(2), None);
+        pool.disable_kepler_stub(0x100);
+        assert_eq!(pool.kepler_stub_gpu(0), Some(0x200));
+        assert_eq!(pool.kepler_stub_gpu(1), None);
+        pool.disable_kepler_stub(0x200);
+        assert_eq!(pool.kepler_stub_gpu(0), None);
     }
 
     #[test]

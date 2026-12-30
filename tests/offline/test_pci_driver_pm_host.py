@@ -1022,6 +1022,7 @@ bool nv_rs_gpu_pm_is_suspended(const void *storage) { (void)storage; return M.is
 bool nv_rs_gpu_pm_is_runtime_suspended(const void *storage) { (void)storage; return M.is_runtime_suspended; }
 bool nv_rs_gpu_pm_has_resume_failed(const void *storage) { (void)storage; return M.has_resume_failed; }
 bool nv_rs_gpu_is_diagnostic_only(const void *storage) { (void)storage; return M.diagnostic_only; }
+bool nv_rs_gpu_aer_restores_bus_master(const void *storage) { (void)storage; return true; }
 int nv_rs_gpu_pm_runtime_suspend(void *storage, bool runtime_was_active, const bool *worker_parked) {
     (void)storage; (void)runtime_was_active; (void)worker_parked;
     if (M.runtime_suspend_decision == 1)

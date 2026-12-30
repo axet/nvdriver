@@ -73,6 +73,8 @@ extern int nv_rs_modeset_query_gpu_caps(u32 gpu_id, void *out_caps);
 extern int nv_rs_modeset_query_gpu_caps_v2(u32 gpu_id,
 					   struct nv_rs_kms_gpu_caps *out_caps);
 extern int nv_rs_modeset_query_bound_gpu_caps(u32 gpu_id, void *out_caps);
+extern int nv_rs_modeset_query_bound_gpu_caps_v2(u32 gpu_id,
+						  struct nv_rs_kms_gpu_caps *out_caps);
 extern int nv_rs_modeset_set_bus_master(u32 gpu_id, bool enable);
 extern int nv_rs_modeset_register_irq_callback(u32 kind, u32 gpu_id,
 					       u32 head_or_dpy_mask,
@@ -1783,6 +1785,8 @@ struct nv_rs_kms_head_state {
 	u64  hw_cursor_handle_id;
 	u32  hw_cursor_w;
 	u32  hw_fb_format;
+	u32  hw_crop_xy;
+	u32  hw_crop_wh;
 	/* The last window update sent turned the window off. False = it may hold a surface, also one from
 	 * before this driver. */
 	bool hw_win_off;
@@ -2098,10 +2102,12 @@ struct nv_rs_kms_device {
 };
 
 static int kms_gt214_init(struct nv_rs_kms_device *dev);
-static void kms_gt214_fini(struct nv_rs_kms_device *dev);
-static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
+static bool kms_gt214_fini(struct nv_rs_kms_device *dev);
+static bool kms_gt214_teardown(struct nv_rs_kms_device *dev,
 			       bool keep_vram_bitmap);
 static void kms_gt214_service_work_fn(struct work_struct *work);
+static int nvdisp_win_resolve_src_rect(const struct nv_rs_kms_head_commit *commit,
+				       u32 *out_point_in, u32 *out_crop_wh);
 static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				 const struct nv_rs_kms_head_commit *commit);
 static int kms_gt214_lut_prepare(struct nv_rs_kms_device *dev,
@@ -3039,14 +3045,18 @@ static struct nv_rs_kms_device *kms_get_open_device_by_gpu(u32 gpu_id)
 	return found;
 }
 
+static int kms_put_device_locked(struct nv_rs_kms_device *dev);
+
 static void kms_put_open_device_ref(struct nv_rs_kms_device *dev)
 {
 	if (!dev)
 		return;
-	mutex_lock(&nv_rs_kms_lock);
-	if (dev->refcount > 0)
-		dev->refcount--;
-	mutex_unlock(&nv_rs_kms_lock);
+	/* Release the temporary reference through the final-close path so a file
+	 * that closed during the callback still tears the device down instead of
+	 * leaving a refcount-zero entry with its RM open and DMA buffers. */
+	mutex_lock(&nv_rs_kms_open_lock);
+	(void)kms_put_device_locked(dev);
+	mutex_unlock(&nv_rs_kms_open_lock);
 }
 
 static void nv_rs_ms_cb_probe(const struct nv_rs_modeset_gpu_info *info)
@@ -3994,7 +4004,7 @@ static void kep_vbios_display_init(u32 gpu_id, u64 bar0_phys, u32 mode)
 	iounmap(bar);
 }
 
-/* stock divergence SD-gt214-kms: D3hot clears NV_PBUS_VBIOS_SCRATCH(4)
+/* stock divergence SD-4979: D3hot clears NV_PBUS_VBIOS_SCRATCH(4)
  * devinit-done bit and the associated GPU/display state, so the local GT214
  * path replays this board's VBIOS BIT 'I' init tables before rebuilding its
  * display instance/channels (the same nvkm_devinit_post sequence nouveau runs
@@ -4214,7 +4224,7 @@ static void gt216_vbios_display_init(struct nv_rs_kms_device *dev)
 	iounmap(bar);
 }
 
-/* stock divergence SD-gt214-kms: D3hot clears board GPIO/PWM/timer/FB state that
+/* stock divergence SD-4979: D3hot clears board GPIO/PWM/timer/FB state that
  * the VBIOS replay does not reproduce identically (notably NV_PGPIO 0x00e100
  * bit 20, whose loss leaves the internal LVDS panel dark).  Save these registers
  * before suspend and restore them after the VBIOS replay. */
@@ -4265,7 +4275,7 @@ static void kms_gt214_restore_resume_regs(struct nv_rs_kms_device *dev)
 	iounmap(bar);
 }
 
-/* stock divergence SD-gt214-kms: the GT214 display supervisor runs the panel's
+/* stock divergence SD-4979: the GT214 display supervisor runs the panel's
  * OnInt2 IED script at supervisor stage 2 (nvkm_disp_super_ied_on()) to program
  * the SOR path for the mode.  The local GT214 path always drives this board's
  * dual-link 24bpp LVDS panel, so the descriptor/protocol lookup is fixed to that
@@ -4331,6 +4341,16 @@ static void gt216_run_ied_script(struct nv_rs_kms_device *dev, bool on, u8 id)
 
 static void kep_ltc_cache_flush(u64 bar0_phys, const char *tag);
 
+/* Board identities of the embedded VBIOS images (PCI subsystem device<<16 |
+ * vendor); only a matching board replays its image on resume. */
+#define NV_GT216_MBP62_SUBSYSTEM_ID  0x00c7106bU
+#define NV_GK107_MBP113_SUBSYSTEM_ID 0x0135106bU
+
+static bool kms_board_subsystem_is(const struct nv_rs_kms_device *dev, u32 subsystem_id)
+{
+	return dev && dev->caps.subsystem_id == subsystem_id;
+}
+
 static void nv_rs_ms_cb_suspend(u32 gpu_id)
 {
 	struct nv_rs_kms_device *dev = kms_get_open_device_by_gpu(gpu_id);
@@ -4343,7 +4363,7 @@ static void nv_rs_ms_cb_suspend(u32 gpu_id)
 	 * channels and release their resources while the GPU is still alive, so
 	 * the resume callback can rebuild them before DRM's hotplug commit. */
 	if (dev) {
-		/* stock divergence SD-gt214-kms: the local GT214 path has the
+		/* stock divergence SD-4979: the local GT214 path has the
 		 * same lifetime for its instance, LUT, service delayed work and
 		 * core/base channels.  Stop them while the GPU is in D0; resume
 		 * re-runs kms_gt214_init before DRM's commit/hotplug.  Existing
@@ -4413,7 +4433,8 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 		    dev->gt_suspend_restore) {
 			int rc;
 
-			if (gt_resume_vbios_post)
+			if (gt_resume_vbios_post &&
+			    kms_board_subsystem_is(dev, NV_GT216_MBP62_SUBSYSTEM_ID))
 				gt216_vbios_display_init(dev);
 			kms_gt214_restore_resume_regs(dev);
 			rc = dev->rm_open ? kms_gt214_init(dev) : -ENODEV;
@@ -4433,7 +4454,8 @@ static void nv_rs_ms_cb_resume(u32 gpu_id)
 
 			/* stock divergence SD-1951e: replay the VBIOS POST scripts
 			 * from the D3hot reset state before any snapshot restore. */
-			if (kep_resume_vbios_post && dev->caps.bar0_phys) {
+			if (kep_resume_vbios_post && dev->caps.bar0_phys &&
+			    kms_board_subsystem_is(dev, NV_GK107_MBP113_SUBSYSTEM_ID)) {
 				kep_vbios_display_init(gpu_id, dev->caps.bar0_phys,
 						      kep_resume_vbios_post);
 				if (kep_resume_vbios_post & 8U)
@@ -4513,7 +4535,7 @@ static int kms_query_bound_gpu(u32 gpu_id, struct nv_rs_kms_gpu_caps *out_caps)
 	mutex_lock(&nv_rs_kms_lock);
 	removing = kms_gpu_removing_locked(gpu_id);
 	mutex_unlock(&nv_rs_kms_lock);
-	if (removing || nv_rs_modeset_query_bound_gpu_caps(gpu_id, out_caps) != 0 ||
+	if (removing || nv_rs_modeset_query_bound_gpu_caps_v2(gpu_id, out_caps) != 0 ||
 	    !out_caps->os_device_ptr)
 		return -ENODEV;
 	return 0;
@@ -6926,7 +6948,7 @@ static int kep_dp_train_eq(struct nv_rs_kms_device *dev, u32 ch,
 
 	pr_info("nvidia_rs_modeset: Kepler B1 dp script eq: tp%u done %d cr %d tries %d rc %d\n",
 		tp, eq_done, cr_done, tries, rc);
-	return eq_done ? 0 : -1;
+	return (eq_done && cr_done) ? 0 : -1;
 }
 
 /* AfterLinkTraining (0x5ff5): idle pattern code on the GPU side and DPCD 0x102
@@ -9296,6 +9318,7 @@ static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 	struct nv_rs_kms_mem_entry *entry, *tmp;
 	bool client_freed = true;
 	bool kep_quiesced = true;
+	bool gt_quiesced = true;
 	bool mem_freed = true;
 	u32 client_h = 0;
 	int i;
@@ -9336,7 +9359,8 @@ static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < NV_RS_KMS_MAX_HEADS; i++)
 		cancel_delayed_work_sync(&dev->heads[i].vblank_work);
 	kms_cancel_vblank_waiters(dev, NULL, 0, true);
-	kms_gt214_fini(dev);
+	if (!kms_gt214_fini(dev))
+		gt_quiesced = false;
 
 	/* Quiesce the display engine before the DMA-backed push buffers are
 	 * freed.  A ring left with in-flight methods keeps the display PBDMA
@@ -9426,10 +9450,6 @@ static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 	 * half returned IRQ_NONE". */
 	nv_rs_irq_stats_dump();
 
-	if (dev->disp_fe) {
-		iounmap(dev->disp_fe);
-		dev->disp_fe = NULL;
-	}
 	/* Kepler B1 teardown must run before the refactored close below: it drains
 	 * the Kepler channels and frees their pushbuffers / BAR0 maps, which the
 	 * shared disp_bar0 unmap in the h_client branches must not race.  If a
@@ -9748,7 +9768,7 @@ static int kms_put_device_locked(struct nv_rs_kms_device *dev)
 	for (i = 0; i < (int)ARRAY_SIZE(dev->dp_aux_lock); i++)
 		mutex_destroy(&dev->dp_aux_lock[i]);
 	kfree(dev);
-	return (kep_quiesced && mem_freed) ? 0 : -EBUSY;
+	return (gt_quiesced && kep_quiesced && mem_freed) ? 0 : -EBUSY;
 }
 
 static int kms_close_device(struct nv_rs_kms_device *dev)
@@ -12464,7 +12484,7 @@ static bool nvdisp_win_wait_off(struct nv_rs_kms_device *dev, void __iomem *win_
 
 
 /* ---- Tesla 2.0 GT214/GT216 pre-GSP KMS path (340.108 NV50-style display) ---- */
-/* stock divergence SD-gt214-kms: local BAR1-instance/NV50 method path without the 340 RM display session. */
+/* stock divergence SD-4979: local BAR1-instance/NV50 method path without the 340 RM display session. */
 
 static void kms_gt214_vram_free(struct nv_rs_kms_device *dev, u64 offset, u64 size)
 {
@@ -12657,14 +12677,14 @@ static int kms_gt214_chan_init(struct nv_rs_kms_device *dev, u32 ctrl, u32 user,
 	return -EBUSY;
 }
 
-static void kms_gt214_chan_fini(struct nv_rs_kms_device *dev, u32 ctrl, bool core)
+static bool kms_gt214_chan_fini(struct nv_rs_kms_device *dev, u32 ctrl, bool core)
 {
 	void __iomem *bar = dev->gt_bar;
 	u32 base = NV_GT214_CH_CTRL(ctrl);
 	int i;
 
 	if (!bar)
-		return;
+		return false;
 	/* Match nv50_disp_{core,dmac}_fini(): each mask is a fresh read/modify/write. */
 	if (core)
 		writel(readl(bar + base) & ~0x00000010U, bar + base);
@@ -12681,6 +12701,7 @@ static void kms_gt214_chan_fini(struct nv_rs_kms_device *dev, u32 ctrl, bool cor
 		pr_warn("nvidia_rs_modeset: GT214 ch%u fini timeout ctrl=0x%08x\n",
 			ctrl, readl(bar + base));
 	kms_gt214_chan_intr(dev, ctrl, false);
+	return i != 2000U;
 }
 
 static int kms_gt214_pll_set(struct nv_rs_kms_device *dev, u32 head, u32 freq_khz)
@@ -12824,7 +12845,7 @@ static bool kms_gt214_service(struct nv_rs_kms_device *dev, bool verbose)
 	return true;
 }
 
-/* stock divergence SD-gt214-kms: the display supervisor raises pending stages on
+/* stock divergence SD-4979: the display supervisor raises pending stages on
  * later vblanks, after the commit that queued CORE_UPDATE has returned.  Service
  * them from the KMS workqueue so a single modeset finishes even when no further
  * flips arrive. */
@@ -12964,6 +12985,8 @@ static void kms_gt214_reset_head_state(struct nv_rs_kms_device *dev)
 	hs->hw_dpy_id = 0;
 	hs->hw_sor = NVDISP_SOR_NONE;
 	hs->hw_fb_format = 0;
+	hs->hw_crop_xy = 0;
+	hs->hw_crop_wh = 0;
 	memset(&hs->hw_mode, 0, sizeof(hs->hw_mode));
 }
 
@@ -13017,11 +13040,13 @@ static int kms_gt214_disable_head(struct nv_rs_kms_device *dev)
 	return rc;
 }
 
-static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
+static bool kms_gt214_teardown(struct nv_rs_kms_device *dev,
 			       bool keep_vram_bitmap)
 {
+	bool shutdown_ok = true;
+
 	if (!dev)
-		return;
+		return true;
 	mutex_lock(&dev->commit_lock);
 	dev->gt_service_run = false;
 	mutex_unlock(&dev->commit_lock);
@@ -13035,29 +13060,46 @@ static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
 			writel(0U, dev->gt_bar + NV_GT214_INTR1);
 			writel(0U, dev->gt_bar + NV_GT214_INTR0);
 		}
-		if (dev->gt_base_up) {
-			kms_gt214_chan_fini(dev, NV_GT214_CH_BASE, false);
-			dev->gt_base_up = false;
-		}
-		if (dev->gt_core_up) {
-			kms_gt214_chan_fini(dev, NV_GT214_CH_CORE, true);
-			dev->gt_core_up = false;
-		}
+		if (dev->gt_base_up &&
+		    !kms_gt214_chan_fini(dev, NV_GT214_CH_BASE, false))
+			shutdown_ok = false;
+		if (dev->gt_core_up &&
+		    !kms_gt214_chan_fini(dev, NV_GT214_CH_CORE, true))
+			shutdown_ok = false;
 		writel(0U, dev->gt_bar + NV_GT214_INTR_EN);
 		if (dev->gt_ready)
 			writel(0U, dev->gt_bar + NV_GT214_DISP_INST);
 	}
 	if (dev->gt_bus_master_on) {
-		(void)nv_rs_modeset_set_bus_master(dev->gpu_id, false);
-		dev->gt_bus_master_on = false;
+		int bm_rc = nv_rs_modeset_set_bus_master(dev->gpu_id, false);
+
+		if (bm_rc != 0) {
+			pr_warn("nvidia_rs_modeset: GT214 bus master disable failed (%d)\n",
+				bm_rc);
+			shutdown_ok = false;
+		} else {
+			dev->gt_bus_master_on = false;
+		}
 	}
-	if (dev->gt_core_pb.os_handle) {
-		nv_rs_modeset_dma_free(&dev->gt_core_pb);
-		memset(&dev->gt_core_pb, 0, sizeof(dev->gt_core_pb));
-	}
-	if (dev->gt_base_pb.os_handle) {
-		nv_rs_modeset_dma_free(&dev->gt_base_pb);
-		memset(&dev->gt_base_pb, 0, sizeof(dev->gt_base_pb));
+	if (shutdown_ok) {
+		dev->gt_base_up = false;
+		dev->gt_core_up = false;
+		if (dev->gt_core_pb.os_handle) {
+			nv_rs_modeset_dma_free(&dev->gt_core_pb);
+			memset(&dev->gt_core_pb, 0, sizeof(dev->gt_core_pb));
+		}
+		if (dev->gt_base_pb.os_handle) {
+			nv_rs_modeset_dma_free(&dev->gt_base_pb);
+			memset(&dev->gt_base_pb, 0, sizeof(dev->gt_base_pb));
+		}
+	} else {
+		/* Shutdown was not confirmed: keep ownership flags set and quarantine
+		 * the pushbuffers in the core module until the GPU is confirmed
+		 * stopped instead of freeing DMA the display PBDMA may still read. */
+		if (dev->gt_core_pb.os_handle)
+			nv_rs_modeset_dma_park(&dev->gt_core_pb, dev->gpu_id, 0U);
+		if (dev->gt_base_pb.os_handle)
+			nv_rs_modeset_dma_park(&dev->gt_base_pb, dev->gpu_id, 0U);
 	}
 	if (dev->gt_sysmem_flush.os_handle) {
 		nv_rs_modeset_dma_free(&dev->gt_sysmem_flush);
@@ -13112,17 +13154,21 @@ static void kms_gt214_teardown(struct nv_rs_kms_device *dev,
 	dev->gt_base_put = 0;
 	dev->gt_clock_khz = 0;
 	dev->gt_commit_clock_khz = 0;
+	return shutdown_ok;
 }
 
-static void kms_gt214_fini(struct nv_rs_kms_device *dev)
+static bool kms_gt214_fini(struct nv_rs_kms_device *dev)
 {
+	bool ok;
+
 	if (!dev)
-		return;
-	kms_gt214_teardown(dev, false);
+		return true;
+	ok = kms_gt214_teardown(dev, false);
 	dev->gt_suspend_restore = false;
+	return ok;
 }
 
-/* stock divergence SD-gt216-synthetic: GT216's local GT214 KMS path bypasses
+/* stock divergence SD-4979b: GT216's local GT214 KMS path bypasses
  * kms_init_rm_display_session(), but the synthetic R470 RM client still imports
  * an exported image via DRM_IOCTL_NVIDIA_GEM_IMPORT_NVKMS_MEMORY: 0x3d06 needs
  * a root client and its 0x0080 device as the import parent.  Give the synthetic
@@ -13424,16 +13470,19 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 	}
 	dev->gt_core_put = 0U;
 	dev->gt_base_put = 0U;
+	/* Mark each channel touched before its first programming write: even an
+	 * init timeout leaves the channel state machine possibly running, so
+	 * teardown must include it in confirmed-stop/quarantine cleanup. */
+	dev->gt_core_up = true;
 	rc = kms_gt214_chan_init(dev, NV_GT214_CH_CORE, NV_GT214_CH_CORE,
 				 dev->gt_core_pb.dma_addr, true);
 	if (rc != 0)
 		goto fail;
-	dev->gt_core_up = true;
+	dev->gt_base_up = true;
 	rc = kms_gt214_chan_init(dev, NV_GT214_CH_BASE, NV_GT214_CH_BASE,
 				 dev->gt_base_pb.dma_addr, false);
 	if (rc != 0)
 		goto fail;
-	dev->gt_base_up = true;
 	/* D3hot clears VPLL0; program the fixed LVDS clock before powering the
 	 * SOR so the output path does not latch safe mode. */
 	(void)kms_gt214_pll_set(dev, NV_GT214_SOR0, NV_GT214_LVDS_PCLK_KHZ);
@@ -13464,7 +13513,7 @@ static int kms_gt214_init(struct nv_rs_kms_device *dev)
 
 fail:
 	pr_warn("nvidia_rs_modeset: GT214 KMS init failed (%d)\n", rc);
-	kms_gt214_teardown(dev, keep_vram_bitmap);
+	(void)kms_gt214_teardown(dev, keep_vram_bitmap);
 	return rc;
 }
 
@@ -13484,7 +13533,7 @@ static int kms_gt214_reject(const struct nv_rs_kms_head_commit *commit,
 	return -EINVAL;
 }
 
-/* stock divergence SD-gt214-kms: the MacBookPro6,2 internal LVDS panel only locks
+/* stock divergence SD-4979: the MacBookPro6,2 internal LVDS panel only locks
  * to this fixed EDID timing.  All requested modes (including custom/scaler modes)
  * are output with this native raster and scaled by the head viewport. */
 static const struct nv_rs_kms_mode_timings gt214_native_lvds_mode = {
@@ -13509,7 +13558,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	void __iomem *core_user, *base_user;
 	u32 head, bpp, hw_fmt, bounds, core_pitch, h, v, hsync_e, hbe, hbs;
 	u32 vsync_e, vbe, vbs, blankus, in_w, in_h, out_w, out_h, pclk, core_need, base_need;
-	u32 core_put, base_put, base_handle, base_offset;
+	u32 core_put, base_put, base_handle, base_offset, crop_xy = 0U, crop_wh = 0U;
 	s64 tmp;
 	u64 sys_start = 0, sys_limit = 0;
 	bool full, fmt_changed, lut_changed, verbose, sys_scanout = false;
@@ -13566,12 +13615,14 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	    commit->fb_width > 0x7fffU || commit->fb_height > 0x7fffU ||
 	    (commit->fb_pitch >> 8) > 0x3ffU)
 		return kms_gt214_reject(commit, "range");
-	core_pitch = ALIGN(commit->fb_width, 64U) * 4U;
+	if (nvdisp_win_resolve_src_rect(commit, &crop_xy, &crop_wh) != 0)
+		return kms_gt214_reject(commit, "src_rect");
+	in_w = crop_wh & 0x7fffU;
+	in_h = (crop_wh >> 16) & 0x7fffU;
+	core_pitch = ALIGN(in_w, 64U) * 4U;
 	if ((core_pitch >> 8) > 0x3ffU)
 		return kms_gt214_reject(commit, "core_pitch");
 	hm = &gt214_native_lvds_mode;
-	in_w = m->hdisplay;
-	in_h = m->vdisplay;
 	out_w = hm->hdisplay;
 	out_h = hm->vdisplay;
 	pclk = hm->pixel_clock_khz;
@@ -13588,7 +13639,8 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	blankus = (u32)div_s64(tmp, pclk) & 0xfffU;
 	hs = &dev->heads[head];
 	full = !hs->hw_active || hs->hw_dpy_id != commit->dpy_id ||
-	       memcmp(&hs->hw_mode, m, sizeof(hs->hw_mode)) != 0;
+	       memcmp(&hs->hw_mode, m, sizeof(hs->hw_mode)) != 0 ||
+	       hs->hw_crop_xy != crop_xy || hs->hw_crop_wh != crop_wh;
 	fmt_changed = hs->hw_fb_format != commit->fb_format;
 	rc = kms_gt214_lut_prepare(dev, commit->gamma_lut,
 				   commit->gamma_lut_size,
@@ -13622,8 +13674,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_SCALER(head), 0U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
-				NV_GT214_HEAD_VP_SIZE_IN(head),
-				(in_h << 16) | in_w);
+				NV_GT214_HEAD_VP_SIZE_IN(head), crop_wh);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_VP_SIZE_OUT(head),
 				(out_h << 16) | out_w);
@@ -13656,8 +13707,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_OFFSET(head, 0), 0U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
-				NV_GT214_HEAD_SIZE(head),
-				(commit->fb_height << 16) | commit->fb_width);
+				NV_GT214_HEAD_SIZE(head), crop_wh);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_STORAGE(head),
 				(((core_pitch >> 8) & 0x3ffU) << 8) |
@@ -13668,7 +13718,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 				NV_GT214_HEAD_CTX_DMA(head, 0),
 				NV_GT214_HANDLE_VRAM);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
-				NV_GT214_HEAD_VP_POINT(head), 0U);
+				NV_GT214_HEAD_VP_POINT(head), crop_xy);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
 				NV_GT214_HEAD_DITHER(head), 0U);
 		nvdisp_pb_push1(&dev->gt_core_pb, &dev->gt_core_put,
@@ -13735,8 +13785,7 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
 			NV_GT214_BASE_SURF_OFFSET1, 0U);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
-			NV_GT214_BASE_SURF_SIZE,
-			(commit->fb_height << 16) | commit->fb_width);
+			NV_GT214_BASE_SURF_SIZE, crop_wh);
 	nvdisp_pb_push1(&dev->gt_base_pb, &dev->gt_base_put,
 			NV_GT214_BASE_SURF_STORAGE,
 			(((commit->fb_pitch >> 8) & 0x3ffU) << 8) |
@@ -13761,6 +13810,8 @@ static int kms_gt214_commit_head(struct nv_rs_kms_device *dev,
 	hs->hw_sor_proto = 0U;
 	hs->hw_mode = *m;
 	hs->hw_fb_format = commit->fb_format;
+	hs->hw_crop_xy = crop_xy;
+	hs->hw_crop_wh = crop_wh;
 	if (verbose) {
 		dev->gt_log_count++;
 		pr_info("nvidia_rs_modeset: GT214 head0 landed %ux%u pclk=%u full=%u fmt=0x%x addr=%llx sys=%u pitch=%u\n",

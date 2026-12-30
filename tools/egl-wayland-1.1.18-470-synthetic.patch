@@ -1,7 +1,7 @@
 diff -ruN a/include/wayland-eglsurface-internal.h b/include/wayland-eglsurface-internal.h
 --- a/include/wayland-eglsurface-internal.h	2025-01-14 18:45:42.000000000 +0000
-+++ b/include/wayland-eglsurface-internal.h	2026-12-28 16:19:22.000000000 +0000
-@@ -216,6 +216,12 @@
++++ b/include/wayland-eglsurface-internal.h	2026-12-30 06:45:09.553423513 +0000
+@@ -216,6 +216,11 @@
  EGLBoolean wlEglSurfaceRef(WlEglDisplay *display, WlEglSurface *surface);
  void wlEglSurfaceUnref(WlEglSurface *surface);
  
@@ -9,14 +9,13 @@ diff -ruN a/include/wayland-eglsurface-internal.h b/include/wayland-eglsurface-i
 + * calls the old wlEglInitializeSurfaceExport ABI.  Map that pointer to the
 + * current surface object for the duration of the surface. */
 +WlEglSurface *wlEglTranslateLegacySurface(WlEglSurface *surface);
-+WlEglSurface *wlEglTakeLegacySurface(WlEglSurface *surface);
 +
  EGLint wlEglHandleImageStreamEvents(WlEglSurface *surface);
  
  #ifdef __cplusplus
 diff -ruN a/src/wayland-egldevice.c b/src/wayland-egldevice.c
 --- a/src/wayland-egldevice.c	2025-01-14 18:45:42.000000000 +0000
-+++ b/src/wayland-egldevice.c	2026-12-28 16:06:02.000000000 +0000
++++ b/src/wayland-egldevice.c	2026-12-30 06:45:09.538954635 +0000
 @@ -92,11 +92,10 @@
  
      renderName = data->egl.queryDeviceString(devDpy->eglDevice,
@@ -35,8 +34,8 @@ diff -ruN a/src/wayland-egldevice.c b/src/wayland-egldevice.c
      devDpy->dev = sb.st_rdev;
 diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
 --- a/src/wayland-eglsurface.c	2025-01-14 18:45:42.000000000 +0000
-+++ b/src/wayland-eglsurface.c	2026-12-28 16:25:25.000000000 +0000
-@@ -70,10 +70,102 @@
++++ b/src/wayland-eglsurface.c	2026-12-30 06:45:09.553914060 +0000
+@@ -70,10 +70,100 @@
  validateSurfaceAttrib(EGLAttrib attrib,
                        EGLAttrib value);
  
@@ -109,22 +108,20 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
 +    return real;
 +}
 +
-+WlEglSurface *wlEglTakeLegacySurface(WlEglSurface *surface)
++static void wlEglForgetLegacySurface(WlEglSurface *real)
 +{
 +    struct WlEglLegacySurfaceMap **link, *entry;
-+    WlEglSurface *real = surface;
 +
 +    pthread_mutex_lock(&legacySurfaceMapLock);
 +    for (link = &legacySurfaceMap; (entry = *link) != NULL; link = &entry->next) {
-+        if ((WlEglSurface *)entry->legacy == surface) {
-+            real = entry->real;
++        if (entry->real == real) {
 +            *link = entry->next;
++            free(entry->legacy);
 +            free(entry);
 +            break;
 +        }
 +    }
 +    pthread_mutex_unlock(&legacySurfaceMapLock);
-+    return real;
 +}
 +
  static EGLint
@@ -139,7 +136,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  EGLBoolean wlEglIsWlEglSurfaceForDisplay(WlEglDisplay *display, WlEglSurface *surface)
  {
      WlEglSurface *surf;
-@@ -1353,13 +1445,20 @@
+@@ -1353,13 +1443,20 @@
  
          params = zwp_linux_dmabuf_v1_create_params(wrapper);
  
@@ -162,7 +159,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  
          /*
           * Before sending the format, check if we are ignoring alpha due to a
-@@ -1578,7 +1677,9 @@
+@@ -1578,7 +1675,9 @@
      EGLAttrib             aux;
      EGLenum               event;
      EGLint                err = EGL_SUCCESS;
@@ -173,7 +170,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  
      if (surface->ctx.wlStreamResource) {
          /* Not a local stream */
-@@ -1603,6 +1704,12 @@
+@@ -1603,6 +1702,12 @@
              err = EGL_SUCCESS;
              break;
          } else if (err == EGL_FALSE) {
@@ -186,7 +183,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
              /* XXX Pick the right error code */
              err = EGL_BAD_SURFACE;
              break;
-@@ -1813,6 +1920,15 @@
+@@ -1813,6 +1918,15 @@
          goto fail;
      }
  
@@ -202,7 +199,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
      /* Now create the local EGLImage consumer */
      if (!data->egl.streamImageConsumerConnect(dpy,
                                                surface->ctx.eglStream,
-@@ -2024,6 +2140,7 @@
+@@ -2024,6 +2138,7 @@
  
      /* Check whether we should use a damage thread */
      surface->ctx.useDamageThread =
@@ -210,7 +207,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
                      !surface->wlSyncobjSurf &&
                      display->devDpy->exts.stream_fifo_synchronous &&
                      display->devDpy->exts.stream_sync &&
-@@ -2154,7 +2271,9 @@
+@@ -2154,7 +2269,9 @@
          goto fail;
      }
  
@@ -221,7 +218,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
      surface->width = width;
      surface->height = height;
      surface->wlSurface = native_surface;
-@@ -2169,8 +2288,6 @@
+@@ -2169,8 +2286,6 @@
          surface->presentFeedbackQueue = wl_display_create_queue(display->nativeDpy);
      }
  
@@ -230,7 +227,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
      if (!wlEglInitializeMutex(&surface->mutexLock)) {
          goto fail;
      }
-@@ -2196,7 +2313,6 @@
+@@ -2196,7 +2311,6 @@
      }
  
      wl_list_insert(&display->wlEglSurfaceList, &surface->link);
@@ -238,7 +235,7 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  
      if (surface->ctx.wlStreamResource) {
          /* Set client's pendingSwapIntervalUpdate for updating client's
-@@ -2246,6 +2362,58 @@
+@@ -2246,6 +2360,58 @@
      return surface;
  }
  
@@ -297,7 +294,15 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  void
  wlEglReallocSurface(WlEglDisplay *display, WlEglPlatformData *pData, WlEglSurface *surface)
  {
-@@ -3017,6 +3185,7 @@
+@@ -2584,6 +2750,7 @@
+     pthread_mutex_unlock(&surface->mutexLock);
+
+     wlEglSurfaceUnref(eglSurface);
++    wlEglForgetLegacySurface((WlEglSurface *)eglSurface);
+
+     return EGL_TRUE;
+ }
+@@ -3017,6 +3184,7 @@
  {
      WlEglDisplay *display = wlEglAcquireDisplay(dpy);
      EGLint ret = EGL_FALSE;
@@ -305,23 +310,19 @@ diff -ruN a/src/wayland-eglsurface.c b/src/wayland-eglsurface.c
  
      if (!display) {
          return EGL_FALSE;
-@@ -3028,9 +3197,12 @@
+@@ -3028,7 +3196,8 @@
          goto done;
      }
  
 -    ret = wlEglDestroySurface(dpy, eglSurface);
-+    real = wlEglTakeLegacySurface((WlEglSurface *)eglSurface);
++    real = wlEglTranslateLegacySurface((WlEglSurface *)eglSurface);
 +    ret = wlEglDestroySurface(dpy, (EGLSurface)real);
      if (!ret) {
          wlEglSetError(display->data, EGL_BAD_SURFACE);
-+    } else if ((WlEglSurface *)eglSurface != real) {
-+        free(eglSurface);
      }
- 
- done:
 diff -ruN a/src/wayland-eglswap.c b/src/wayland-eglswap.c
 --- a/src/wayland-eglswap.c	2025-01-14 18:45:42.000000000 +0000
-+++ b/src/wayland-eglswap.c	2026-12-28 16:19:22.000000000 +0000
++++ b/src/wayland-eglswap.c	2026-12-30 06:45:09.540500329 +0000
 @@ -58,6 +58,7 @@
      if (!display) {
          return EGL_FALSE;

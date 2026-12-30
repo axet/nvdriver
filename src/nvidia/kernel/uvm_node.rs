@@ -1116,6 +1116,7 @@ impl SysmemPageTree {
             // SAFETY: the caller holds `nv_rs_uvm_lock`, which ranks above `nv_rs_hmm_lock`.
             unsafe { nv_rs_uvm_hmm_tree_gone(self.gpu_id, self.va_space_key()) };
         }
+        rmapi_node::kepler_external_map_forget_space(self.gpu_id, self.rm_space_id);
         self.release_reserved_pages();
         if !self.deferred_external_pins.is_empty() {
             invalidate_l2_after_unmap(self.gpu_id);
@@ -5862,6 +5863,20 @@ impl Backend for KernelUvmBackend {
             {
                 return Ok(status::INVALID_ARGUMENT);
             }
+            if !rmapi_node::kepler_external_map_reserve_record(
+                tree_gpu_id,
+                tree.rm_space_id,
+                base,
+                length,
+            ) {
+                self.diagnostic = ExternalMapDiagnostic {
+                    stage: c"map-table".as_ptr(),
+                    gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                        .map_or(-1, |(minor, _)| i32::from(minor)),
+                    mapped_bytes: 0,
+                };
+                return Ok(status::NO_MEMORY);
+            }
             let mut peer_id: Option<u8> = None;
             // Preflight all segments before writing any PTE: reject unaligned segments and
             // resolve non-BAR1 peer-ID eligibility up front so a failing later segment cannot
@@ -5975,8 +5990,9 @@ impl Backend for KernelUvmBackend {
             };
             let st = finish_or_rollback_external_map(tree, base, mapped_bytes, map_res.err());
             if st == status::OK && mapped_bytes == length {
-                rmapi_node::kepler_external_map_record(
+                let _ = rmapi_node::kepler_external_map_record(
                     tree_gpu_id,
+                    tree.rm_space_id,
                     base,
                     length,
                     offset,
@@ -5991,6 +6007,20 @@ impl Backend for KernelUvmBackend {
             || (length & (PAGE_4K - 1)) != 0
         {
             return Ok(status::INVALID_ARGUMENT);
+        }
+        if !rmapi_node::kepler_external_map_reserve_record(
+            tree_gpu_id,
+            tree.rm_space_id,
+            base,
+            length,
+        ) {
+            self.diagnostic = ExternalMapDiagnostic {
+                stage: c"map-table".as_ptr(),
+                gpu_minor: unsafe { rmapi_node::lookup_gpu_by_uuid(&attributes.gpu_uuid) }
+                    .map_or(-1, |(minor, _)| i32::from(minor)),
+                mapped_bytes: 0,
+            };
+            return Ok(status::NO_MEMORY);
         }
         let start_page = offset / PAGE_4K;
         let gpu_id = tree.gpu_id;
@@ -6035,8 +6065,9 @@ impl Backend for KernelUvmBackend {
                         mapped_bytes: length,
                     };
                 } else {
-                    rmapi_node::kepler_external_map_record(
+                    let _ = rmapi_node::kepler_external_map_record(
                         tree_gpu_id,
+                        tree.rm_space_id,
                         base,
                         length,
                         offset,
@@ -6212,6 +6243,15 @@ impl Backend for KernelUvmBackend {
     ) -> Result<UnmapOutcome, Unavailable> {
         if let Some(tree) = find_tree_mut(gpu_va_space).filter(|tree| !tree.lost_and_stopped()) {
             let tree_gpu_id = tree.gpu_id;
+            let tree_space_id = tree.rm_space_id;
+            if !rmapi_node::kepler_external_map_reserve_forget(
+                tree_gpu_id,
+                tree_space_id,
+                base,
+                length,
+            ) {
+                return Ok(UnmapOutcome::PreUnmapFailed(status::NO_MEMORY));
+            }
             // Split a 2 MiB or 64 KiB PTE that the range covers only in part before anything is
             // unmapped, so a split OOM or intermediate-invalidate timeout returns PreUnmapFailed
             // with every translation of the range still in place.
@@ -6237,7 +6277,12 @@ impl Backend for KernelUvmBackend {
             if tree.clear_refused {
                 return Ok(UnmapOutcome::PostUnmapUnconfirmed(status::NO_MEMORY));
             }
-            rmapi_node::kepler_external_map_forget(tree_gpu_id, base, length);
+            let _ = rmapi_node::kepler_external_map_forget(
+                tree_gpu_id,
+                tree_space_id,
+                base,
+                length,
+            );
         }
         Ok(UnmapOutcome::Ok)
     }

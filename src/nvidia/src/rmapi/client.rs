@@ -315,6 +315,53 @@ impl VersionStore {
         true
     }
 
+    /// Like [`Self::prefer_auto_default`], but may replace an earlier automatic
+    /// pre-GSP family preference so a mixed host's result does not depend on GPU
+    /// registration order. A user-configured or boot-synced version stays untouched.
+    pub fn prefer_auto_family_default(&self, version: &[u8]) -> bool {
+        if !self.is_auto_mode() {
+            return false;
+        }
+        let mut cur = [0u8; 64];
+        let cur_len = self.copy_version(&mut cur);
+        let mut cfg = [0u8; 64];
+        let cfg_len = self.copy_configured(&mut cfg);
+        let cur = &cur[..cur_len];
+        if crate::le::idx::eq(cur, version) {
+            return false;
+        }
+        let replaceable = crate::le::idx::eq(cur, &cfg[..cfg_len])
+            || crate::le::idx::eq(cur, PRE_GSP_AUTO_DRIVER_VERSION)
+            || crate::le::idx::eq(cur, KEPLER_AUTO_DRIVER_VERSION);
+        if !replaceable {
+            return false;
+        }
+        self.set_override(version);
+        true
+    }
+
+    /// Restores the configured automatic default after the last pre-GSP GPU left.
+    pub fn restore_auto_default(&self) -> bool {
+        if !self.is_auto_mode() {
+            return false;
+        }
+        let mut cur = [0u8; 64];
+        let cur_len = self.copy_version(&mut cur);
+        let cur = &cur[..cur_len];
+        if !crate::le::idx::eq(cur, PRE_GSP_AUTO_DRIVER_VERSION)
+            && !crate::le::idx::eq(cur, KEPLER_AUTO_DRIVER_VERSION)
+        {
+            return false;
+        }
+        let mut cfg = [0u8; 64];
+        let cfg_len = self.copy_configured(&mut cfg);
+        if crate::le::idx::eq(cur, &cfg[..cfg_len]) {
+            return false;
+        }
+        self.set_override(&cfg[..cfg_len]);
+        true
+    }
+
     /// Reports [`PRE_GSP_AUTO_DRIVER_VERSION`] on a pre-GSP GPU.
     pub fn prefer_pre_gsp_auto_default(&self) -> bool {
         self.prefer_auto_default(PRE_GSP_AUTO_DRIVER_VERSION)
@@ -567,6 +614,16 @@ pub fn prefer_pre_gsp_auto_driver_version() -> bool {
 /// See [`VersionStore::prefer_kepler_auto_default`].
 pub fn prefer_kepler_auto_driver_version() -> bool {
     GLOBAL_VERSION_STORE.prefer_kepler_auto_default()
+}
+
+/// Reports `version` on a mixed pre-GSP host, replacing a previous family preference.
+pub fn prefer_auto_family_driver_version(version: &[u8]) -> bool {
+    GLOBAL_VERSION_STORE.prefer_auto_family_default(version)
+}
+
+/// Restores the configured auto default when no pre-GSP GPU remains.
+pub fn restore_auto_driver_version() -> bool {
+    GLOBAL_VERSION_STORE.restore_auto_default()
 }
 
 /// Whether the active reported/configured version selects the 470 interface.
@@ -3340,6 +3397,49 @@ pub(crate) mod tests {
         store.set_configured(b"620.73.04");
         store.set_override(b"620.73.04");
         assert!(!store.prefer_pre_gsp_auto_default());
+        assert_eq!(read(&store), b"620.73.04");
+    }
+
+    #[test]
+    fn auto_family_preference_replaces_previous_and_restores_default() {
+        let read = |store: &VersionStore| {
+            let mut out = [0u8; 64];
+            let len = store.copy_version(&mut out);
+            out[..len].to_vec()
+        };
+        let configured = |store: &VersionStore| {
+            let mut out = [0u8; 64];
+            let len = store.copy_configured(&mut out);
+            out[..len].to_vec()
+        };
+        let store = VersionStore::new();
+        store.set_auto_mode(true);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        // Registration order of a mixed host can move the automatic family in either direction.
+        assert!(store.prefer_auto_family_default(b"470.256.02"));
+        assert_eq!(read(&store), b"470.256.02");
+        assert!(store.prefer_auto_family_default(b"580.178.04"));
+        assert_eq!(read(&store), b"580.178.04");
+        assert!(!store.prefer_auto_family_default(b"580.178.04"));
+        assert_eq!(configured(&store), b"620.73.04");
+        assert!(store.prefer_auto_family_default(b"470.256.02"));
+        assert_eq!(read(&store), b"470.256.02");
+        // Removing the last pre-GSP GPU restores the configured automatic default.
+        assert!(store.restore_auto_default());
+        assert_eq!(read(&store), b"620.73.04");
+        assert!(!store.restore_auto_default());
+        // A boot-synced or negotiated override is not an automatic preference.
+        store.set_override(b"580.196.07");
+        assert!(!store.prefer_auto_family_default(b"470.256.02"));
+        assert_eq!(read(&store), b"580.196.07");
+        // Explicit driver_version= never changes.
+        let store = VersionStore::new();
+        store.set_auto_mode(false);
+        store.set_configured(b"620.73.04");
+        store.set_override(b"620.73.04");
+        assert!(!store.prefer_auto_family_default(b"470.256.02"));
+        assert!(!store.restore_auto_default());
         assert_eq!(read(&store), b"620.73.04");
     }
 

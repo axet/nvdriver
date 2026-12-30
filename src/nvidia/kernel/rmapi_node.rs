@@ -66,6 +66,8 @@ const KEPLER_EXT_MAP_SLOTS: usize = 256;
 #[derive(Clone, Copy)]
 struct KeplerExtMap {
     gpu: u32,
+    /// Owning GPU VA-space identity (`GpuClasses::space_id_of` / UVM tree `rm_space_id`).
+    space: u64,
     is_video: bool,
     base: u64,
     end: u64,
@@ -75,6 +77,7 @@ struct KeplerExtMap {
 
 const EMPTY_KEPLER_EXT_MAP: KeplerExtMap = KeplerExtMap {
     gpu: u32::MAX,
+    space: 0,
     is_video: false,
     base: 0,
     end: 0,
@@ -186,20 +189,74 @@ fn kepler_shadow_probe(slots: &[KeplerShadowPage], gpu: u32, page: u64) -> usize
     KEPLER_SHADOW_SLOTS
 }
 
+/// Whether `[start, end)` in `(gpu, space)` fits in the table after replacing
+/// overlapping ranges, and (when `inserting`) adding one new range. No mutation:
+/// callers reserve before changing hardware/PTE state or splitting a record.
+fn kepler_ext_can_replace_locked(
+    slots: &[KeplerExtMap; KEPLER_EXT_MAP_SLOTS],
+    gpu: u32,
+    space: u64,
+    start: u64,
+    end: u64,
+    inserting: bool,
+) -> bool {
+    let mut free = 0usize;
+    let mut cleared = 0usize;
+    let mut interior = 0usize;
+    for slot in slots.iter() {
+        if slot.gpu == u32::MAX {
+            free += 1;
+            continue;
+        }
+        if slot.gpu != gpu
+            || slot.space != space
+            || slot.base >= end
+            || slot.end <= start
+        {
+            continue;
+        }
+        if start <= slot.base && slot.end <= end {
+            cleared += 1;
+        } else if start > slot.base && slot.end > end {
+            interior += 1;
+        }
+    }
+    free + cleared >= interior + usize::from(inserting)
+}
+
+/// Removes/truncates records of `(gpu, space)` overlapping `[start, end)`. Caller
+/// has reserved the slots needed for any interior split.
 fn kepler_ext_remove_locked(
     slots: &mut [KeplerExtMap; KEPLER_EXT_MAP_SLOTS],
     gpu: u32,
+    space: u64,
     start: u64,
     end: u64,
 ) {
+    // Clear fully covered records first so their slots are available to tails.
+    for slot in slots.iter_mut() {
+        let e = *slot;
+        if e.gpu == gpu
+            && e.space == space
+            && start <= e.base
+            && e.end <= end
+            && e.base < end
+            && e.end > start
+        {
+            *slot = EMPTY_KEPLER_EXT_MAP;
+        }
+    }
     for i in 0..slots.len() {
         let e = slots[i];
-        if e.gpu != gpu || e.base >= end || e.end <= start {
+        if e.gpu == u32::MAX
+            || e.gpu != gpu
+            || e.space != space
+            || e.base >= end
+            || e.end <= start
+        {
             continue;
         }
-        if start <= e.base && e.end <= end {
-            slots[i] = EMPTY_KEPLER_EXT_MAP;
-        } else if start <= e.base {
+        if start <= e.base {
             slots[i].base = end;
             slots[i].offset = e.offset.saturating_add(end - e.base);
         } else if e.end <= end {
@@ -208,6 +265,7 @@ fn kepler_ext_remove_locked(
             slots[i].end = start;
             let tail = KeplerExtMap {
                 gpu,
+                space,
                 is_video: e.is_video,
                 base: end,
                 end: e.end,
@@ -224,28 +282,95 @@ fn kepler_ext_remove_locked(
     }
 }
 
-/// Records the GPU-VA window `[base, base + length)` mapped to `offset` of the system
-/// memory token `token` (called after a successful integrated-UVM `map_external`).
+/// Whether the ext map tables are used for `gpu` (a synthetic Kepler/GT216 GPU).
+pub(crate) fn kepler_external_map_needed(gpu: u32) -> bool {
+    #[cfg(not(nv_rs_edu_guest))]
+    {
+        // SAFETY: callers hold the RM API node lock or are on the synthetic
+        // engine path, which serializes LIVE_ENGINES reads.
+        unsafe { (&*ptr::addr_of!(LIVE_ENGINES)).kepler_stub(gpu) }
+    }
+    #[cfg(nv_rs_edu_guest)]
+    {
+        let _ = gpu;
+        false
+    }
+}
+
+/// Preflights insertion/replacement of `[base, base + length)` in `(gpu, space)`.
+pub(crate) fn kepler_external_map_reserve_record(
+    gpu: u32,
+    space: u64,
+    base: u64,
+    length: u64,
+) -> bool {
+    if !kepler_external_map_needed(gpu) {
+        return true;
+    }
+    let Some(end) = base.checked_add(length) else {
+        return false;
+    };
+    if length == 0 {
+        return true;
+    }
+    let _guard = lock_kepler_ext_maps();
+    // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
+    let slots = unsafe { &*KEPLER_EXT_MAPS.0.get() };
+    kepler_ext_can_replace_locked(slots, gpu, space, base, end, true)
+}
+
+/// Preflights removal/splitting of `[base, base + length)` in `(gpu, space)`.
+pub(crate) fn kepler_external_map_reserve_forget(
+    gpu: u32,
+    space: u64,
+    base: u64,
+    length: u64,
+) -> bool {
+    if !kepler_external_map_needed(gpu) {
+        return true;
+    }
+    let Some(end) = base.checked_add(length) else {
+        return false;
+    };
+    if length == 0 {
+        return true;
+    }
+    let _guard = lock_kepler_ext_maps();
+    // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
+    let slots = unsafe { &*KEPLER_EXT_MAPS.0.get() };
+    kepler_ext_can_replace_locked(slots, gpu, space, base, end, false)
+}
+
+/// Records the GPU-VA window `[base, base + length)` of `space` mapped to `offset` of
+/// `token`. Returns false without changing existing translations on exhaustion.
 pub(crate) fn kepler_external_map_record(
     gpu: u32,
+    space: u64,
     base: u64,
     length: u64,
     offset: u64,
     token: u64,
     is_video: bool,
-) {
+) -> bool {
+    if !kepler_external_map_needed(gpu) {
+        return true;
+    }
     let Some(end) = base.checked_add(length) else {
-        return;
+        return false;
     };
     if length == 0 {
-        return;
+        return true;
     }
     let _guard = lock_kepler_ext_maps();
     // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
     let slots = unsafe { &mut *KEPLER_EXT_MAPS.0.get() };
-    kepler_ext_remove_locked(slots, gpu, base, end);
+    if !kepler_ext_can_replace_locked(slots, gpu, space, base, end, true) {
+        return false;
+    }
+    kepler_ext_remove_locked(slots, gpu, space, base, end);
     let entry = KeplerExtMap {
         gpu,
+        space,
         is_video,
         base,
         end,
@@ -255,32 +380,61 @@ pub(crate) fn kepler_external_map_record(
     for slot in slots.iter_mut() {
         if slot.gpu == u32::MAX {
             *slot = entry;
-            return;
+            return true;
         }
     }
+    false
 }
 
-/// Removes `[base, base + length)` of `gpu` from the Kepler external-map table.
-pub(crate) fn kepler_external_map_forget(gpu: u32, base: u64, length: u64) {
+/// Removes `[base, base + length)` of `(gpu, space)` from the ext table, leaving
+/// existing translations intact and returning false if a needed split has no slot.
+pub(crate) fn kepler_external_map_forget(
+    gpu: u32,
+    space: u64,
+    base: u64,
+    length: u64,
+) -> bool {
     let Some(end) = base.checked_add(length) else {
-        return;
+        return false;
     };
     if length == 0 {
-        return;
+        return true;
     }
     let _guard = lock_kepler_ext_maps();
     // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
     let slots = unsafe { &mut *KEPLER_EXT_MAPS.0.get() };
-    kepler_ext_remove_locked(slots, gpu, base, end);
+    if !kepler_ext_can_replace_locked(slots, gpu, space, base, end, false) {
+        return false;
+    }
+    kepler_ext_remove_locked(slots, gpu, space, base, end);
+    true
 }
 
-/// Resolves a GPU virtual address to `(token, byte offset, is_video, bytes_to_map_end)`.
-fn kepler_external_map_lookup_range(gpu: u32, va: u64) -> Option<(u64, u64, bool, u64)> {
+/// Retires every ext-map record owned by the GPU VA space `(gpu, space)` once its
+/// page tree is confirmed destroyed.
+pub(crate) fn kepler_external_map_forget_space(gpu: u32, space: u64) {
+    let _guard = lock_kepler_ext_maps();
+    // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
+    let slots = unsafe { &mut *KEPLER_EXT_MAPS.0.get() };
+    for slot in slots.iter_mut() {
+        if slot.gpu == gpu && slot.space == space {
+            *slot = EMPTY_KEPLER_EXT_MAP;
+        }
+    }
+}
+
+/// Resolves a GPU virtual address in `space` to
+/// `(token, byte offset, is_video, bytes_to_map_end)`.
+fn kepler_external_map_lookup_range(
+    gpu: u32,
+    space: u64,
+    va: u64,
+) -> Option<(u64, u64, bool, u64)> {
     let _guard = lock_kepler_ext_maps();
     // SAFETY: the lock serializes all access to `KEPLER_EXT_MAPS`.
     let slots = unsafe { &*KEPLER_EXT_MAPS.0.get() };
     for e in slots.iter() {
-        if e.gpu == gpu && va >= e.base && va < e.end {
+        if e.gpu == gpu && e.space == space && va >= e.base && va < e.end {
             return Some((
                 e.token,
                 e.offset.saturating_add(va - e.base),
@@ -13285,6 +13439,31 @@ fn kepler_shadow_write(gpu: u32, mut addr: u64, mut bytes: &[u8]) -> bool {
     true
 }
 
+/// Clears shadow bytes for `[addr, addr + bytes)` without allocating missing pages
+/// (a missing page already reads as zero). Uses the shadow lock around each page.
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_shadow_clear(gpu: u32, mut addr: u64, mut bytes: u64) {
+    while bytes != 0 {
+        let page = addr & !(KEPLER_SHADOW_PAGE_BYTES as u64 - 1);
+        let off = (addr & (KEPLER_SHADOW_PAGE_BYTES as u64 - 1)) as usize;
+        let count = core::cmp::min(KEPLER_SHADOW_PAGE_BYTES - off, bytes as usize);
+        {
+            let _guard = KEPLER_SHADOW_LOCK.lock();
+            // SAFETY: the lock serializes all access to `KEPLER_SHADOW_PAGES`.
+            let slots = unsafe { &mut *KEPLER_SHADOW_PAGES.0.get() };
+            let index = kepler_shadow_probe(slots, gpu, page);
+            if index < slots.len() && slots[index].gpu == gpu && slots[index].page == page {
+                // SAFETY: `slots[index].data` is a live allocation for this page and
+                // the lock serializes its readers/writers.
+                let data = unsafe { core::slice::from_raw_parts_mut(slots[index].data.add(off), count) };
+                nv_rs_core::le::idx::zero(data);
+            }
+        }
+        addr = addr.wrapping_add(count as u64);
+        bytes -= count as u64;
+    }
+}
+
 /// Ensures the sparse Kepler VRAM shadow pages covering `[vram_offset, vram_offset + size)`
 /// exist and writes one kernel virtual address per 4 KiB page to `out`. The caller maps
 /// each address to its `struct page` for a PRIME DMA-BUF sg_table (stock divergence
@@ -13362,11 +13541,11 @@ fn kepler_shadow_release_all() {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_stub_read_bytes(gpu: u32, va: u64, out: &mut [u8]) -> bool {
+fn kepler_stub_read_bytes(gpu: u32, space: u64, va: u64, out: &mut [u8]) -> bool {
     let mut done = 0usize;
     while done < out.len() {
         let Some((token, offset, is_video, avail)) =
-            kepler_external_map_lookup_range(gpu, va.wrapping_add(done as u64))
+            kepler_external_map_lookup_range(gpu, space, va.wrapping_add(done as u64))
         else {
             return false;
         };
@@ -13387,11 +13566,11 @@ fn kepler_stub_read_bytes(gpu: u32, va: u64, out: &mut [u8]) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_stub_write_bytes(gpu: u32, va: u64, bytes: &[u8]) -> bool {
+fn kepler_stub_write_bytes(gpu: u32, space: u64, va: u64, bytes: &[u8]) -> bool {
     let mut done = 0usize;
     while done < bytes.len() {
         let Some((token, offset, is_video, avail)) =
-            kepler_external_map_lookup_range(gpu, va.wrapping_add(done as u64))
+            kepler_external_map_lookup_range(gpu, space, va.wrapping_add(done as u64))
         else {
             return false;
         };
@@ -13412,23 +13591,23 @@ fn kepler_stub_write_bytes(gpu: u32, va: u64, bytes: &[u8]) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_stub_read_u32(gpu: u32, va: u64) -> Option<u32> {
+fn kepler_stub_read_u32(gpu: u32, space: u64, va: u64) -> Option<u32> {
     let mut bytes = [0u8; 4];
-    kepler_stub_read_bytes(gpu, va, &mut bytes)
+    kepler_stub_read_bytes(gpu, space, va, &mut bytes)
         .then(|| nv_rs_core::le::idx::u32(&bytes, 0))
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_stub_write_u32(gpu: u32, va: u64, value: u32) -> bool {
+fn kepler_stub_write_u32(gpu: u32, space: u64, va: u64, value: u32) -> bool {
     let mut bytes = [0u8; 4];
     nv_rs_core::le::idx::put_u32(&mut bytes, 0, value);
-    kepler_stub_write_bytes(gpu, va, &bytes)
+    kepler_stub_write_bytes(gpu, space, va, &bytes)
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_stub_read_u64(gpu: u32, va: u64) -> Option<u64> {
+fn kepler_stub_read_u64(gpu: u32, space: u64, va: u64) -> Option<u64> {
     let mut bytes = [0u8; 8];
-    kepler_stub_read_bytes(gpu, va, &mut bytes)
+    kepler_stub_read_bytes(gpu, space, va, &mut bytes)
         .then(|| nv_rs_core::le::idx::u64(&bytes, 0))
 }
 
@@ -13441,6 +13620,7 @@ const KEPLER_PARAMS_VAS: usize = 4;
 #[derive(Clone, Copy)]
 struct KeplerParamsCache {
     gpu: u32,
+    space: u64,
     count: u8,
     pending: u8,
     extra_tried: bool,
@@ -13450,6 +13630,7 @@ struct KeplerParamsCache {
 #[cfg(not(nv_rs_edu_guest))]
 const EMPTY_KEPLER_PARAMS_CACHE: KeplerParamsCache = KeplerParamsCache {
     gpu: u32::MAX,
+    space: 0,
     count: 0,
     pending: 0,
     extra_tried: false,
@@ -13493,9 +13674,9 @@ fn kepler_rustmark_params_ok(words: &[u32; 16]) -> bool {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_rustmark_params_read(gpu: u32, va: u64) -> Option<[u32; 16]> {
+fn kepler_rustmark_params_read(gpu: u32, space: u64, va: u64) -> Option<[u32; 16]> {
     let mut bytes = [0u8; 64];
-    if !kepler_stub_read_bytes(gpu, va, &mut bytes) {
+    if !kepler_stub_read_bytes(gpu, space, va, &mut bytes) {
         return None;
     }
     let mut words = [0u32; 16];
@@ -13510,7 +13691,7 @@ fn kepler_rustmark_params_read(gpu: u32, va: u64) -> Option<[u32; 16]> {
 /// Scans mapped system-memory windows for rustmark 0.3.1's 64-byte uniform
 /// block (`SD-1951f`). Returns up to four matching GPU VAs and the newest value.
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_rustmark_params_scan(gpu: u32) -> ([u64; KEPLER_PARAMS_VAS], usize, Option<([u32; 16], u32)>) {
+fn kepler_rustmark_params_scan(gpu: u32, space: u64) -> ([u64; KEPLER_PARAMS_VAS], usize, Option<([u32; 16], u32)>) {
     let mut found = [0u64; KEPLER_PARAMS_VAS];
     let mut found_count = 0usize;
     let mut best: Option<([u32; 16], u32)> = None;
@@ -13523,7 +13704,7 @@ fn kepler_rustmark_params_scan(gpu: u32) -> ([u64; KEPLER_PARAMS_VAS], usize, Op
             let slots = unsafe { &*KEPLER_EXT_MAPS.0.get() };
             slots[slot]
         };
-        if entry.gpu != gpu || entry.is_video {
+        if entry.gpu != gpu || entry.space != space || entry.is_video {
             continue;
         }
         let base = entry.base;
@@ -13563,15 +13744,15 @@ fn kepler_rustmark_params_scan(gpu: u32) -> ([u64; KEPLER_PARAMS_VAS], usize, Op
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_scene_uniforms(gpu: u32) -> Option<[u32; 16]> {
+fn kepler_scene_uniforms(gpu: u32, space: u64) -> Option<[u32; 16]> {
     let index = {
         let _guard = KEPLER_PARAMS_CACHE_LOCK.lock();
         // SAFETY: the lock serializes all access to `KEPLER_PARAMS_CACHE`.
         let slots = unsafe { &mut *KEPLER_PARAMS_CACHE.0.get() };
-        if let Some(index) = slots.iter().position(|c| c.gpu == gpu) {
+        if let Some(index) = slots.iter().position(|c| c.gpu == gpu && c.space == space) {
             index
         } else if let Some(index) = slots.iter().position(|c| c.gpu == u32::MAX) {
-            slots[index] = KeplerParamsCache { gpu, ..EMPTY_KEPLER_PARAMS_CACHE };
+            slots[index] = KeplerParamsCache { gpu, space, ..EMPTY_KEPLER_PARAMS_CACHE };
             index
         } else {
             return None;
@@ -13593,7 +13774,7 @@ fn kepler_scene_uniforms(gpu: u32) -> Option<[u32; 16]> {
     let mut best_time = 0u32;
     let mut i = 0usize;
     while i < usize::from(count) {
-        if let Some(words) = kepler_rustmark_params_read(gpu, vas[i]) {
+        if let Some(words) = kepler_rustmark_params_read(gpu, space, vas[i]) {
             if best.is_none() || words[0] >= best_time {
                 best_time = words[0];
                 best = Some(words);
@@ -13607,16 +13788,15 @@ fn kepler_scene_uniforms(gpu: u32) -> Option<[u32; 16]> {
     let was_invalidated = count != 0 && valid_count == 0;
     let countdown_due = (count == 0 && pending == 0)
         || (pending == 0 && extra_tried && count == 1);
-    let mut scan = was_invalidated || countdown_due;
+    let scan = was_invalidated || countdown_due;
     if scan {
         let retry_phase = extra_tried && !was_invalidated;
-        let (found, found_count, found_best) = kepler_rustmark_params_scan(gpu);
+        let (found, found_count, found_best) = kepler_rustmark_params_scan(gpu, space);
         if found_count != 0 {
             valid = found;
             valid_count = found_count;
             if let Some((words, t)) = found_best {
                 if best.is_none() || t >= best_time {
-                    best_time = t;
                     best = Some(words);
                 }
             }
@@ -13646,28 +13826,29 @@ fn kepler_scene_uniforms(gpu: u32) -> Option<[u32; 16]> {
 #[cfg(not(nv_rs_edu_guest))]
 struct KeplerStubIo {
     gpu: u32,
+    space: u64,
     non_stall: bool,
 }
 
 #[cfg(not(nv_rs_edu_guest))]
 impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
     fn read32(&mut self, va: u64) -> Option<u32> {
-        kepler_stub_read_u32(self.gpu, va)
+        kepler_stub_read_u32(self.gpu, self.space, va)
     }
 
     fn write32(&mut self, va: u64, value: u32) -> bool {
-        kepler_stub_write_u32(self.gpu, va, value)
+        kepler_stub_write_u32(self.gpu, self.space, va, value)
     }
 
     fn read_bytes(&mut self, va: u64, out: &mut [u8]) -> bool {
-        kepler_stub_read_bytes(self.gpu, va, out)
+        kepler_stub_read_bytes(self.gpu, self.space, va, out)
     }
 
     fn write_bytes(&mut self, va: u64, bytes: &[u8]) -> bool {
-        kepler_stub_write_bytes(self.gpu, va, bytes)
+        kepler_stub_write_bytes(self.gpu, self.space, va, bytes)
     }
 
-    fn non_stall_interrupt(&mut self, value: u32) {
+    fn non_stall_interrupt(&mut self, _value: u32) {
         self.non_stall = true;
     }
 
@@ -13677,7 +13858,55 @@ impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
     }
 
     fn scene_uniforms(&mut self) -> Option<[u32; 16]> {
-        kepler_scene_uniforms(self.gpu)
+        kepler_scene_uniforms(self.gpu, self.space)
+    }
+}
+
+/// Work budget per synthetic service pass (low-res render pixels, 64-byte copy chunks
+/// or remap elements). A pass yields the RM and cursor locks when it is exhausted.
+#[cfg(not(nv_rs_edu_guest))]
+const KEPLER_STUB_WORK_BUDGET: u32 = 16_384;
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_userd_read32(gpu: u32, addr: u64) -> Option<u32> {
+    let mut bytes = [0u8; 4];
+    if !kepler_shadow_read(gpu, addr, &mut bytes) {
+        return None;
+    }
+    Some(nv_rs_core::le::idx::u32(&bytes, 0))
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_userd_write32(gpu: u32, addr: u64, value: u32) -> bool {
+    let mut bytes = [0u8; 4];
+    nv_rs_core::le::idx::put_u32(&mut bytes, 0, value);
+    kepler_shadow_write(gpu, addr, &bytes)
+}
+
+/// Writes notification record 0 (`FIFO_EVENT_MTHD`-style error, status 0xffff) so
+/// a 470 waiter observes the failed synthetic channel instead of hanging.
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_stub_report_channel_error(
+    gpu: u32,
+    notifier: Option<nv_rs_core::rmapi::channel::Notifier>,
+) -> bool {
+    let Some(notifier) = notifier else {
+        return false;
+    };
+    if notifier.size < 16 {
+        return false;
+    }
+    let mut bytes = [0u8; 16];
+    nv_rs_core::le::idx::put_u32(&mut bytes, 8, nv_rs_core::gpu::rc_recovery::xid::FIFO_METHOD_ERROR);
+    nv_rs_core::le::idx::put_u16(&mut bytes, 12, 0);
+    nv_rs_core::le::idx::put_u16(&mut bytes, 14, 0xffff);
+    if let Some(address) = notifier.video {
+        kepler_shadow_write(gpu, address, &bytes)
+    } else if notifier.kernel_mapped {
+        memory_os::alloc_locked_kernel_write(gpu, notifier.pages, notifier.base, &bytes)
+            == nv_rs_core::rmapi::status::OK
+    } else {
+        false
     }
 }
 
@@ -13689,9 +13918,8 @@ impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
 unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
     let mut any = false;
     let mut post_non_stall = false;
-    {
     // SAFETY: caller holds the RM API node lock, keeping the node and channel table stable.
-    let Some(node) = (unsafe { live_rmapi_node_ref() }) else {
+    let Some(node) = (unsafe { live_rmapi_node_mut() }) else {
         return false;
     };
     {
@@ -13716,10 +13944,30 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
             }
         }
     }
-    for ch in node.classes.channels.channels.iter().flatten() {
-        if ch.gpu != gpu_id || ch.gpfifo == 0 || ch.entries < 2 {
-            continue;
-        }
+    let count = node.classes.channels.channels.len();
+    for idx in 0..count {
+        let (client, channel_space, handle, notifier, userd, gpfifo, entries, cid) = {
+            let Some(ch) = node.classes.channels.channels.as_slice()[idx].as_ref() else {
+                continue;
+            };
+            if ch.gpu != gpu_id || ch.gpfifo == 0 || ch.entries < 2 {
+                continue;
+            }
+            if !(ch.enabled && ch.bound && !ch.stop_began && !ch.flag_3b0) {
+                continue;
+            }
+            (
+                ch.client,
+                ch.space,
+                ch.handle,
+                ch.notifier,
+                ch.userd,
+                ch.gpfifo,
+                ch.entries,
+                ch.cid,
+            )
+        };
+        let space_id = node.classes.resolve_space_id(client, channel_space, channel_space, handle);
         any = true;
         let _guard = lock_kepler_stub_cursors();
         // SAFETY: the lock serializes all access to `KEPLER_STUB_CURSORS`; the
@@ -13727,13 +13975,13 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
         let slots = unsafe { &mut *KEPLER_STUB_CURSORS.0.get() };
         let index = if let Some(index) = slots
             .iter()
-            .position(|entry| entry.gpu == gpu_id && entry.cid == ch.cid)
+            .position(|entry| entry.gpu == gpu_id && entry.cid == cid)
         {
             index
         } else if let Some(index) = slots.iter().position(|entry| entry.gpu == u32::MAX) {
             let entry = &mut slots[index];
             entry.gpu = gpu_id;
-            entry.cid = ch.cid;
+            entry.cid = cid;
             entry.slot = 0;
             let state = core::ptr::addr_of_mut!(entry.state).cast::<u8>();
             let mut i = 0usize;
@@ -13749,62 +13997,81 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
             continue;
         };
         let cursor = &mut slots[index];
-        let mut slot = cursor.slot;
-        while slot < ch.entries {
-            let entry_va = ch.gpfifo.wrapping_add(u64::from(slot) * 8);
-            let Some(entry) = kepler_stub_read_u64(gpu_id, entry_va) else {
+        let mask = entries - 1;
+        let gp_get = userd.wrapping_add(nv_rs_core::fifo::USERD_GP_GET);
+        let gp_put = userd.wrapping_add(nv_rs_core::fifo::USERD_GP_PUT);
+        loop {
+            let Some(put) = kepler_userd_read32(gpu_id, gp_put) else {
                 break;
             };
-            if entry == 0 {
+            let get = cursor.slot & mask;
+            if put == get {
                 break;
             }
-            let Some((pb_va, pb_bytes)) =
-                nv_rs_core::fifo::kepler_stub::decode_gpfifo_entry(entry)
-            else {
+            let stop_channel_error = |node: &mut Node| {
+                if let Some(slot) = node.classes.channels.channels.as_mut_slice()[idx].as_mut() {
+                    slot.stop_began = true;
+                    slot.set_enabled(false);
+                }
+            };
+            if put >= entries {
+                let _ = kepler_stub_report_channel_error(gpu_id, notifier);
+                stop_channel_error(node);
+                break;
+            }
+            let entry_va = gpfifo.wrapping_add(u64::from(get) * 8);
+            let Some(entry) = kepler_stub_read_u64(gpu_id, space_id, entry_va) else {
+                let _ = kepler_stub_report_channel_error(gpu_id, notifier);
+                stop_channel_error(node);
                 break;
             };
+            let next_get = (get + 1) & mask;
+            let decoded = nv_rs_core::fifo::kepler_stub::decode_gpfifo_entry(entry);
+            let Some((pb_va, pb_bytes)) = decoded else {
+                // A published zero-length entry is a no-op slot; retire it.
+                if !kepler_userd_write32(gpu_id, gp_get, next_get) {
+                    break;
+                }
+                cursor.slot = next_get;
+                continue;
+            };
             if pb_bytes == 0 || pb_bytes > 0x10_0000 {
+                let _ = kepler_stub_report_channel_error(gpu_id, notifier);
+                stop_channel_error(node);
                 break;
             }
             let mut io = KeplerStubIo {
                 gpu: gpu_id,
+                space: space_id,
                 non_stall: false,
             };
-            let ok = nv_rs_core::fifo::kepler_stub::execute_pushbuffer(
+            let mut budget = KEPLER_STUB_WORK_BUDGET;
+            let outcome = nv_rs_core::fifo::kepler_stub::execute_pushbuffer_budget(
                 &mut io,
                 &mut cursor.state,
                 pb_va,
                 pb_bytes,
+                &mut budget,
             );
             post_non_stall |= io.non_stall;
-            if !ok {
-                let mut off = 0u32;
-                let mut logged = 0u32;
-                while off < pb_bytes {
-                    match kepler_stub_read_u32(gpu_id, pb_va.wrapping_add(u64::from(off))) {
-                        Some(0) => {}
-                        Some(w) => {
-                            if logged < 8192 {
-                                logged += 1;
-                            }
-                        }
-                        None => {
-                            break;
-                        }
+            match outcome {
+                nv_rs_core::fifo::kepler_stub::PushOutcome::Done => {
+                    if !kepler_userd_write32(gpu_id, gp_get, next_get) {
+                        break;
                     }
-                    off = off.wrapping_add(4);
+                    cursor.slot = next_get;
+                }
+                nv_rs_core::fifo::kepler_stub::PushOutcome::Paused => break,
+                nv_rs_core::fifo::kepler_stub::PushOutcome::Error => {
+                    let _ = kepler_stub_report_channel_error(gpu_id, notifier);
+                    stop_channel_error(node);
+                    break;
                 }
             }
-            slot += 1;
         }
-        cursor.slot = slot;
-    }
     }
     if post_non_stall {
-        // SAFETY: caller holds the RM API node lock and the shared channel borrow above ended.
-        if let Some(node) = unsafe { live_rmapi_node_mut() } {
-            crate::gsp_route::notify_host_engine_list(&mut node.classes.events, gpu_id, 0);
-        }
+        crate::gsp_route::notify_host_engine_list(&mut node.classes.events, gpu_id, 0);
     }
     any
 }
@@ -13859,7 +14126,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_service_interrupts_for_gpu(gpu_id: u32) {
             && kepler_stub_service(gpu_id)
         {
             // SAFETY: plain C workqueue kick; the node is not being torn down.
-            unsafe { nv_rs_kepler_stub_kick() };
+            nv_rs_kepler_stub_kick();
         }
         let pci_precheck = {
             let engines = &*ptr::addr_of!(LIVE_ENGINES);
@@ -15112,8 +15379,8 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 // #489: `driver_version=auto` follows `gsp_abi` (620 by default), but a
                 // pre-GSP GPU only ever has R580 userspace (R590+ dropped it), whose cuInit
                 // reads the build version (0x101) before any 0xd2 negotiation and fails
-                // with 803 on 620.73.04.
-                prefer_pre_gsp_auto_version(gpu.boot0);
+                // with 803 on 620.73.04. Kepler/GT216 use 470 instead.
+                sync_pre_gsp_auto_version(&node);
                 #[cfg(not(nv_rs_edu_guest))]
                 if node
                     .gpus
@@ -15122,7 +15389,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_add(node: *mut Node, gpu: *const RmapiG
                 {
                     // The node mutex serializes GPU registration; the enclosing block
                     // covers the global LIVE_ENGINES update. GT216 uses the same
-                    // synthetic R470 channel engine as GK107 (SD-gt216-synthetic).
+                    // synthetic R470 channel engine as GK107 (SD-4979b).
                     (*ptr::addr_of_mut!(LIVE_ENGINES)).enable_kepler_stub(gpu_id);
                 }
                 minor as i32
@@ -15223,29 +15490,25 @@ fn fb_geometry_is_not_taken_from_a_failed_read() {
     }
 }
 
-/// #489: with `driver_version=auto` and a pre-GSP GPU (Maxwell, Pascal, Volta; PMC_BOOT_0
-/// architecture 0x110..0x140 as in `GpuFacts::arch`), report 580.178.04 instead of the
-/// `gsp_abi` default. R590+ userspace dropped these GPUs, and R580's `cuInit` reads the
-/// build version (0x101) before any 0xd2 negotiation, so 620.73.04 fails it with 803.
+/// #489: with `driver_version=auto` and a pre-GSP GPU, report the family's
+/// userspace interface instead of the `gsp_abi` default: 580.178.04 for
+/// Maxwell/Pascal/Volta (PMC_BOOT_0 architecture 0x110..0x140), 470.256.02 for
+/// Kepler/GT216 (0x0a0/0x0e0). A mixed host deterministically keeps the R580
+/// family when any Maxwell/Pascal/Volta GPU is present (SD-1951c), so the result
+/// does not depend on GPU registration order.
 #[inline(never)]
-fn prefer_pre_gsp_auto_version(boot0: u32) {
+fn sync_pre_gsp_auto_version(node: &Node) {
     // a driver profile is the userspace ABI of every GPU (`auto_default_version_for_abi`): its version stays
     if nv_rs_core::rmapi::abi::current() == nv_rs_core::rmapi::abi::Abi::Gmc {
         return;
     }
-    let architecture = (boot0 >> 3 & 0x20 | boot0 >> 24 & 0x1f) << 4;
-    // Kepler (`0x0e0`) only ever has R470 userspace, exactly like Maxwell,
-    // Pascal and Volta, so `driver_version=auto` must follow the pre-GSP
-    // default there too. GT216 uses the 470 synthetic path as well
-    // (SD-gt216-synthetic).
-    if matches!(architecture, 0x0a0 | 0x0e0 | 0x110 | 0x120 | 0x130 | 0x140) {
-        let _ver_guard = VersionLockGuard::acquire();
-        if matches!(architecture, 0x0a0 | 0x0e0) {
-            // stock divergence SD-1951c / SD-gt216-synthetic: Kepler and
-            // GT216 auto use the 470.256.02 interface.
-            nv_rs_core::rmapi::client::prefer_kepler_auto_driver_version();
-        } else {
-            nv_rs_core::rmapi::client::prefer_pre_gsp_auto_driver_version();
+    let _ver_guard = VersionLockGuard::acquire();
+    match node.gpus.auto_pre_gsp_driver_version() {
+        Some(version) => {
+            nv_rs_core::rmapi::client::prefer_auto_family_driver_version(version);
+        }
+        None => {
+            nv_rs_core::rmapi::client::restore_auto_driver_version();
         }
     }
 }
@@ -15341,6 +15604,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_gpu_remove(
         (&mut *node).classes.memory.set_bar1_mappable_end(gpu_id, 0);
         match (&mut *node).gpus.remove(gpu_id) {
             Ok(()) => {
+                sync_pre_gsp_auto_version(&*node);
                 #[cfg(not(nv_rs_edu_guest))]
                 {
                     clear_live_fan_slot(None, gpu_id);
@@ -17122,7 +17386,7 @@ pub unsafe extern "C" fn nv_rs_rmapi_nested_plan(
 #[inline(never)]
 pub(crate) unsafe fn query_gpu_hw_facts(
     gpu_id: u32,
-) -> Option<(u32, u32, u64, u64, u64, u64, bool, u64)> {
+) -> Option<(u32, u32, u64, u64, u64, u64, bool, u64, u32)> {
     unsafe {
         let node = live_rmapi_node_mut()?;
         let facts = node.gpus.facts_mut(gpu_id)?;
@@ -17138,6 +17402,7 @@ pub(crate) unsafe fn query_gpu_hw_facts(
         };
         let uses_gsp = facts.uses_gsp_rm();
         let vram_user_last = facts.video.map_or(0, |v| v.last);
+        let subsystem_id = facts.pci_subsystem_id;
         Some((
             boot0,
             opt_display_fuse,
@@ -17147,6 +17412,7 @@ pub(crate) unsafe fn query_gpu_hw_facts(
             bar1_size,
             uses_gsp,
             vram_user_last,
+            subsystem_id,
         ))
     }
 }
@@ -17200,7 +17466,42 @@ pub(crate) unsafe fn with_gpu_facts<T>(
 #[cfg(not(nv_rs_edu_guest))]
 const KEPLER_USERD_BYTES: u64 = 0x0010_0000;
 #[cfg(not(nv_rs_edu_guest))]
-const KEPLER_USERD_HANDLE: u32 = u32::MAX;
+const KEPLER_USERD_HANDLE_BASE: u32 = u32::MAX - 0x0000_0fff;
+/// Per-GPU slot range reserved for the synthetic USERD area. The memory
+/// table's key is `(client, handle)`, so each GPU gets its own handle; an
+/// existing reservation is reused when the heap is published again.
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_userd_handle(gpu_id: u32) -> u32 {
+    KEPLER_USERD_HANDLE_BASE + (gpu_id & 0x0fff)
+}
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_userd_handle_for(node: &Node, gpu_id: u32) -> u32 {
+    for object in node.classes.memory.objects.iter().flatten() {
+        if object.client == MODESET_VRAM_CLIENT
+            && object.gpu == gpu_id
+            && object.handle >= KEPLER_USERD_HANDLE_BASE
+        {
+            return object.handle;
+        }
+    }
+    let mut handle = kepler_userd_handle(gpu_id);
+    let mut tries = 0u32;
+    while tries < 0x1000
+        && node
+            .classes
+            .memory
+            .find(MODESET_VRAM_CLIENT, handle)
+            .is_some()
+    {
+        handle = if handle == u32::MAX {
+            KEPLER_USERD_HANDLE_BASE
+        } else {
+            handle + 1
+        };
+        tries += 1;
+    }
+    handle
+}
 /// Low VRAM reserved from the GT216 client heap: VBIOS and the live EFIFB
 /// console framebuffer occupy roughly the first 8.5 MiB on MacBookPro6,2.
 #[cfg(not(nv_rs_edu_guest))]
@@ -17237,11 +17538,12 @@ pub(crate) unsafe fn gpu_is_gt216(gpu_id: u32) -> bool {
 unsafe fn reserve_kepler_userd(node: &mut Node, gpu_id: u32) -> Result<(), i32> {
     use nv_rs_core::rmapi::memory::{Backing, Object};
 
+    let userd_handle = kepler_userd_handle_for(node, gpu_id);
     if node
         .classes
         .memory
-        .find(MODESET_VRAM_CLIENT, KEPLER_USERD_HANDLE)
-        .is_some()
+        .find(MODESET_VRAM_CLIENT, userd_handle)
+        .is_some_and(|object| object.gpu == gpu_id)
     {
         return Ok(());
     }
@@ -17250,7 +17552,7 @@ unsafe fn reserve_kepler_userd(node: &mut Node, gpu_id: u32) -> Result<(), i32> 
         .memory
         .insert(Object {
             client: MODESET_VRAM_CLIENT,
-            handle: KEPLER_USERD_HANDLE,
+            handle: userd_handle,
             gpu: gpu_id,
             size: KEPLER_USERD_BYTES,
             backing: Backing::Video {
@@ -17281,7 +17583,7 @@ unsafe fn reserve_kepler_userd(node: &mut Node, gpu_id: u32) -> Result<(), i32> 
             let _ = node
                 .classes
                 .memory
-                .remove(MODESET_VRAM_CLIENT, KEPLER_USERD_HANDLE);
+                .remove(MODESET_VRAM_CLIENT, userd_handle);
             return Err(-19); // -ENODEV
         }
     }
@@ -17376,6 +17678,42 @@ pub(crate) fn kepler_read_ptimer(gpu_id: u32) -> Result<u64, NvStatus> {
     }
 }
 
+/// Reads a BAR0 register for a synthetic pre-GSP Kepler GPU through its live
+/// refcounted PCI lease (`SD-1951f`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn kepler_bar0_read(gpu_id: u32, register: u32) -> Result<u32, NvStatus> {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; the lease is released once through `raw_put`, and
+    // `pci_read32_checked` only issues a bounded BAR0 register access.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        if pci.is_null() {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let res = crate::rmapi_engine::pci_read32_checked(pci, u64::from(register));
+        crate::pci::raw_put(pci);
+        res
+    }
+}
+
+/// Writes a BAR0 register for a synthetic pre-GSP Kepler GPU through its live
+/// refcounted PCI lease (`SD-1951f`).
+#[cfg(not(nv_rs_edu_guest))]
+pub(crate) fn kepler_bar0_write(gpu_id: u32, register: u32, value: u32) -> Result<(), NvStatus> {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; the lease is released once through `raw_put`, and
+    // `pci_write32_checked` only issues a bounded BAR0 register access.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu_id);
+        if pci.is_null() {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let res = crate::rmapi_engine::pci_write32_checked(pci, u64::from(register), value);
+        crate::pci::raw_put(pci);
+        res
+    }
+}
+
 /// CPU-zeroes `[offset, offset + bytes)` of a Kepler GPU's VRAM through the
 /// BAR0 PRAMIN window under the live node's refcounted PCI lease. Kepler has
 /// no pre-GSP engine activation (`LiveEnginePool::by_gpu_mut` is empty), so
@@ -17402,6 +17740,7 @@ fn scrub_kepler_video_memory_impl(
             Some(generation) => nv_rs_rmapi_kepler_pci_get_exact(gpu_id, generation),
             None => nv_rs_rmapi_kepler_pci_get(gpu_id),
         };
+        kepler_shadow_clear(gpu_id, offset, bytes);
         let res = if pci.is_null() {
             Err(nv_rs_core::rmapi::status::INVALID_STATE)
         } else {
@@ -17760,7 +18099,7 @@ unsafe fn kernel_vram_alloc(
         for _ in 0..64 {
             let cand = next_handle.fetch_add(1, Ordering::Relaxed);
             if cand != 0
-                && !(client == MODESET_VRAM_CLIENT && cand == KEPLER_USERD_HANDLE)
+                && !(client == MODESET_VRAM_CLIENT && cand >= KEPLER_USERD_HANDLE_BASE)
                 && node
                     .classes
                     .memory
@@ -20174,7 +20513,7 @@ unsafe fn execute(
                 && kepler_stub_service(gid)
             {
                 // SAFETY: plain C workqueue kick while the RM API node is live.
-                unsafe { nv_rs_kepler_stub_kick() };
+                nv_rs_kepler_stub_kick();
             }
         }
         #[cfg(not(nv_rs_edu_guest))]
@@ -25214,4 +25553,185 @@ mod live_ecc_tests {
         // SAFETY: serialized under `_pool` in host unit test.
         unsafe { release_live_ecc_slot(reprobe_gpu) };
     }
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn kepler_ext_map_preflight_counts_split_slots_and_full_clear() {
+    let mut slots = [EMPTY_KEPLER_EXT_MAP; KEPLER_EXT_MAP_SLOTS];
+    assert!(kepler_ext_can_replace_locked(
+        &slots, 1, 7, 0x1000, 0x2000, true
+    ));
+    for (i, slot) in slots.iter_mut().enumerate() {
+        *slot = KeplerExtMap {
+            gpu: 1,
+            space: 1,
+            is_video: true,
+            base: i as u64 * 0x2000,
+            end: i as u64 * 0x2000 + 0x1000,
+            offset: i as u64 * 0x1000,
+            token: i as u64 + 1,
+        };
+    }
+    // A full table can accept a new range only by reusing a fully covered slot.
+    assert!(!kepler_ext_can_replace_locked(
+        &slots, 1, 1, 0x100_0000, 0x100_1000, true
+    ));
+    assert!(kepler_ext_can_replace_locked(
+        &slots, 1, 1, 0, 0x1000, true
+    ));
+    // Truncating an interior range needs one additional slot for the surviving tail.
+    assert!(!kepler_ext_can_replace_locked(
+        &slots, 1, 1, 0x800, 0xc00, true
+    ));
+    assert!(!kepler_ext_can_replace_locked(
+        &slots, 1, 1, 0x800, 0xc00, false
+    ));
+    // Replacing a whole existing slot frees room for the inserted replacement.
+    assert!(kepler_ext_can_replace_locked(
+        &slots, 1, 1, 0, 0x1000, true
+    ));
+
+    let mut small = [EMPTY_KEPLER_EXT_MAP; KEPLER_EXT_MAP_SLOTS];
+    small[0] = KeplerExtMap {
+        gpu: 1,
+        space: 7,
+        is_video: true,
+        base: 0x1000,
+        end: 0x2000,
+        offset: 0,
+        token: 1,
+    };
+    small[1] = KeplerExtMap {
+        gpu: 1,
+        space: 8,
+        is_video: true,
+        base: 0x1000,
+        end: 0x2000,
+        offset: 0x200,
+        token: 2,
+    };
+    small[2] = KeplerExtMap {
+        gpu: 1,
+        space: 7,
+        is_video: false,
+        base: 0x1800,
+        end: 0x2800,
+        offset: 0x300,
+        token: 3,
+    };
+    kepler_ext_remove_locked(&mut small, 1, 7, 0x1400, 0x1c00);
+    assert_eq!((small[0].base, small[0].end, small[0].offset), (0x1000, 0x1400, 0));
+    assert_eq!((small[1].base, small[1].end, small[1].token), (0x1000, 0x2000, 2));
+    assert_eq!((small[2].base, small[2].end, small[2].offset), (0x1c00, 0x2800, 0x700));
+    let tails: std::vec::Vec<_> = small
+        .iter()
+        .filter(|e| e.gpu == 1 && e.space == 7 && e.base == 0x1c00 && e.end == 0x2000)
+        .collect();
+    assert_eq!(tails.len(), 1);
+    assert_eq!(tails[0].offset, 0xc00);
+    assert_eq!(tails[0].token, 1);
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn kepler_ext_map_isolates_va_spaces_and_gates_non_stub_gpus() {
+    let _lock = lock_test_engine_pool();
+    let gpu = 0x000a_0100;
+    // SAFETY: serialized under the test engine-pool lock.
+    unsafe { (*test_engine_pool()).enable_kepler_stub(gpu) };
+    assert!(kepler_external_map_needed(gpu));
+    assert!(kepler_external_map_record(
+        gpu, 3, 0x1000, 0x1000, 0x100, 0xabc, false
+    ));
+    assert_eq!(
+        kepler_external_map_lookup_range(gpu, 3, 0x1800).map(|r| r.0),
+        Some(0xabc)
+    );
+    assert!(kepler_external_map_lookup_range(gpu, 4, 0x1800).is_none());
+    assert!(kepler_external_map_record(
+        gpu, 4, 0x1000, 0x1000, 0x200, 0xdef, true
+    ));
+    assert_eq!(
+        kepler_external_map_lookup_range(gpu, 3, 0x1800).map(|r| r.0),
+        Some(0xabc)
+    );
+    assert_eq!(
+        kepler_external_map_lookup_range(gpu, 4, 0x1800).map(|r| r.0),
+        Some(0xdef)
+    );
+    assert!(kepler_external_map_forget(gpu, 3, 0x1000, 0x1000));
+    assert!(kepler_external_map_lookup_range(gpu, 3, 0x1800).is_none());
+    assert_eq!(
+        kepler_external_map_lookup_range(gpu, 4, 0x1800).map(|r| r.0),
+        Some(0xdef)
+    );
+    kepler_external_map_forget_space(gpu, 4);
+    assert!(kepler_external_map_lookup_range(gpu, 4, 0x1800).is_none());
+    // SAFETY: serialized under the test engine-pool lock.
+    unsafe { (*test_engine_pool()).disable_kepler_stub(gpu) };
+    // A non-stub GPU needs no metadata and consumes no shared-table slot.
+    assert!(!kepler_external_map_needed(gpu));
+    assert!(kepler_external_map_record(
+        gpu, 5, 0x3000, 0x1000, 0x300, 0x123, false
+    ));
+    assert!(kepler_external_map_lookup_range(gpu, 5, 0x3800).is_none());
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn kepler_shadow_clear_zeroes_only_the_requested_range() {
+    let gpu = 0x000a_0200;
+    let before = [0x11u8; 8];
+    let after = [0x22u8; 8];
+    assert!(kepler_shadow_write(gpu, 0xfffc, &before));
+    assert!(kepler_shadow_write(gpu, 0x1_0000, &after));
+    kepler_shadow_clear(gpu, 0xffff, 6);
+    let mut left = [0u8; 8];
+    let mut right = [0u8; 8];
+    assert!(kepler_shadow_read(gpu, 0xfffc, &mut left));
+    assert!(kepler_shadow_read(gpu, 0x1_0000, &mut right));
+    assert_eq!(left, [0x11, 0x11, 0x11, 0, 0, 0, 0, 0]);
+    assert_eq!(right, [0, 0, 0, 0, 0, 0x22, 0x22, 0x22]);
+    // Clearing a missing page allocates nothing and reads as zero.
+    kepler_shadow_clear(gpu, 0x2_0000, 0x100);
+    assert!(kepler_shadow_read(gpu, 0x2_0000, &mut left[..4]));
+    assert_eq!(left[..4], [0; 4]);
+    kepler_shadow_release_all();
+}
+
+#[cfg(all(test, not(nv_rs_edu_guest), feature = "host"))]
+#[test]
+fn kepler_userd_reservations_use_distinct_handles_and_reuse_the_gpu_handle() {
+    use nv_rs_core::rmapi::memory::{Backing, Object};
+    let fixture = test_rmapi_node();
+    // SAFETY: the test owns the node fixture exclusively.
+    let node = unsafe { &mut *fixture.node };
+    let a = 0x0000_0155u32;
+    let b = 0x0001_0155u32; // same low 12 bits as a, different PCI domain
+    let ha = kepler_userd_handle_for(node, a);
+    assert!(ha >= KEPLER_USERD_HANDLE_BASE);
+    node.classes
+        .memory
+        .insert(Object {
+            client: MODESET_VRAM_CLIENT,
+            handle: ha,
+            gpu: a,
+            size: KEPLER_USERD_BYTES,
+            backing: Backing::Video {
+                offset: 0,
+                bytes: KEPLER_USERD_BYTES,
+                page: 0x1000,
+                pte_kind: 0,
+                scatter_id: 0,
+            },
+            p2p: 0,
+            device_read_only: false,
+            duped: false,
+        })
+        .unwrap();
+    let hb = kepler_userd_handle_for(node, b);
+    assert!(hb >= KEPLER_USERD_HANDLE_BASE);
+    assert_ne!(ha, hb);
+    assert_eq!(kepler_userd_handle_for(node, a), ha);
 }

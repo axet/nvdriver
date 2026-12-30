@@ -1352,6 +1352,20 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
+        // 470 GPU_EXEC_REG_OPS (0x20800122, 48 bytes): params[0x14] is the
+        // regOpCount and params[0x18] a user pointer to 32-byte regOp entries
+        // read in and written back with their regStatus/read values.
+        if cmd == crate::rmapi::ctrl_ext7::CMD_SUBDEV_0122 && params.len() == 48 {
+            let count = word(params, 0x14);
+            let ptr = quad(params, 0x18);
+            if count > 0 && count <= crate::rmapi::gpu::EXEC_REG_OPS_MAX && ptr != 0 {
+                return Some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 32 * count as usize,
+                });
+            }
+        }
         // 470 CE_GET_CAPS (0x20802a01, 16 bytes): params[8] is a user pointer to the
         // 2-byte caps table; stock fills it through that pointer (`_nv038650rm`).
         if cmd == 0x2080_2a01 && params.len() == 16 && word(params, 4) == 2 {
@@ -3964,11 +3978,26 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                 this.classes.memory.rollback_dma_va(slot, prev);
             }
         };
+        let backing = plan.mem.backing;
+        if plan.map_len_aligned != 0
+            && !engine.kepler_dma_reserve(
+                plan.gpu,
+                plan.space_id,
+                plan.va_aligned,
+                plan.map_len_aligned,
+            )
+        {
+            rollback_va_table(self);
+            self.classes
+                .unpin_and_release_backing(os, engine, plan.phys_gpu, plan.size, backing);
+            self.classes
+                .cancel_dma_map(plan.client, plan.dma, plan.va_aligned);
+            return status::NO_MEMORY;
+        }
         let st = match self.map_dma_backing_to_engine(os, engine, plan) {
             Ok(st) => st,
             Err(early) => return early,
         };
-        let backing = plan.mem.backing;
         if st == status::OK {
             let dma_offset = if nvos46_r470(top) {
                 nvos46::R470_DMA_OFFSET
@@ -4016,6 +4045,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
                         }
                         engine.kepler_dma_map(
                             plan.gpu,
+                            plan.space_id,
                             plan.va_aligned,
                             plan.map_len_aligned,
                             plan.mem_off_aligned,
@@ -4184,6 +4214,9 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             {
                 return status::INVALID_ARGUMENT;
             }
+            if !engine.kepler_dma_unmap_reserve(rec.gpu, rec.space_id, va, unmap_size) {
+                return status::NO_MEMORY;
+            }
             if engine.has_engine() || rec.hw_mapped {
                 let st = if rec.space_pdb != 0 {
                     engine.unmap_space_checked(
@@ -4214,7 +4247,7 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             .classes
             .consume_dma_map(client, dma, rec.memory, va, unmap_size)
         {
-            engine.kepler_dma_unmap(rec.gpu, va, unmap_size);
+            engine.kepler_dma_unmap(rec.gpu, rec.space_id, va, unmap_size);
             if removed_full {
                 if let Some(b) = removed_rec.phys_backing {
                     self.classes.unpin_and_release_backing(
@@ -4765,11 +4798,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
         if result != status::OK {
             return result;
         }
+        set_word(top, 8, alloc.new);
         crate::le::idx::copy(&mut top[32..40], &block[88..96]);
         if class != memory::CLASS_SYSTEM || (flags >> 30) != 0 {
             return status::OK;
         }
-        let Some(object) = self.classes.memory.find(root, new) else {
+        let Some(object) = self.classes.memory.find(root, alloc.new) else {
             return status::INVALID_STATE;
         };
         let Backing::System { pages, .. } = object.backing else {
@@ -7616,13 +7650,12 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             // Kepler (GK107) has no fuse block: 0x21c04 reads the unimplemented sentinel
             // 0xbadf_1000 while 470's display HAL treats the display as present [O].
             // GT216 shares the unported fuse-block sentinel on its synthetic R470 path.
-            let fuse = if (facts.is_kepler() || facts.arch()[0] == 0x0a0)
-                && values[1] == 0xbadf_1000
-            {
-                0
-            } else {
-                values[1]
-            };
+            let fuse =
+                if (facts.is_kepler() || facts.arch()[0] == 0x0a0) && values[1] == 0xbadf_1000 {
+                    0
+                } else {
+                    values[1]
+                };
             facts.display_fuse = Some(DisplayFuse {
                 jtag: jtag.unwrap_or(values[0]),
                 fuse,
@@ -9647,49 +9680,46 @@ mod version_negotiation_tests {
     impl OsMemory for TrackOs {
         fn alloc_pages(
             &mut self,
-            gpu: u32,
-            count: u64,
-            page: u64,
-            contiguous: bool,
-            cache: u32,
-            node: i32,
+            _gpu: u32,
+            _count: u64,
+            _page: u64,
+            _contiguous: bool,
+            _cache: u32,
+            _node: i32,
         ) -> Result<OsToken, NvStatus> {
-            NoOs.alloc_pages(gpu, count, page, contiguous, cache, node)
+            Ok(MOCK_PIN_TOKEN)
         }
         fn free_pages(
             &mut self,
-            gpu: u32,
-            pages: OsToken,
-            count: u64,
-            contiguous: bool,
-            cache: u32,
+            _gpu: u32,
+            _pages: OsToken,
+            _count: u64,
+            _contiguous: bool,
+            _cache: u32,
         ) {
-            NoOs.free_pages(gpu, pages, count, contiguous, cache)
         }
-        fn kernel_map(&mut self, gpu: u32, pages: OsToken, size: u64) -> Result<(), NvStatus> {
-            NoOs.kernel_map(gpu, pages, size)
+        fn kernel_map(&mut self, _gpu: u32, _pages: OsToken, _size: u64) -> Result<(), NvStatus> {
+            Ok(())
         }
         fn kernel_unmap(&mut self, gpu: u32, pages: OsToken) {
             NoOs.kernel_unmap(gpu, pages)
         }
         fn user_map(
             &mut self,
-            pages: OsToken,
-            page_index: u64,
-            page_offset: u32,
-            size: u64,
-            protection: u32,
+            _pages: OsToken,
+            _page_index: u64,
+            _page_offset: u32,
+            _size: u64,
+            _protection: u32,
         ) -> Result<u64, NvStatus> {
-            NoOs.user_map(pages, page_index, page_offset, size, protection)
+            Ok(0x7000_0000)
         }
-        fn user_unmap(&mut self, pages: OsToken, address: u64) {
-            NoOs.user_unmap(pages, address)
+        fn user_unmap(&mut self, _pages: OsToken, _address: u64) {}
+        fn match_offset(&mut self, _pages: OsToken, _address: u64) -> Option<u64> {
+            Some(0)
         }
-        fn match_offset(&mut self, pages: OsToken, address: u64) -> Option<u64> {
-            NoOs.match_offset(pages, address)
-        }
-        fn add_context(&mut self, context: &MappingContext) -> NvStatus {
-            NoOs.add_context(context)
+        fn add_context(&mut self, _context: &MappingContext) -> NvStatus {
+            status::OK
         }
         fn lock_user_pages(&mut self, _: u64, _: u64, _: bool) -> Result<OsToken, NvStatus> {
             self.pin_calls += 1;
@@ -9716,8 +9746,8 @@ mod version_negotiation_tests {
             Ok(lock)
         }
         fn unregister_user_pages(&mut self, _: u32, _: OsToken, _: u64) {}
-        fn reserve_page_tables(&mut self, gpu: u32, base: u64, size: u64) -> NvStatus {
-            NoOs.reserve_page_tables(gpu, base, size)
+        fn reserve_page_tables(&mut self, _gpu: u32, _base: u64, _size: u64) -> NvStatus {
+            status::OK
         }
         fn flush_gpu_cache(&mut self, gpu: u32) -> Result<(), nv_rs_abi::NvStatus> {
             NoOs.flush_gpu_cache(gpu)
@@ -9862,6 +9892,55 @@ mod version_negotiation_tests {
             assert_eq!(NvStatus(word(&top, 40)), expected);
             assert_eq!((os.pin_calls, os.io_lookups), (0, 0));
         }
+    }
+
+    #[test]
+    fn legacy_memory_exposes_generated_handle_and_maps_system_memory() {
+        let mut node = ControlNode::<0, 0>::new();
+        node.gpus.add(ga102_gpu()).unwrap();
+        node.gpu_open(0).unwrap();
+        let owner = 0x1001u64;
+        let client = 0xc1d0_0001u32;
+        alloc_root(&mut node, owner, client);
+        let device = alloc_device(&mut node, owner, client);
+        let mut top = [0u8; 0x38];
+        set_word(&mut top, 0, client);
+        set_word(&mut top, 4, device);
+        set_word(&mut top, 8, 0); // let RM generate the legacy-memory handle
+        set_word(&mut top, 12, memory::CLASS_SYSTEM);
+        set_word(&mut top, 16, 0); // mapping requested
+        set_quad(&mut top, 32, 0xfff);
+        set_word(&mut top, 48, u32::MAX);
+        let call = Call {
+            caller: Caller {
+                owner,
+                pid: 0,
+                admin: false,
+                gpu_access: 1,
+                pinned: false,
+            },
+            escape: escape::RM_ALLOC_MEMORY,
+            control_node: false,
+        };
+        let mut os = TrackOs::default();
+        assert_eq!(
+            node.execute_full(
+                &mut os,
+                &mut NoEngine,
+                &call,
+                &mut top,
+                &mut [],
+                &mut [],
+                &mut UserWrites::default(),
+            ),
+            0
+        );
+        let handle = word(&top, 8);
+        assert_ne!(handle, 0, "generated handle must be returned in hObjectNew");
+        assert_eq!(NvStatus(word(&top, 40)), status::OK);
+        assert_eq!(quad(&top, 24), 0x7000_0000);
+        assert!(node.classes.memory.find(client, handle).is_some());
+        assert!(node.server.object(client, handle).is_some());
     }
 
     #[test]

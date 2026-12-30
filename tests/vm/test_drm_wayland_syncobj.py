@@ -2477,6 +2477,7 @@ struct nv_rs_kms_mem_entry {
     bool vram_retained;
     u32 retained_gpu;
     int kep_hw_ref;
+    bool gt_vram_local;
 };
 static int nv_rs_kms_disowned_lock;
 struct nv_rs_kms_device {
@@ -2536,6 +2537,7 @@ static int nv_rs_modeset_bar1_map(u32 gpu_id, u64 off, u64 size, u64 *out_phys, 
 }
 static void nv_rs_modeset_bar1_unmap(u32 gpu_id, u64 cookie) { (void)gpu_id; (void)cookie; }
 static void kms_retain_vidmem_entry(struct nv_rs_kms_device *d, struct nv_rs_kms_mem_entry *e) { (void)d; (void)e; }
+static void kms_gt214_vram_free(struct nv_rs_kms_device *d, u64 off, u64 size) { (void)d; (void)off; (void)size; abort(); }
 static int nv_rs_modeset_acquire_rm_sysmem_pages_v2(u32 h_client, u32 h_mem,
                                                  struct page ***out_pages, u32 *out_cnt,
                                                  u64 *out_size, u32 *out_cache, u64 *out_token) {

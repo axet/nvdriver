@@ -21,12 +21,46 @@ MOCK = r"""
 #include <string.h>
 
 typedef uint8_t u8;
+typedef uint16_t u16;
 typedef uint32_t u32;
 #define NV_RS_KMS_EDID_MAX_BYTES 256
 #define GFP_KERNEL 0
-struct nv_rs_drm_device { void *kms_dev; };
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define DRM_MODE_FLAG_INTERLACE (1 << 4)
+#define DRM_MODE_TYPE_PREFERRED (1 << 3)
+#define DRM_MODE_CONNECTOR_LVDS 7
+struct list_head { struct list_head *next, *prev; };
+struct drm_display_mode {
+    struct list_head head;
+    int hdisplay;
+    int vdisplay;
+    int flags;
+    int type;
+};
+#define list_for_each_entry(pos, head, member) \
+    for (pos = (struct drm_display_mode *)((head)->next); \
+         &pos->member != (head); \
+         pos = (struct drm_display_mode *)(pos->member.next))
+struct drm_connector;
+static int drm_mode_vrefresh(const struct drm_display_mode *mode) { (void)mode; return 60; }
+static struct drm_display_mode *drm_cvt_mode(void *dev, int hdisplay, int vdisplay,
+                                             int vrefresh, bool reduced, bool interlaced,
+                                             bool margins)
+{
+    (void)dev; (void)hdisplay; (void)vdisplay; (void)vrefresh;
+    (void)reduced; (void)interlaced; (void)margins;
+    return NULL;
+}
+static void drm_mode_probed_add(struct drm_connector *connector,
+                                struct drm_display_mode *mode)
+{
+    (void)connector; (void)mode;
+}
+struct nv_rs_drm_device { void *kms_dev; struct { u32 disp_class; } caps; };
 struct drm_connector {
     struct nv_rs_drm_device *dev;
+    struct list_head probed_modes;
+    int connector_type;
     u8 edid_bytes[NV_RS_KMS_EDID_MAX_BYTES];
     size_t edid_size;
     int blob_updates;

@@ -39,6 +39,7 @@ static void mutex_unlock(struct mutex *m) { assert(m->held); m->held = false; }
 #define is_power_of_2(x) ((x) && !((x) & ((x) - 1U)))
 #define BIT(n) (1U << (n))
 #define NV_RS_KMS_EDID_MAX_BYTES 256U
+#define NV_GT214_DISP_CLASS 0x00008570U
 #define NV_KMS_H_DISP_COMMON 0x00080003U
 #define NV0073_CMD_SPECIFIC_GET_EDID_V2 0x00730245U
 
@@ -66,12 +67,14 @@ struct nv_rs_dp_dsc_plan;
 struct nv_rs_kms_device {
     u32 gpu_id, h_client, dp_dpy_mask;
     bool rm_disp_ready, has_physical_connectors;
+    struct { u32 disp_class; } caps;
     struct work_struct hotplug_work;
     atomic_t hotplug_dpy_mask;
     struct mutex conn_probe_lock, dp_aux_lock[32];
 };
 struct nv0073_specific_get_edid_v2_params { u32 display_id, buffer_size; u8 edid_buffer[2048]; };
 static const u8 nv_rs_virtual_edid[128];
+static const u8 nv_rs_gt214_lvds_edid[128];
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) { (void)dev; return 0U; }
 
 /* The sequence of `dpy` holds that output's lock and no other. */

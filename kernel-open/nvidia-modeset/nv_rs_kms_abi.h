@@ -64,6 +64,7 @@ struct nv_rs_kms_gpu_caps {
 	u64 bar1_size;
 	void *os_device_ptr;
 	u64 vram_user_last;
+	u32 subsystem_id;
 };
 
 /* Must match nv_gpu_info_t / NvGpuInfo in src/nvidia/src/gpu/display.rs. */
