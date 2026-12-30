@@ -5909,10 +5909,11 @@ fn ce_get_caps_470(params: &[u8], nested: &mut [u8]) -> NvStatus {
 }
 
 /// 470 `0x20800122` `NV2080_CTRL_CMD_GPU_EXEC_REG_OPS` (48 bytes): applies the
-/// staged `NV2080_CTRL_GPU_REG_OP` list to BAR0. GLOBAL and FB register types
-/// are executed through the GPU's BAR0 path; other register groups cannot be
-/// executed without a live GR context, so the request answers `NOT_SUPPORTED`
-/// rather than reporting success for work it did not perform.
+/// staged `NV2080_CTRL_GPU_REG_OP` list to BAR0. GLOBAL, GR_CTX and FB register
+/// types are executed through the GPU's BAR0 path (the synthetic Kepler GPU has no
+/// live GR object to enumerate, but the GR context register window is still in
+/// BAR0); other per-group register arrays cannot be executed here and answer
+/// `NOT_SUPPORTED` rather than reporting success for work not performed.
 fn exec_reg_ops_470(
     gpu: u32,
     params: &[u8],
@@ -5940,7 +5941,7 @@ fn exec_reg_ops_470(
         let kind = nested[base + 1];
         let status = if op > 5 {
             REG_OP_STATUS_INVALID_OP
-        } else if kind != 0 && kind != 0x20 {
+        } else if kind != 0 && kind != 1 && kind != 0x20 {
             return status::NOT_SUPPORTED;
         } else {
             REG_OP_STATUS_SUCCESS

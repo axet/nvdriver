@@ -45751,10 +45751,11 @@ fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
     engine.bar0.insert(0x20, 0x89ab_cdef);
     engine.bar0.insert(0x24, 0x0123_4567);
     engine.bar0.insert(0x30, 0xaa00_bbcc);
+    engine.bar0.insert(0x419eac, 0);
     let mut params = [0u8; 48];
-    params[0x14..0x18].copy_from_slice(&6u32.to_le_bytes());
+    params[0x14..0x18].copy_from_slice(&7u32.to_le_bytes());
     params[0x18..0x20].copy_from_slice(&0x1000u64.to_le_bytes());
-    let mut nested = [0u8; 32 * 6];
+    let mut nested = [0u8; 32 * 7];
     let op = |nested: &mut [u8],
               index: usize,
               kind: u8,
@@ -45787,6 +45788,8 @@ fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
     );
     op(&mut nested, 4, 4, 0x33, 0, 0, 0, 0); // read8 at offset 0x33
     op(&mut nested, 5, 5, 0x31, 0, 0x77, 0, 0xff); // write8 at offset 0x31
+    op(&mut nested, 6, 1, 0x419eac, 0, 4, 0, 0); // CUDA GR_CTX write32
+    nested[6 * 32 + 1] = 1; // TYPE_GR_CTX
     crate::rmapi::abi::set_thread_override(Some(crate::rmapi::abi::Abi::R470));
     let st = capability_control(
         &mut node,
@@ -45799,7 +45802,7 @@ fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
     );
     crate::rmapi::abi::set_thread_override(None);
     assert_eq!(st, 0);
-    for i in 0..6 {
+    for i in 0..7 {
         assert_eq!(nested[i * 32 + 2], 0, "op {i} status");
     }
     let word =
@@ -45810,6 +45813,7 @@ fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
     assert_eq!(word(&nested, 0x10 + 2 * 32), 0x0123_4567);
     assert_eq!(word(&nested, 0x14 + 4 * 32), 0xaa);
     assert_eq!(word(&nested, 0x10 + 4 * 32), 0);
+    assert_eq!(word(&nested, 0x14 + 6 * 32), 4);
     let log = engine.take();
     assert!(
         log.iter().any(|line| line == "bar0 0x10 = 0x55667788"),
@@ -45825,6 +45829,10 @@ fn kepler_r470_exec_reg_ops_executes_supported_bar0_operations() {
     );
     assert!(
         log.iter().any(|line| line == "bar0 0x30 = 0xaa0077cc"),
+        "{log:?}"
+    );
+    assert!(
+        log.iter().any(|line| line == "bar0 0x419eac = 0x4"),
         "{log:?}"
     );
 }

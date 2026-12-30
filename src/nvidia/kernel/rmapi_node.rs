@@ -13867,8 +13867,83 @@ impl nv_rs_core::fifo::kepler_stub::PushIo for KeplerStubIo {
 #[cfg(not(nv_rs_edu_guest))]
 const KEPLER_STUB_WORK_BUDGET: u32 = 16_384;
 
+/// Maps the Kepler USERD BAR1 window once for synthetic GP_PUT/GP_GET access.
+/// `nv_rs_pci_bar1_map` refuses a second mapping; an already-mapped range is left alone.
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_userd_read32(gpu: u32, addr: u64) -> Option<u32> {
+unsafe fn kepler_bar1_ensure_mapped(pci: *mut core::ffi::c_void) {
+    // SAFETY: `pci` is the live refcounted PCI lease held by the caller; BAR1
+    // byte count and mapping are both bounded by the PCI adapter.
+    unsafe {
+        let mut bytes = 0u64;
+        if nv_rs_pci_bar1_bytes(pci, &mut bytes) == 0 && bytes != 0 {
+            let bytes = core::cmp::min(bytes, KEPLER_USERD_BYTES);
+            let _ = nv_rs_pci_bar1_map(pci, 0, bytes);
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_bar1_read32(gpu: u32, offset: u64) -> Result<u32, NvStatus> {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; it is released once through `raw_put`, and
+    // `nv_rs_pci_bar1_*` bounds-check the one-word BAR1 access.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu);
+        if pci.is_null() {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let mut value = 0u32;
+        let mut rc = nv_rs_pci_bar1_read32(pci, offset, &mut value);
+        if rc != 0 {
+            kepler_bar1_ensure_mapped(pci);
+            rc = nv_rs_pci_bar1_read32(pci, offset, &mut value);
+        }
+        crate::pci::raw_put(pci);
+        if rc == 0 {
+            Ok(value)
+        } else {
+            Err(nv_rs_core::rmapi::status::INVALID_STATE)
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_bar1_write32(gpu: u32, offset: u64, value: u32) -> Result<(), NvStatus> {
+    // SAFETY: `nv_rs_rmapi_kepler_pci_get` returns either NULL or a fresh
+    // refcounted PCI lease; it is released once through `raw_put`, and
+    // `nv_rs_pci_bar1_*` bounds-check the one-word BAR1 access.
+    unsafe {
+        let pci = nv_rs_rmapi_kepler_pci_get(gpu);
+        if pci.is_null() {
+            return Err(nv_rs_core::rmapi::status::NOT_SUPPORTED);
+        }
+        let mut rc = nv_rs_pci_bar1_write32(pci, offset, value);
+        if rc != 0 {
+            kepler_bar1_ensure_mapped(pci);
+            rc = nv_rs_pci_bar1_write32(pci, offset, value);
+        }
+        crate::pci::raw_put(pci);
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(nv_rs_core::rmapi::status::INVALID_STATE)
+        }
+    }
+}
+
+#[cfg(not(nv_rs_edu_guest))]
+fn kepler_userd_read32(
+    gpu: u32,
+    aperture: nv_rs_core::mmu::ramin::Aperture,
+    addr: u64,
+) -> Option<u32> {
+    if aperture == nv_rs_core::mmu::ramin::Aperture::Video {
+        match kepler_bar1_read32(gpu, addr) {
+            Ok(value) => return Some(value),
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED) => {}
+            Err(_) => return None,
+        }
+    }
     let mut bytes = [0u8; 4];
     if !kepler_shadow_read(gpu, addr, &mut bytes) {
         return None;
@@ -13877,7 +13952,19 @@ fn kepler_userd_read32(gpu: u32, addr: u64) -> Option<u32> {
 }
 
 #[cfg(not(nv_rs_edu_guest))]
-fn kepler_userd_write32(gpu: u32, addr: u64, value: u32) -> bool {
+fn kepler_userd_write32(
+    gpu: u32,
+    aperture: nv_rs_core::mmu::ramin::Aperture,
+    addr: u64,
+    value: u32,
+) -> bool {
+    if aperture == nv_rs_core::mmu::ramin::Aperture::Video {
+        match kepler_bar1_write32(gpu, addr, value) {
+            Ok(()) => {}
+            Err(nv_rs_core::rmapi::status::NOT_SUPPORTED) => {}
+            Err(_) => return false,
+        }
+    }
     let mut bytes = [0u8; 4];
     nv_rs_core::le::idx::put_u32(&mut bytes, 0, value);
     kepler_shadow_write(gpu, addr, &bytes)
@@ -13946,7 +14033,7 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
     }
     let count = node.classes.channels.channels.len();
     for idx in 0..count {
-        let (client, channel_space, handle, notifier, userd, gpfifo, entries, cid) = {
+        let (client, channel_space, handle, notifier, userd, aperture, gpfifo, entries, cid) = {
             let Some(ch) = node.classes.channels.channels.as_slice()[idx].as_ref() else {
                 continue;
             };
@@ -13962,6 +14049,7 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
                 ch.handle,
                 ch.notifier,
                 ch.userd,
+                ch.userd_aperture,
                 ch.gpfifo,
                 ch.entries,
                 ch.cid,
@@ -14001,7 +14089,7 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
         let gp_get = userd.wrapping_add(nv_rs_core::fifo::USERD_GP_GET);
         let gp_put = userd.wrapping_add(nv_rs_core::fifo::USERD_GP_PUT);
         loop {
-            let Some(put) = kepler_userd_read32(gpu_id, gp_put) else {
+            let Some(put) = kepler_userd_read32(gpu_id, aperture, gp_put) else {
                 break;
             };
             let get = cursor.slot & mask;
@@ -14029,7 +14117,7 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
             let decoded = nv_rs_core::fifo::kepler_stub::decode_gpfifo_entry(entry);
             let Some((pb_va, pb_bytes)) = decoded else {
                 // A published zero-length entry is a no-op slot; retire it.
-                if !kepler_userd_write32(gpu_id, gp_get, next_get) {
+                if !kepler_userd_write32(gpu_id, aperture, gp_get, next_get) {
                     break;
                 }
                 cursor.slot = next_get;
@@ -14056,7 +14144,7 @@ unsafe fn kepler_stub_service(gpu_id: u32) -> bool {
             post_non_stall |= io.non_stall;
             match outcome {
                 nv_rs_core::fifo::kepler_stub::PushOutcome::Done => {
-                    if !kepler_userd_write32(gpu_id, gp_get, next_get) {
+                    if !kepler_userd_write32(gpu_id, aperture, gp_get, next_get) {
                         break;
                     }
                     cursor.slot = next_get;
@@ -17648,6 +17736,22 @@ unsafe extern "C" {
     fn nv_rs_rmapi_kepler_scrub_lock();
     fn nv_rs_rmapi_kepler_scrub_unlock();
     fn nv_rs_pci_bar1_zero(
+        pci: *mut core::ffi::c_void,
+        offset: u64,
+        bytes: u64,
+    ) -> core::ffi::c_int;
+    fn nv_rs_pci_bar1_read32(
+        pci: *mut core::ffi::c_void,
+        offset: u64,
+        value: *mut u32,
+    ) -> core::ffi::c_int;
+    fn nv_rs_pci_bar1_write32(
+        pci: *mut core::ffi::c_void,
+        offset: u64,
+        value: u32,
+    ) -> core::ffi::c_int;
+    fn nv_rs_pci_bar1_bytes(pci: *mut core::ffi::c_void, bytes: *mut u64) -> core::ffi::c_int;
+    fn nv_rs_pci_bar1_map(
         pci: *mut core::ffi::c_void,
         offset: u64,
         bytes: u64,
