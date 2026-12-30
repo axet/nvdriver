@@ -6569,6 +6569,28 @@ static const struct kep_sor_anchor kep_sor_anchors[] = {
 	 * does, and on this link it is a no-op: clksor stays 0xa80080. */
 };
 
+/* Rank a SOR's surviving link state when choosing which SOR drives the
+ * panel at B1 init. A live DP route word is strongest, then a programmed DP
+ * control register, then a nonzero lane drive, then a DP rate. SOR0's
+ * TMDS/legacy state can leave a nonzero drive word with dpctrl clear, so the
+ * drive word alone is not enough to prefer it over the panel's enabled DP SOR. */
+static u32 kep_sor_state_rank(u32 route, u32 dpctrl, u32 drive, u32 clksor)
+{
+	u32 owner = route & 0xfU;
+	u32 proto = (route >> 8) & 0xfU;
+
+	if (owner != 0U &&
+	    (proto == NVDISP_SOR_PROTO_DP_A || proto == NVDISP_SOR_PROTO_DP_B))
+		return 4U;
+	if (dpctrl != 0U)
+		return 3U;
+	if (drive != 0U)
+		return 2U;
+	if (clksor != 0U)
+		return 1U;
+	return 0U;
+}
+
 /* The anchor-table word for `sor` at `reg`, or 0 when this SOR has no
  * bound-healthy anchor for it. */
 static u32 kep_sor_anchor_word(u32 sor, u32 reg)
@@ -7365,10 +7387,11 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 	 * SOR2 holds 0xa = 2.7 Gb/s for the panel while the TMDS SORs hold 0x6) and
 	 * the trained 4-lane drive at 0x61c118+sor*0x800 (gf119_sor_dp_drive; SOR2
 	 * holds 0x25252525). Sample every candidate discriminator for all four SORs
-	 * and log them, then rank: a live route word wins, else a trained lane drive,
-	 * else a programmed DP rate; within a rank the higher clksor (the rate the
-	 * panel negotiated) wins. The commit re-derives the route word as
-	 * proto << 8 | BIT(head), so only sor/clock are load-bearing here. */
+	 * and log them, then rank: a live DP route word wins, else a programmed DP
+	 * control register, else a nonzero lane drive, else a programmed DP rate;
+	 * within a rank the higher clksor (the rate the panel negotiated) wins.
+	 * The commit re-derives the route word as proto << 8 | BIT(head), so only
+	 * sor/clock are load-bearing here. */
 	sor_head = 0;
 	sor_proto = 0;
 	if (dev->kep_suspend_restore && dev->kep_resume_sor_valid) {
@@ -7395,19 +7418,13 @@ static int kms_kepler_b1_init(struct nv_rs_kms_device *dev)
 					NV_KEP_CORE_SOR_SET_CTRL(i));
 			u32 owner = route & 0xfU;
 			u32 proto = (route >> 8) & 0xfU;
-			u32 here;
+			u32 here = kep_sor_state_rank(route, dpctrl, drive, clksor);
 
 			pr_info("nvidia_rs_modeset: SOR%u route %#x asy %#x power %#x seq %#x clock %#x clksor %#x dpctrl %#x drive %#x caps %#x\n",
 				i, route, asy, pwr, seq, c, clksor, dpctrl,
 				drive, ctl);
 
-			if (owner != 0U && (proto == 8U || proto == 9U))
-				here = 3U;                 /* live route word */
-			else if (drive != 0U)
-				here = 2U;                 /* trained DP lanes */
-			else if (clksor != 0U)
-				here = 1U;                 /* DP rate programmed */
-			else
+			if (here == 0U)
 				continue;
 
 			if (here > rank || (here == rank && clksor > rank_clksor)) {
@@ -9772,7 +9789,16 @@ static int kms_query_connectors(struct nv_rs_kms_device *dev,
 			c->physical_index = count;
 			c->sor_index = count;
 			c->possible_heads = head_mask;
-			c->type = NV_RS_KMS_CONN_DP;
+			/* A supplied real-panel EDID is this laptop's internal eDP
+			 * panel. Reporting it as DP made Mutter set is-builtin=false,
+			 * so gsd-power held the handle-lid-switch block inhibitor as
+			 * though an external monitor were attached. */
+			if (virtual_edid_hex) {
+				c->type = NV_RS_KMS_CONN_EDP;
+				c->internal = 1u;
+			} else {
+				c->type = NV_RS_KMS_CONN_DP;
+			}
 			c->display_type = 2u; /* NV0073_CTRL_SPECIFIC_DISPLAY_TYPE_DFP */
 			c->connected = 1;
 		}

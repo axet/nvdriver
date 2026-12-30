@@ -3535,6 +3535,7 @@ static void test_mutex_lock(pthread_mutex_t *m) {{
 #define mutex_lock(m) test_mutex_lock(m)
 #define mutex_unlock(m) pthread_mutex_unlock(m)
 /* as the default virtual_display=1 */
+static char *virtual_edid_hex;
 static u32 kms_virtual_connector_count(const struct nv_rs_kms_device *dev) {{ return dev->has_physical_connectors ? 0U : 1U; }}
 static u32 kms_map_nv0073_connector_type(u32 t, u32 dt, u8 *internal) {{
     (void)t; (void)dt; *internal = 0U; return NV_RS_KMS_CONN_DP;
@@ -3690,7 +3691,13 @@ int main(void) {{
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 0U);
     assert(dev.has_physical_connectors && dev.connector_probe_ok);
     mock_supported_mask = 0U; /* a GPU without displays keeps its virtual connector */
+    virtual_edid_hex = NULL;
     assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(conns[0].type == NV_RS_KMS_CONN_DP && conns[0].internal == 0U);
+    virtual_edid_hex = (char *)"panel-edid";
+    assert(kms_query_connectors(&dev, conns, 4U, &count) == 0 && count == 1U && conns[0].connected);
+    assert(conns[0].type == NV_RS_KMS_CONN_EDP && conns[0].internal == 1U);
+    virtual_edid_hex = NULL;
     assert(!dev.has_physical_connectors);
     mock_supported_mask = 0x2000U;
     mock_connected_mask = 0U;
