@@ -817,7 +817,7 @@ int main(void) {
     {
         struct drm_device kdev = {
             .nv = {
-                .kms_dev = &kms_dummy,
+                .kms_dev = &live_kms_dev,
                 .modifiers = { 0ULL, DRM_FORMAT_MOD_NV_BL, DRM_FORMAT_MOD_INVALID },
                 .caps = {
                     .display_present = 1,
@@ -1012,9 +1012,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
-                extract_function(drm_src, "static bool nv_rs_pitch_aligned_64b("),
                 extract_function(drm_src, "static int nv_rs_fb_validate_gem_kms("),
-                extract_function(drm_src, "static int nv_rs_fb_plane_size("),
                 extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),
                 extract_function(drm_src, "static int nv_rs_plane_atomic_check("),

@@ -2442,7 +2442,6 @@ static inline void mutex_init(struct mutex *m) { m->locked = 0; m->lock_count = 
 static inline void mutex_destroy(struct mutex *m) { (void)m; }
 static inline void mutex_lock(struct mutex *m) { m->locked++; m->lock_count++; }
 static inline void mutex_unlock(struct mutex *m) { m->locked--; }
-typedef struct { int locked; } spinlock_t;
 #define spin_lock_irqsave(lock, flags) do { (void)(lock); (flags) = 0; } while (0)
 #define spin_unlock_irqrestore(lock, flags) do { (void)(lock); (void)(flags); } while (0)
 #define atomic_read(p) (*(p))
@@ -2974,6 +2973,7 @@ typedef unsigned int pgprot_t;
 #define PTR_ERR(ptr) ((long)(intptr_t)(ptr))
 #define IS_ERR(ptr) ((uintptr_t)(ptr) >= (uintptr_t)-4095L)
 #define PAGE_SHIFT 12
+#define HZ 1000
 typedef long long loff_t;
 
 struct list_head { struct list_head *next, *prev; };
@@ -2981,6 +2981,12 @@ static inline void INIT_LIST_HEAD(struct list_head *h) { h->next = h; h->prev = 
 static inline void list_add_tail(struct list_head *n, struct list_head *h) {
     struct list_head *p = h->prev;
     n->next = h; n->prev = p; p->next = n; h->prev = n;
+}
+static inline void list_del(struct list_head *e) {
+    e->prev->next = e->next; e->next->prev = e->prev;
+}
+static inline void list_del_init(struct list_head *e) {
+    list_del(e); INIT_LIST_HEAD(e);
 }
 typedef struct { int dummy; } spinlock_t;
 #define spin_lock_init(l) do { (void)(l); } while (0)
@@ -3063,6 +3069,7 @@ static inline void iosys_map_clear(struct iosys_map *m) {
 }
 
 struct nv_rs_kms_bar1_revoker {
+    struct list_head link;
     int (*revoke)(struct nv_rs_kms_bar1_revoker *, unsigned long, bool);
     int (*commit)(struct nv_rs_kms_bar1_revoker *, bool, bool, unsigned long);
     int (*restore)(struct nv_rs_kms_bar1_revoker *, bool, unsigned long);
@@ -3094,7 +3101,9 @@ struct nv_rs_kms_memory {
     bool bar1_revoked;
     bool bar1_suspended;
     bool bar1_peer_suspended;
+    bool bar1_drain_failed;
     struct mutex bar1_lock;
+    struct mutex bar1_revoke_lock;
     u32 rm_ctxdma_handle;
     struct page **pages;
     void *kmap_addr;
@@ -3162,6 +3171,7 @@ struct nv_rs_gem_object {
     struct nv_rs_kms_memory *kms_mem;
     struct sg_table *fbdev_sgt;
     struct nv_rs_kms_bar1_revoker bar1_revoker;
+    bool bar1_revoker_attached;
     bool is_fbdev_client;
     bool fbdev_vmap_revoked;
     unsigned int fbdev_vmap_active;
@@ -3237,6 +3247,18 @@ static int nv_rs_gem_unmap_bar1_wc_until(struct nv_rs_gem_object *nv_gem,
     (void)nv_gem;
     (void)has_deadline;
     (void)deadline;
+    return 0;
+}
+static void nv_rs_gem_unmap_bar1_wc(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+}
+static bool nv_rs_vidmem_has_live_dmabuf(struct nv_rs_gem_object *nv_gem) {
+    (void)nv_gem;
+    return false;
+}
+static int nv_rs_gem_revoke_bar1(struct nv_rs_kms_bar1_revoker *rev,
+                                 unsigned long deadline, bool permanent) {
+    (void)rev; (void)deadline; (void)permanent;
     return 0;
 }
 static void nv_rs_gem_detach_bar1_revoker(struct nv_rs_gem_object *nv_gem) {

@@ -387,7 +387,6 @@ impl<A: RmAlloc> Table<A> {
                 else {
                     return status::OBJECT_NOT_FOUND;
                 };
-                crate::le::idx::put_u64(params, data_offset, record.serial);
                 (record.serial, 0, 0)
             }
             CLASS_KERNEL_CALLBACK => {
@@ -428,7 +427,7 @@ impl<A: RmAlloc> Table<A> {
             return status::INSUFFICIENT_RESOURCES;
         };
         if request.class == CLASS_OS_EVENT {
-            crate::le::idx::put_u64(params, 16, record_serial);
+            crate::le::idx::put_u64(params, if wide { 0x18 } else { 16 }, record_serial);
         }
         *slot = Some(Event {
             client: request.client,

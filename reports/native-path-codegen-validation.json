@@ -20,7 +20,7 @@
     ],
     [
       "<nv_rs_codegen_audit::pci::PmuMessages as nv_rs_core::gpu::pmu_irq::Messages>::dispatch",
-      712
+      728
     ],
     [
       "<nv_rs_codegen_audit::small_vm::SmallVm>::map_buffers",
@@ -31,19 +31,15 @@
       488
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_mem::Ga10xMem>::unmap4k_range_seen",
-      408
-    ],
-    [
-      "<nv_rs_codegen_audit::device_software::Stored>::construct",
-      408
+      "<nv_rs_codegen_audit::pf_software::architecture::ArchitectureRegistry<32>>::get_or_create",
+      472
     ],
     [
       "nv_rs_codegen_audit::native_program::constants",
       408
     ],
     [
-      "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
+      "<nv_rs_codegen_audit::ga10x_mem::Ga10xMem>::unmap4k_range_seen",
       408
     ],
     [
@@ -51,23 +47,23 @@
       392
     ],
     [
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
+      344
+    ],
+    [
       "<nv_rs_codegen_audit::vram::VramOwner>::discover",
       344
     ],
     [
       "<nv_rs_codegen_audit::shared_bar2::SharedBar2<nv_rs_codegen_audit::fault_ring::Gv100Registers<nv_rs_codegen_audit::gpu::LockedGpuRegisters>>>::build",
-      344
-    ],
-    [
-      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
-      344
-    ],
-    [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::event",
-      344
+      328
     ],
     [
       "nv_rs_codegen_audit::ga10x_kchan::build_inner",
+      328
+    ],
+    [
+      "nv_rs_codegen_audit::wpr_shadow::audit::gather",
       328
     ],
     [
@@ -79,6 +75,10 @@
       312
     ],
     [
+      "nv_rs_codegen_audit::adapter_start::submit_pmu_sync::<dyn nv_rs_codegen_audit::pci::PmuStartupOwner<Context = usize>>",
+      312
+    ],
+    [
       "<nv_rs_core::mmu::engine_cache::EngineCache<22>>::discover_for::<nv_rs_codegen_audit::gpu::LockedGpuRegisters>",
       296
     ],
@@ -87,11 +87,11 @@
       296
     ],
     [
-      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::send_gmc_until",
-      280
+      "<nv_rs_codegen_audit::ga10x_gsp::Ga10xGsp>::check_gmc_posted_room",
+      296
     ]
   ],
-  "object_sha256": "681de69ae1e81a1da3c9df49f3320176e740a2d1f4da796dc89f77f45080019c",
+  "object_sha256": "90c47966e472dc7798da75f58b53a72f351b1144495f7f40f12cfd86d7544fea",
   "undefined_symbols": [
     "                 U __x86_indirect_thunk_r11",
     "                 U __x86_return_thunk",
@@ -102,6 +102,8 @@
     "                 U nv_rs_acpi_request_dnotifier",
     "                 U nv_rs_acpi_sync_initial",
     "                 U nv_rs_ada_tensor_unlock_log",
+    "                 U nv_rs_ada_tpc_drop_ms",
+    "                 U nv_rs_ada_tpc_unlock_log",
     "                 U nv_rs_boot_input_sha256",
     "                 U nv_rs_bringup_bar1",
     "                 U nv_rs_bringup_level",
@@ -120,6 +122,7 @@
     "                 U nv_rs_current_nice",
     "                 U nv_rs_current_start_time",
     "                 U nv_rs_current_tgid",
+    "                 U nv_rs_current_thread_token",
     "                 U nv_rs_current_uid",
     "                 U nv_rs_deferred_irq_lock",
     "                 U nv_rs_deferred_irq_unlock",
@@ -175,6 +178,7 @@
     "                 U nv_rs_gddr5x_timing_log",
     "                 U nv_rs_gddr5x_timing_map_copy",
     "                 U nv_rs_gddr5x_timing_profile",
+    "                 U nv_rs_gm107_cg",
     "                 U nv_rs_gm107_elcg",
     "                 U nv_rs_gp100_cold_fb",
     "                 U nv_rs_gp100_cold_post",
@@ -231,6 +235,8 @@
     "                 U nv_rs_hwmon_set_limits",
     "                 U nv_rs_hwmon_update_fan",
     "                 U nv_rs_hwmon_update_sample",
+    "                 U nv_rs_hwmon_worker_begin",
+    "                 U nv_rs_hwmon_worker_update",
     "                 U nv_rs_idle_pcie_gen",
     "                 U nv_rs_idle_pstate",
     "                 U nv_rs_idle_pstate_delay_s",
@@ -375,8 +381,10 @@
     "                 U nv_rs_rmapi_bar1_static_clear",
     "                 U nv_rs_rmapi_bar1_static_ready",
     "                 U nv_rs_rmapi_cancel_pgraph_rc_faults_for_inst",
+    "                 U nv_rs_rmapi_commit_runtime_bar1",
     "                 U nv_rs_rmapi_current_tgid",
     "                 U nv_rs_rmapi_drop_revoked_dmabuf_pins",
+    "                 U nv_rs_rmapi_dyn_bar1_cancel_quiesce_seq",
     "                 U nv_rs_rmapi_dyn_bar1_is_live",
     "                 U nv_rs_rmapi_dyn_bar1_ready",
     "                 U nv_rs_rmapi_engine_events",
@@ -400,6 +408,7 @@
     "                 U nv_rs_rmapi_kvfree",
     "                 U nv_rs_rmapi_kvzalloc",
     "                 U nv_rs_rmapi_lock_is_contended",
+    "                 U nv_rs_rmapi_lock_park_enabled",
     "                 U nv_rs_rmapi_node_lock",
     "                 U nv_rs_rmapi_node_trylock",
     "                 U nv_rs_rmapi_node_unlock",
@@ -471,11 +480,17 @@
     "                 U nv_rs_rmapi_pgraph_rc_reserve_slot",
     "                 U nv_rs_rmapi_purge_pgraph_rc_gpu",
     "                 U nv_rs_rmapi_put_tgid",
+    "                 U nv_rs_rmapi_quiesce_runtime_bar1_seq",
     "                 U nv_rs_rmapi_reclaimable_pool_pages",
+    "                 U nv_rs_rmapi_restore_runtime_bar1_seq",
     "                 U nv_rs_rmapi_retire_pci_dma",
+    "                 U nv_rs_rmapi_revoke_native_dmabufs",
     "                 U nv_rs_rmapi_revoke_runtime_userd",
+    "                 U nv_rs_rmapi_rollback_runtime_bar1_seq",
     "                 U nv_rs_rmapi_runtime_userd_ready",
+    "                 U nv_rs_rmapi_runtime_userd_ready_seq",
     "                 U nv_rs_rmapi_schedule_pgraph_rc_fault",
+    "                 U nv_rs_rmapi_schedule_revoke_lost",
     "                 U nv_rs_rmapi_set_gcx_support",
     "                 U nv_rs_rmapi_set_laptop_tgp_status",
     "                 U nv_rs_rmapi_set_power_cap_mw",
@@ -520,6 +535,7 @@
     "                 U nv_rs_thread_task_put",
     "                 U nv_rs_thread_unlock",
     "                 U nv_rs_unlock_ada_tensor",
+    "                 U nv_rs_unlock_ada_tpc",
     "                 U nv_rs_unlock_nvenc_sessions",
     "                 U nv_rs_unpriv_profiling",
     "                 U nv_rs_uvm_alloc_fault_ring",

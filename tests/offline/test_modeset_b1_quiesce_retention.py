@@ -141,6 +141,12 @@ static bool kms_free_memory_entry(struct nv_rs_kms_device *dev,
     free_memory_calls++;
     return true;
 }
+static void kms_bar1_restore_cursor_del_locked(struct nv_rs_kms_device *dev,
+                                               struct nv_rs_kms_mem_entry *entry)
+{
+    (void)dev;
+    (void)entry;
+}
 
 __include_retain__
 __include_process__
@@ -273,7 +279,7 @@ class TestB1QuiesceRetention(unittest.TestCase):
             modeset, r"return \(kep_quiesced && mem_freed\) \? 0 : -EBUSY;"
         )
         self.assertRegex(abi, r"int \(\*close_device\)\(struct nv_rs_kms_device \*dev\);")
-        self.assertIn("NV_RS_KMS_ABI_VERSION      8U", abi)
+        self.assertIn("NV_RS_KMS_ABI_VERSION      9U", abi)
         self.assertRegex(drm, r"close_rc = nv_kms\.close_device\(kms\);")
         self.assertIn("if (close_rc || nv_dev->kms_close_unconfirmed)", drm)
         self.assertIn("nv_rs_drm_retain_unconfirmed(nv_dev)", drm)

@@ -417,9 +417,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [extract_block(source, "struct nv_rs_drm_fb {", "\n};"),
                      extract_block(source, "static bool nv_rs_has_window(", "\n}"),
                      extract_block(source, "static bool nv_rs_import_scannable(", "\n}"),
-                     extract_block(source, "static bool nv_rs_pitch_aligned_64b(", "\n}"),
                      extract_block(source, "static int nv_rs_fb_validate_gem_kms(", "\n}"),
-                     extract_block(source, "static int nv_rs_fb_plane_size(", "\n}"),
                      extract_block(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
                      extract_block(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
                      extract_block(source, "static int nv_rs_plane_atomic_check(", "\n}")]

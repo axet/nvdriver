@@ -503,6 +503,7 @@ fn old_hs(release: Release, which: u8) -> Hs {
          sigs_off: parsed.sigs_off, patched: true }
 }
 
+@OWED_REPLY@
 struct Ga10xGsp {
     pci: *mut c_void,
     release: Release,
@@ -514,6 +515,7 @@ struct Ga10xGsp {
     frts: Hs,
     vbios: *mut u8,
     gmc: bool,
+    owed_ctrl: OwedReply,
 }
 
 impl Ga10xGsp {
@@ -522,7 +524,7 @@ impl Ga10xGsp {
             pci: 7usize as *mut c_void, release, fw_family: family, dma: LinuxDma,
             booter_load: old_hs(release, 0), booter_unload: old_hs(release, 1),
             fwsec_sb: unsafe { core::mem::zeroed() }, frts: unsafe { core::mem::zeroed() },
-            vbios: ptr::null_mut(), gmc: false,
+            vbios: ptr::null_mut(), gmc: false, owed_ctrl: OwedReply::None,
         }
     }
 
@@ -603,7 +605,7 @@ mod attach {
     use super::nv_rs_core::gpu::chip_arch::BootId;
     use core::{cell::Cell, ptr};
     use super::{c_void, fw, nv_rs_core, DmaError, Family as GspFirmwareChipFamily, Heap,
-                EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
+                OwedReply, EINVAL, EIO, EOPNOTSUPP, GSP_PAGE};
 
     const EACCES: i32 = -13;
     const EBUSY: i32 = -16;
@@ -685,7 +687,7 @@ mod attach {
         pci: *mut c_void, regs: Regs, dma: LinuxDma, dma_open: bool, bus_master: BootBusMaster,
         fw_family: GspFirmwareChipFamily, sysmem_flush: FlushPage, sysmem_flush_programmed: bool,
         gmc: bool, launch_reached: bool, suspend_gen: u64,
-        parked: fw::Parked, park_buf: Option<Box<[u8]>>,
+        parked: fw::Parked, park_buf: Option<Box<[u8]>>, owed_ctrl: OwedReply,
     }
     fn alloc_zeroed(bytes: usize) -> *mut u8 {
         assert_eq!(bytes, core::mem::size_of::<Ga10xGsp>());
@@ -1120,6 +1122,7 @@ def make_harness(source: str, image: str, core: str, pci: str, le: str, firmware
                 if re.search(rf"fn {name}\(", source)]
     replacements = {
         "@PARKED@": extract_item(core, r"^pub enum Parked\b"),
+        "@OWED_REPLY@": extract_item(source, r"^enum OwedReply\b"),
         "@ALLOC_STATE@": extract_item(source, r"^pub\(crate\) fn alloc_state\("),
         "@BOOT_FAILURE@": extract_item(source, r"^pub\(crate\) struct BootFailure\b"),
         "@BOOT_ENTRY@": extract_item(source, r"^pub\(crate\) fn boot\("),

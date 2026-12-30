@@ -64,6 +64,14 @@ struct mutex { pthread_mutex_t m; };
 static void mutex_init(struct mutex *m) { pthread_mutex_init(&m->m, NULL); }
 static void mutex_lock(struct mutex *m) { pthread_mutex_lock(&m->m); }
 static void mutex_unlock(struct mutex *m) { pthread_mutex_unlock(&m->m); }
+static unsigned long jiffies = 0UL;
+static inline bool time_after(unsigned long a, unsigned long b) { return (long)(b - a) < 0; }
+static bool kms_mutex_lock_until(struct mutex *m, unsigned long deadline)
+{
+    (void)deadline;
+    mutex_lock(m);
+    return true;
+}
 
 struct wait_queue_head {
     pthread_mutex_t m;
@@ -95,12 +103,15 @@ static void init_waitqueue_head(struct wait_queue_head *wq) {
 
 struct nv_rs_kms_bar1_revoker {
     struct list_head link;
-    void (*revoke)(struct nv_rs_kms_bar1_revoker *rev);
+    int (*revoke)(struct nv_rs_kms_bar1_revoker *rev, unsigned long deadline,
+                  bool permanent);
 };
 struct nv_rs_kms_memory {
     u64 size;
     bool is_vidmem;
     bool bar1_revoked;
+    bool bar1_suspended;
+    bool bar1_peer_suspended;
     u64 bar1_phys;
     u64 bar1_cookie;
     struct mutex bar1_lock;
@@ -134,7 +145,7 @@ struct zap_arg {
 };
 static void *zap_worker(void *p) {
     struct zap_arg *a = p;
-    kms_zap_mem_bar1_revokers(a->mem);
+    kms_zap_mem_bar1_revokers_until(a->mem, jiffies + 1000UL, true);
     a->finished = 1;
     return NULL;
 }
@@ -208,7 +219,7 @@ class TestModesetBar1VmapScope(unittest.TestCase):
                 "static bool kms_bar1_vmap_idle(",
                 "static int kms_fbdev_vmap(",
                 "static void kms_fbdev_vunmap(",
-                "static void kms_zap_mem_bar1_revokers(",
+                "static int kms_zap_mem_bar1_revokers_until(",
             )
         )
         with tempfile.TemporaryDirectory() as tmp:

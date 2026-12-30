@@ -1580,14 +1580,8 @@ static void nv_rs_gem_release_kms(struct nv_rs_gem_object *nv_gem, struct nv_rs_
 			nv_gem->bar1_revoker_attached = false;
 		}
 		mutex_unlock(&mem->bar1_revoke_lock);
-	} else {
-		nv_rs_gem_detach_bar1_revoker(nv_gem);
 	}
-	if (nv_gem->kind == NV_RS_GEM_PRIME_FENCE_CTX)
-		nv_rs_prime_fence_unmap_bar1(nv_gem);
-	if (nv_gem->is_fbdev_client)
-		nv_rs_fbdev_unmap_bar1(nv_gem);
-	nv_rs_gem_unmap_bar1_wc(nv_gem);
+	nv_rs_gem_detach_bar1_mappings(nv_gem);
 	nv_kms.free_memory(kms, mem);
 	nv_gem->kms_mem = NULL;
 }
@@ -5434,11 +5428,15 @@ static int nv_rs_fb_validate_gem_kms(struct nv_rs_drm_device *nv_dev,
 		return (gem->kind == NV_RS_GEM_DMABUF ||
 			gem->kind == NV_RS_GEM_USERMEMORY) ? 0 : -EINVAL;
 	}
-	if (!kms || gem->kms_disowned)
+	if (gem->kms_disowned)
 		return -ENODEV;
 	mem = READ_ONCE(gem->kms_mem);
 	if (!mem)
 		return -ENODEV;
+	/* An explicit layout can be registered on a detached KMS device without
+	 * reading kms_mem; only a live KMS device exposes the backing metadata. */
+	if (!kms)
+		return 0;
 	if (mem->no_scanout)
 		return -EOPNOTSUPP;
 	if (kepler && !mem->is_vidmem)
@@ -5597,18 +5595,6 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			ret = -ENOENT;
 			goto err_put_objs;
 		}
-		{
-			u64 min_size;
-
-			ret = nv_rs_fb_plane_size(nv_dev, mode_cmd, i,
-						  to_nv_gem(objs[i]),
-						  planes[i].height, planes[i].min_pitch,
-						  &min_size);
-			if (ret || min_size > objs[i]->size) {
-				ret = -EINVAL;
-				goto err_put_objs;
-			}
-		}
 		if (to_nv_gem(objs[i])->kind == NV_RS_GEM_DMABUF) {
 			struct sg_table *sgt = to_nv_gem(objs[i])->import_sgt;
 
@@ -5719,14 +5705,22 @@ static struct drm_framebuffer *nv_rs_fb_create(
 		nv_fb->plane_modifiers[i] = nv_fb->has_modifier ?
 			mode_cmd->modifier[i] : DRM_FORMAT_MOD_INVALID;
 	{
-		struct nv_rs_kms_device *kms;
-		int idx;
+		struct nv_rs_kms_device *kms = NULL;
+		bool need_kms = false;
+		int idx = 0;
 
 		/* ADDFB runs outside an nv_rs ioctl's drm_dev_enter(): the device and every
 		 * plane's KMS memory are read inside one section, and a detached backing
 		 * (no device or no KMS memory) is rejected. Lazy scanout binding runs for
-		 * every NVKMS plane, not only plane 0. */
-		kms = nv_rs_kms_enter(nv_dev, &idx);
+		 * every NVKMS plane, not only plane 0; foreign imports need no section. */
+		for (i = 0; i < num_planes; i++) {
+			if (to_nv_gem(objs[i])->kind == NV_RS_GEM_NVKMS) {
+				need_kms = true;
+				break;
+			}
+		}
+		if (need_kms)
+			kms = nv_rs_kms_enter(nv_dev, &idx);
 		ret = 0;
 		for (i = 0; i < num_planes; i++) {
 			ret = nv_rs_fb_validate_gem_kms(nv_dev, kms,
@@ -5734,7 +5728,8 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			if (ret)
 				break;
 		}
-		nv_rs_kms_exit(idx);
+		if (need_kms)
+			nv_rs_kms_exit(idx);
 		if (ret) {
 			kfree(nv_fb);
 			goto err_put_objs;

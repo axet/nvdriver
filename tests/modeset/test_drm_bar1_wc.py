@@ -37,7 +37,7 @@ class DrmBar1WriteCombined(unittest.TestCase):
         self.assertIn("\n\tnv_rs_gem_unmap_bar1_wc(nv_gem);", body("nv_rs_gem_detach_bar1_mappings"))
         self.assert_order(body("nv_rs_gem_release_kms"),
                           "nv_rs_gem_detach_bar1_mappings(nv_gem)",
-                          "nv_kms.free_memory(kms, nv_gem->kms_mem)")
+                          "nv_kms.free_memory(kms, mem)")
 
     def test_unmap_takes_the_mapping_once(self):
         self.assertRegex(body("nv_rs_gem_unmap_bar1_wc"),

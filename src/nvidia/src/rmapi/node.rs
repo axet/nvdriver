@@ -1441,61 +1441,63 @@ impl<const C: usize, const R: usize, A: RmAlloc> ControlNode<C, R, A> {
             return None;
         }
         let cmd = word(top, 8);
-        // 470 CE_GET_CAPS (0x20802a01, 16 bytes): params[8] is a user pointer to the
-        // 2-byte caps table; stock fills it through that pointer (`_nv038650rm`).
-        if cmd == 0x2080_2a01 && params.len() == 16 && word(params, 4) == 2 {
-            let ptr = quad(params, 8);
-            return (ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 2,
-            });
-        }
-        // 470 CLK_GET_PUBLIC_DOMAIN_INFO (0x2080100a, 16 bytes): params[8] points to
-        // `count` 16-byte public-domain records, read in and written back.
-        if cmd == crate::rmapi::gpu::CMD_CLK_470_0100A && params.len() == 16 {
-            let count = word(params, 4);
-            let ptr = quad(params, 8);
-            return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 16 * count as usize,
-            });
-        }
-        // 470 PERF_GET (0x20802016, 32 bytes): params[0x18] points to `count`
-        // (params[0x10]) 16-byte clock-domain records, read in and written back.
-        if cmd == crate::rmapi::gpu::CMD_PERF_470_2016 && params.len() == 32 {
-            let count = word(params, 0x10);
-            let ptr = quad(params, 0x18);
-            return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 16 * count as usize,
-            });
-        }
-        // 470 display caps queries take a user pointer in a 16-byte block and write
-        // the caps bytes through it (0x50700701: 1 byte; 0x00730101: 2 bytes).
-        if cmd == crate::rmapi::ctrl_ext8::CMD_DISP50_0701
-            && params.len() == 16
-            && word(params, 4) == 1
-        {
-            let ptr = quad(params, 8);
-            return (ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 1,
-            });
-        }
-        if cmd == crate::rmapi::ctrl_ext9::CMD_DISP73_0101
-            && params.len() == 16
-            && word(params, 0) == 2
-        {
-            let ptr = quad(params, 8);
-            return (ptr != 0).then_some(Nested {
-                input: ptr,
-                output: ptr,
-                len: 2,
-            });
+        if crate::rmapi::abi::current() == crate::rmapi::abi::Abi::R470 {
+            // 470 CE_GET_CAPS (0x20802a01, 16 bytes): params[8] is a user pointer to the
+            // 2-byte caps table; stock fills it through that pointer (`_nv038650rm`).
+            if cmd == 0x2080_2a01 && params.len() == 16 && word(params, 4) == 2 {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 2,
+                });
+            }
+            // 470 CLK_GET_PUBLIC_DOMAIN_INFO (0x2080100a, 16 bytes): params[8] points to
+            // `count` 16-byte public-domain records, read in and written back.
+            if cmd == crate::rmapi::gpu::CMD_CLK_470_0100A && params.len() == 16 {
+                let count = word(params, 4);
+                let ptr = quad(params, 8);
+                return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
+            }
+            // 470 PERF_GET (0x20802016, 32 bytes): params[0x18] points to `count`
+            // (params[0x10]) 16-byte clock-domain records, read in and written back.
+            if cmd == crate::rmapi::gpu::CMD_PERF_470_2016 && params.len() == 32 {
+                let count = word(params, 0x10);
+                let ptr = quad(params, 0x18);
+                return (count != 0 && count <= 64 && ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 16 * count as usize,
+                });
+            }
+            // 470 display caps queries take a user pointer in a 16-byte block and write
+            // the caps bytes through it (0x50700701: 1 byte; 0x00730101: 2 bytes).
+            if cmd == crate::rmapi::ctrl_ext8::CMD_DISP50_0701
+                && params.len() == 16
+                && word(params, 4) == 1
+            {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 1,
+                });
+            }
+            if cmd == crate::rmapi::ctrl_ext9::CMD_DISP73_0101
+                && params.len() == 16
+                && word(params, 0) == 2
+            {
+                let ptr = quad(params, 8);
+                return (ptr != 0).then_some(Nested {
+                    input: ptr,
+                    output: ptr,
+                    len: 2,
+                });
+            }
         }
         if cmd == channel::CMD_CHANNEL_LIST && params.len() == 24 {
             let count = word(params, 0);
