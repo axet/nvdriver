@@ -115,6 +115,9 @@ XAUTH=$(ls -1 "$RT"/.mutter-Xwaylandauth.* | head -1)
 user_env="env XDG_RUNTIME_DIR=$RT DBUS_SESSION_BUS_ADDRESS=unix:path=$RT/bus \
   WAYLAND_DISPLAY=$WNAME DISPLAY=$DISP XAUTHORITY=$XAUTH \
   XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome"
+wayland_env="env -u DISPLAY -u XAUTHORITY XDG_RUNTIME_DIR=$RT \
+  DBUS_SESSION_BUS_ADDRESS=unix:path=$RT/bus WAYLAND_DISPLAY=$WNAME \
+  XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome"
 x11_env="env -u WAYLAND_DISPLAY XDG_RUNTIME_DIR=$RT \
   DBUS_SESSION_BUS_ADDRESS=unix:path=$RT/bus DISPLAY=$DISP XAUTHORITY=$XAUTH"
 ```
@@ -150,21 +153,29 @@ Expected: `OpenGL renderer string: NVIDIA GeForce GT 750M/PCIe/SSE2`,
 `GL_VERSION = 4.6.0 NVIDIA 470.256.02`, animated gears and a ScreenCast/camera
 capture of the window.
 
-### Vulkan
+### Vulkan (Xwayland and native Wayland)
 
 ```sh
 runuser -u axet -- $user_env vulkaninfo --summary
 runuser -u axet -- $x11_env timeout 8 vkcube --gpu_number 1 --wsi xcb --c 10
+runuser -u axet -- $wayland_env __NV_PRIME_RENDER_OFFLOAD=1 \
+  timeout 12 vkcube --gpu_number 1 --wsi wayland --c 10
 ```
 
 Expected: `vulkaninfo` lists `NVIDIA GeForce GT 750M`, `driverInfo = 470.256.02`,
-API `1.2.175`; `vkcube` prints `Selected GPU 1: NVIDIA GeForce GT 750M` and exits
-0 after 10 frames. On this build, use Xwayland (`--wsi xcb`) for Vulkan/GL
-client windows: mutter reports zero-copy disabled for `/dev/dri/card1`, and a
-native-Wayland client swapchain can fail dmabuf import (`error 7: failed to
-import supplied dmabufs`).
+API `1.2.175`; both `vkcube` runs print `Selected GPU 1: NVIDIA GeForce GT 750M`
+and exit 0 after 10 frames, with no `vkCreateSwapchainKHR` assertion. Native
+Wayland needs `__NV_PRIME_RENDER_OFFLOAD=1` on this hybrid-host 470 stack:
+`libnvidia-vulkan-producer` calls `eglGetPlatformDisplay(EGL_PLATFORM_WAYLAND_KHR,
+..., EGL_TRACK_REFERENCES_KHR)`, and without the PRIME hint glvnd reaches Mesa
+instead of NVIDIA's external Wayland platform, making `vkCreateSwapchainKHR`
+return `VK_ERROR_INITIALIZATION_FAILED` (`-3`). `rustmark` sets the PRIME
+offload environment itself, so it does not need the variable on the command
+line. `vkcube`'s synthetic-engine window shows the same horizontal colour
+stripes on Xwayland and Wayland (the stub does not evaluate its cube shader);
+the important native-Wayland result is that the swapchain and scanout work.
 
-### Rustmark (OpenGL and Vulkan)
+### Rustmark (OpenGL and Vulkan; Xwayland and native Wayland)
 
 ```sh
 runuser -u axet -- $user_env rustmark --list-gpus
@@ -173,14 +184,20 @@ for be in vulkan gl; do
   runuser -u axet -- $x11_env timeout 25 rustmark --gpu 0 --backend $be \
     --preset quick --resolution 640x360 --window-size 1280x720 \
     --duration 12 --warmup 2 --json /tmp/rustmark-$be.json
+  runuser -u axet -- $wayland_env timeout 25 rustmark --gpu 0 --backend $be \
+    --preset quick --resolution 640x360 --duration 8 --warmup 1 \
+    --json /tmp/rustmark-wayland-$be.json
 done
 ```
 
 Expected: `rustmark --list-gpus` shows `[0] NVIDIA GeForce GT 750M` at
 `0000:01:00.0` (`driver 471.0.2.0`, VRAM 2.0 GiB), `--check` validates the
 SPIR-V shaders, and both backends write a JSON report with frames > 0 and FPS >
-0 (`OpenGL 3.3.0 NVIDIA 470.256.02` / `Vulkan 1.2.175`). Capture ScreenCast and
-webcam frames while the window is animating.
+0 (`OpenGL 3.3.0 NVIDIA 470.256.02` / `Vulkan 1.2.175`). The native-Wayland
+runs (`DISPLAY` absent) render through mutter's imported DMA-BUF scanout path
+staged into VRAM (SD-1951j). Capture ScreenCast and webcam frames while the
+window is animating; the ScreenCast should show the raymarched torus without
+stale frames or the `Zero-copy disabled for /dev/dri/card1` journal message.
 
 ### CUDA through hashcat
 
@@ -289,7 +306,7 @@ rm -f /run/greetd.run; systemctl reset-failed greetd; systemctl start greetd
 then re-run the resolution test and a short rustmark Vulkan run to confirm the
 desktop and GPU work after resume.
 
-## 5. Last full run (2026-12-30)
+## 5. Last full run (2026-12-30, Kepler DMA-BUF staging)
 
 Target boot `59cbd5f7-e2e8-4b8c-96e9-c14620207d06`, kernel
 `7.3.4+deb13-amd64`, modules:
@@ -297,10 +314,14 @@ Target boot `59cbd5f7-e2e8-4b8c-96e9-c14620207d06`, kernel
 - `nvidia_rs.ko` `4791fe35278bb7a4b309a7cf99464c2e`
 - `nvidia_rs_dma_retention.ko` `bbbc55ff179dd14982c956ff43b89ab6`
 - `nvidia_rs_modeset.ko` `4dbe26f0d22cc29be54c5b59ca245597`
-- `nvidia_rs_drm.ko` `d8bf9345f761ee287a847846761f6bae`
+- `nvidia_rs_drm.ko` `bcbd3a0fd67c8850d6f413fe69e37392`
 
-All checks passed on that boot without a reboot (`SUITE_DONE fail=0` in the
-suite log; `tainted=12801`, no D-state GPU task before/after each phase):
+The new `nvidia_rs_drm.ko` was deployed without a reboot by stopping
+greetd/GNOME, unbinding fbcon, `rmmod`/`insmod nvidia_rs_drm.ko modeset=1
+fbdev=1` and restarting greetd (old modules backed up in
+`/root/nvdriver-new-20261230-112450/`). All checks passed on that boot
+(`SUITE_DONE fail=0` in the suite log; `tainted=12801`, no D-state GPU task
+before/after each phase):
 
 - GNOME Wayland session on `eDP-1`, `is-builtin: True`; resolution switched
   1440x900 <-> 2880x1800 and restored; mutter GAMMA_LUT and Night Light gamma
@@ -308,22 +329,31 @@ suite log; `tainted=12801`, no D-state GPU task before/after each phase):
 - OpenGL: `NVIDIA GeForce GT 750M/PCIe/SSE2`, `4.6.0 NVIDIA 470.256.02`;
   Vulkan: `NVIDIA GeForce GT 750M`, driver `470.256.02`; `vkcube --wsi xcb`
   exits 0.
-- Rustmark: Vulkan 57 frames / OpenGL 183 frames (12 s quick runs), both JSON
-  reports valid, visible window captured.
+- Rustmark: Xwayland Vulkan 180 frames / OpenGL 242 frames (12 s quick runs),
+  both JSON reports valid. Native-Wayland (no `DISPLAY`) Vulkan 53 frames /
+  OpenGL 57 frames (8 s runs), both ScreenCast captures show the raymarched
+  torus; native-Wayland `vkcube --gpu_number 1 --wsi wayland` (with
+  `__NV_PRIME_RENDER_OFFLOAD=1`) exits 0 and its capture matches the Xwayland
+  output. No mutter `Zero-copy disabled for /dev/dri/card1` or `fb_create ...
+  failed -95` messages were logged after the reload; the former
+  `/etc/environment.d/10-clutter-paint.conf` workaround is moved to
+  `/root/10-clutter-paint.conf.disabled`.
 - CUDA: `cuInit`/context smoke OK; `hashcat -I` reports CUDA 11.4, 925 MHz,
   1999 MB; `hashcat --self-test-disable -b -m 0 --backend-devices 1` exits 0 at
-  10644.6 MH/s.
+  10641.7 MH/s.
 - KMS/fbdev: 23-phase pattern sweep produced 46 camera frames; bars/bw score 8/8
-  `WYCGMRBK` / `WKWKWKWK`, stripes/checkers/ramp/ruler/bottom patterns match
-  the run-113/114 analysis. Direct DRM 256-entry gamma LUT changed
-  `rmid=32896 -> 14386 -> 32896`, with dark/restored camera captures matching
-  the ramp.
+  `WYCGMRBK` / `WKWKWKWK`; checkers, stripes, ramp, ruler, bottom-row and
+  padding patterns match the prior analysis. Direct DRM 256-entry gamma LUT
+  changed `rmid=32896 -> 14386 -> 32896`, with dark/restored camera captures
+  matching the ramp.
 - Real S3: same boot ID, uptime advanced +26 s, taint unchanged,
   `Kepler B1 restored after resume` and `PM: suspend exit` in dmesg; camera
-  before/after frames match; GNOME restarted, eDP/resolution and rustmark
-  Vulkan still passed post-resume.
+  before/after frames show the bars pattern; GNOME restarted, eDP/resolution
+  and rustmark Vulkan (75 frames) still passed post-resume.
 
-Artifacts for that run are in
-`evidence/kepler-470/full-hardware-test-20261230/` (and `gamma-clean/` for the
-neutral-baseline gamma captures). Raw 46 camera PPM frames are stored under
-`frames/` and summarized in `pattern-analysis.txt`.
+Artifacts for this run are in
+`evidence/kepler-470/full-hardware-test-20261230-wayland/`. Raw 46 camera PPM
+frames are stored under `frames/` and summarized in `pattern-analysis.txt`.
+The earlier pre-DMA-BUF-staging run is retained in
+`evidence/kepler-470/full-hardware-test-20261230/` (and `gamma-clean/` for its
+neutral-baseline gamma captures).

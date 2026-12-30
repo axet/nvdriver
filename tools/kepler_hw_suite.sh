@@ -3,9 +3,9 @@
 #
 # Runs on the target as root with nvidia_rs + nvidia_rs_modeset + nvidia_rs_drm
 # already loaded and a GNOME Wayland session active.  Exercises:
-#   - GNOME/eDP-1 built-in connector, resolution switch/restore, GLX, Vulkan,
-#     rustmark OpenGL/Vulkan, CUDA via hashcat and color correction (gamma +
-#     Night Light);
+#   - GNOME/eDP-1 built-in connector, resolution switch/restore, GLX, Vulkan
+#     (Xwayland and native Wayland), native-Wayland rustmark OpenGL/Vulkan,
+#     CUDA via hashcat and color correction (gamma + Night Light);
 #   - toggling to fbdev: KMS/fbdev commit, full 23-phase camera pattern sweep,
 #     direct DRM gamma LUT set/restore;
 #   - real S3 suspend/resume with same boot_id, B1 restore and visible pattern;
@@ -123,6 +123,13 @@ user_x11() {
 		DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
 		DISPLAY="$DISP" XAUTHORITY="$XAUTH" XDG_SESSION_TYPE=x11 "$@"
 }
+user_wayland() {
+	refresh_session_env
+	runuser -u "$USER_NAME" -- env -u DISPLAY -u XAUTHORITY \
+		XDG_RUNTIME_DIR="$RT" DBUS_SESSION_BUS_ADDRESS="unix:path=$RT/bus" \
+		WAYLAND_DISPLAY="$WNAME" XDG_SESSION_TYPE=wayland \
+		XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_DESKTOP=gnome "$@"
+}
 stop_gnome() {
 	pretty "--- stopping greetd/GNOME $(date -Is) ---"
 	timeout 20 systemctl stop greetd.service 2>/dev/null || true
@@ -146,6 +153,9 @@ stop_gnome() {
 	done
 	timeout 5 chvt 1 2>/dev/null || true
 	pretty "gnome stopped after ${i}s holders=$(fuser "$DRM_NODE" 2>&1 | tr '\n' ' ')"
+	# Session teardown can leave the panel backlight blanked; the fbdev/KMS
+	# camera checks need the panel lit at the suite's target brightness.
+	bl_set "$BLTARGET"
 }
 start_gnome() {
 	pretty "--- starting greetd/GNOME $(date -Is) ---"
@@ -154,7 +164,7 @@ start_gnome() {
 		rm -f /run/greetd.run /run/user/$U/wayland-* /tmp/.X11-unix/X* /tmp/.X*-lock 2>/dev/null || true
 	}
 	systemctl reset-failed greetd.service 2>/dev/null || true
-	timeout 20 systemctl start greetd.service
+	timeout 20 systemctl restart greetd.service
 	i=0
 	while [ $i -lt 60 ]; do
 		refresh_session_env
@@ -297,6 +307,52 @@ if [ $rc_list -eq 0 ] && [ $rc_check -eq 0 ] &&
 	result PASS rustmark-enum "list-gpus + shader check"
 else
 	result FAIL rustmark-enum "list_rc=$rc_list check_rc=$rc_check"
+fi
+
+# Native-Wayland clients: imported DMA-BUF scanout through the Kepler staging
+# allocation (SD-1951j).  Keep DISPLAY/XAUTHORITY out so winit picks Wayland.
+for BE in vulkan gl; do
+	JSON="$OUT/rustmark-wayland-$BE.json"
+	LOG="$OUT/rustmark-wayland-$BE.log"
+	user_wayland timeout 25 rustmark --gpu 0 --backend "$BE" --preset quick \
+		--resolution 640x360 --duration 8 --warmup 1 --json "$JSON" > "$LOG" 2>&1 &
+	RPID=$!
+	sleep 4
+	capture_screen "rustmark-wayland-$BE"
+	wait "$RPID" 2>/dev/null
+	rc_wl=$?
+	if [ $rc_wl -eq 0 ] && [ -s "$JSON" ] &&
+	   [ -s "$OUT/rustmark-wayland-$BE.png" ] &&
+	   python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); r=d["results"]; sys.exit(0 if r["frames"]>0 and r["average_fps"]>0 else 1)' "$JSON"; then
+		result PASS "rustmark-wayland-$BE" "frames=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["results"]["frames"])' "$JSON")"
+	else
+		result FAIL "rustmark-wayland-$BE" "rc=$rc_wl see $LOG"
+	fi
+done
+
+# 470's Vulkan Wayland WSI creates its EGL platform display with
+# EGL_TRACK_REFERENCES_KHR; on a hybrid host glvnd reaches NVIDIA's external
+# Wayland platform only with PRIME offload requested.
+user_wayland env __NV_PRIME_RENDER_OFFLOAD=1 timeout 12 vkcube \
+	--gpu_number 1 --wsi wayland --c 10 > "$OUT/vkcube-wayland.log" 2>&1
+rc_wv=$?
+if [ $rc_wv -eq 0 ] && ! grep -q "Assertion" "$OUT/vkcube-wayland.log" &&
+   grep -q "Selected GPU 1: NVIDIA GeForce GT 750M" "$OUT/vkcube-wayland.log"; then
+	user_wayland env __NV_PRIME_RENDER_OFFLOAD=1 vkcube --gpu_number 1 \
+		--wsi wayland --c 100000 > "$OUT/vkcube-wayland-capture.log" 2>&1 &
+	WPID=$!
+	sleep 3
+	capture_screen vkcube-wayland
+	kill "$WPID" 2>/dev/null || true
+	pkill -TERM -u "$U" -x vkcube 2>/dev/null || true
+	wait "$WPID" 2>/dev/null || true
+	if [ -s "$OUT/vkcube-wayland.png" ]; then
+		result PASS vulkan-wayland "vkcube GPU1 NVIDIA native Wayland + capture"
+	else
+		result FAIL vulkan-wayland "native Wayland capture missing"
+	fi
+else
+	result FAIL vulkan-wayland "rc=$rc_wv see vkcube-wayland.log"
 fi
 
 # CUDA: cuInit/context smoke + hashcat CUDA device enumeration and MD5 benchmark.
@@ -465,6 +521,7 @@ TAINT_AFTER=$(cat /proc/sys/kernel/tainted)
 if ! grep -q ' /sys/firmware/efi/efivars ' /proc/mounts 2>/dev/null; then
 	mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
 fi
+bl_set "$BLTARGET"
 shotjpg "$OUT/s3-after.jpg"
 dmesg | tail -n 500 > "$OUT/dmesg-s3.txt" 2>&1
 pretty "S3 rc=$S3RC before_boot=$BOOT_BEFORE after_boot=$BOOT_AFTER before_up=$UP_BEFORE after_up=$UP_AFTER taint_before=$TAINT_BEFORE taint_after=$TAINT_AFTER"

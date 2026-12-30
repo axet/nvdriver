@@ -3132,6 +3132,7 @@ struct nv_rs_drm_gpu_caps { bool display_present; u32 window_channel_class; u8 i
 struct nv_rs_drm_device {
     struct drm_device *dev;
     struct pci_dev *pdev;
+    u32 gpu_id;
     struct nv_rs_drm_gpu_caps caps;
 };
 struct drm_file { void *filp; };
@@ -3188,6 +3189,9 @@ static int ioremap_calls = 0;
 static int iounmap_calls = 0;
 static int zap_calls = 0;
 static int prime_export_calls = 0;
+static int generic_prime_export_calls = 0;
+static int custom_dmabuf_export_calls = 0;
+static bool mock_shadow_supported = false;
 static int live_kms_mems = 0;
 static int free_memory_calls = 0;
 static int tracked_gems = 0;
@@ -3270,6 +3274,7 @@ static void nv_rs_prime_fence_unmap_bar1(struct nv_rs_gem_object *nv_gem) {
 static struct dma_buf *drm_gem_prime_export(struct drm_gem_object *obj, int flags) {
     (void)obj; (void)flags;
     prime_export_calls++;
+    generic_prime_export_calls++;
     return &mock_dmabuf;
 }
 static int drm_gem_create_mmap_offset(struct drm_gem_object *obj) {
@@ -3280,11 +3285,16 @@ static struct dma_buf *drm_gem_dmabuf_export(struct drm_device *dev,
                                              struct dma_buf_export_info *exp) {
     (void)dev; (void)exp;
     prime_export_calls++;
+    custom_dmabuf_export_calls++;
     return &mock_dmabuf;
 }
 static void dma_buf_put(struct dma_buf *dmabuf) { (void)dmabuf; }
 static bool nv_rs_vidmem_is_bar1_revoked(struct nv_rs_kms_memory *mem) {
     return !mem || mem->bar1_revoked;
+}
+static bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id) {
+    (void)gpu_id;
+    return mock_shadow_supported;
 }
 static struct nv_rs_dmabuf_priv *nv_rs_dmabuf_ext_register(
     struct pci_dev *pdev, struct dma_buf *dmabuf, loff_t offset, loff_t size) {
@@ -3858,6 +3868,34 @@ int run_fbdev_ttm_tests(void) {
     drm_gem_object_put(&fb_gem->base);
     if (kms_enter_depth != 0 || live_kms_mems != 0 || tracked_gems != 0)
         return 71;
+
+    /* 15. Synthetic Kepler shadow-exports use generic PRIME export so
+     *     nv_rs_gem_get_sg_table() exposes the shadow pages (SD-1951i). */
+    reset_create_tracking();
+    memset(&args, 0, sizeof(args));
+    args.width = 1024;
+    args.height = 768;
+    args.bpp = 32;
+    if (nv_rs_dumb_create(&user_fp, &dev, &args) != 0)
+        return 72;
+    user_gem = last_created_gem;
+    if (!user_gem || !user_gem->kms_mem->is_vidmem)
+        return 73;
+    {
+        int prev_generic = generic_prime_export_calls;
+        int prev_custom = custom_dmabuf_export_calls;
+
+        mock_shadow_supported = true;
+        if (nv_rs_gem_prime_export(&user_gem->base, 0) != &mock_dmabuf)
+            return 74;
+        mock_shadow_supported = false;
+        if (generic_prime_export_calls != prev_generic + 1 ||
+            custom_dmabuf_export_calls != prev_custom)
+            return 75;
+    }
+    drm_gem_object_put(&user_gem->base);
+    if (kms_enter_depth != 0 || live_kms_mems != 0 || tracked_gems != 0)
+        return 76;
     return 0;
 }
 

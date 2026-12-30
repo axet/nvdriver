@@ -62,6 +62,7 @@ typedef uint64_t u64;
 #define kfree free
 #define pr_info_ratelimited(...) ((void)0)
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) do { (x) = (v); } while (0)
 #define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 
 struct nv_rs_kms_head_commit {
@@ -100,6 +101,9 @@ struct scatterlist { u64 len; };
 struct sg_table { unsigned int nents; struct scatterlist *sgl; };
 enum nv_rs_gem_kind { NV_RS_GEM_NVKMS = 0, NV_RS_GEM_DMABUF = 1, NV_RS_GEM_USERMEMORY = 2 };
 struct nv_rs_kms_device { int dummy; };
+struct mutex { int locked; };
+static void mutex_lock(struct mutex *m) { m->locked = 1; }
+static void mutex_unlock(struct mutex *m) { m->locked = 2; }
 struct nv_rs_kms_memory {
     u8 block_linear;
     u8 is_vidmem;
@@ -108,6 +112,9 @@ struct nv_rs_kms_memory {
     u32 surface_layout;
     u32 log2_gobs_per_block_y;
     u32 pitch_in_blocks;
+    u64 size;
+    u64 bar1_phys;
+    u64 vram_offset;
 };
 #include "nv_rs_surface_valid.h"
 #define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
@@ -132,6 +139,7 @@ struct nv_rs_drm_fb {
 };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
+    struct mutex gem_lock;
     u64 modifiers[8];
     struct {
         uint8_t display_present;
@@ -160,9 +168,21 @@ static u64 drm_format_info_min_pitch(const struct drm_format_info *fmt,
     (void)plane;
     return (u64)(fmt && fmt->cpp ? fmt->cpp : 4U) * (u64)width;
 }
+static struct nv_rs_kms_memory *mock_alloc_memory(struct nv_rs_kms_device *dev, u64 size,
+                                                   u8 block_linear, u8 compressible, u32 flags) {
+    (void)dev; (void)block_linear; (void)compressible; (void)flags; (void)size;
+    return NULL;
+}
+static void mock_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+    (void)dev; (void)mem;
+}
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
-} nv_kms = { .prepare_scanout = NULL };
+    struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *, u64, u8, u8, u32);
+    void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+} nv_kms = { .prepare_scanout = NULL,
+             .alloc_memory = mock_alloc_memory,
+             .free_memory = mock_free_memory };
 static const int nv_rs_fb_funcs = 0;
 static struct nv_rs_kms_device live_kms_dev = { 1 };
 #include "drm_kms_srcu_test.h"
@@ -1012,6 +1032,7 @@ class TestModesetPlaneSrcRect(unittest.TestCase):
                 extract_function(modeset_src, "static int nvdisp_win_resolve_src_rect("),
                 extract_function(drm_src, "static bool nv_rs_has_window("),
                 extract_function(drm_src, "static bool nv_rs_import_scannable("),
+                extract_function(drm_src, "static int nv_rs_gem_kepler_import_prepare("),
                 extract_function(drm_src, "static int nv_rs_fb_validate_gem_kms("),
                 extract_function(drm_src, "static int nv_rs_drm_resolve_fb_layout("),
                 extract_function(drm_src, "static struct drm_framebuffer *nv_rs_fb_create("),

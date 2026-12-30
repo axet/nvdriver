@@ -561,6 +561,8 @@ struct nv_rs_gem_object {
 	struct mm_struct *pinned_mm;
 	/* Imported DMA-BUF sg_table */
 	struct sg_table *import_sgt;
+	/* Imported DMA-BUF whose attachment owns import_sgt while this object lives. */
+	struct dma_buf *import_dmabuf;
 	/* Single-segment DMA mapping for forced-sysmem in-kernel scanout (e.g. fbdev=1 on C9+) */
 	struct sg_table *fbdev_sgt;
 	/* Fence context backing (SEMSURF / PRIME fence ctx) */
@@ -1657,6 +1659,7 @@ static void nv_rs_gem_free_object(struct drm_gem_object *obj)
 	} else if (nv_gem->kind == NV_RS_GEM_DMABUF) {
 		drm_prime_gem_destroy(obj, nv_gem->import_sgt);
 		nv_gem->import_sgt = NULL;
+		nv_gem->import_dmabuf = NULL;
 	} else if (nv_gem->kind == NV_RS_GEM_FENCE_CTX) {
 		mutex_destroy(&nv_gem->fence_ctx_lifecycle_lock);
 		mutex_destroy(&nv_gem->fence_signal_mutex);
@@ -1821,6 +1824,127 @@ out:
 	return sgt;
 }
 
+/* The synthetic Kepler GPU only scans video memory.  A Kepler framebuffer imported from another
+ * device therefore gets a private linear VRAM staging allocation; each commit copies the
+ * imported DMA-BUF into its BAR1 range before the display engine fetches it (stock divergence
+ * SD-1951j).  The staging memory is carried as the GEM object's kms_mem so the normal KMS
+ * memory ownership, teardown and hardware-reference paths apply unchanged. */
+static int nv_rs_gem_kepler_import_prepare(struct nv_rs_drm_device *nv_dev,
+					   struct nv_rs_kms_device *kms,
+					   struct nv_rs_gem_object *nv_gem)
+{
+	struct nv_rs_kms_memory *mem;
+
+	if (!nv_dev || !nv_gem || nv_gem->kind != NV_RS_GEM_DMABUF ||
+	    nv_dev->caps.disp_class != 0x9170U)
+		return 0;
+	if (!kms)
+		return -ENODEV;
+	if (READ_ONCE(nv_gem->kms_mem))
+		return 0;
+	if (!nv_gem->base.size)
+		return -EINVAL;
+	mutex_lock(&nv_dev->gem_lock);
+	if (!nv_gem->kms_mem) {
+		mem = nv_kms.alloc_memory(kms, nv_gem->base.size, 0U, 0U, 0U);
+		if (!mem) {
+			mutex_unlock(&nv_dev->gem_lock);
+			return -ENOMEM;
+		}
+		if (!mem->is_vidmem || mem->no_scanout || !mem->bar1_phys ||
+		    mem->size < nv_gem->base.size) {
+			nv_kms.free_memory(kms, mem);
+			mutex_unlock(&nv_dev->gem_lock);
+			return -EOPNOTSUPP;
+		}
+		WRITE_ONCE(nv_gem->kms_mem, mem);
+	}
+	mutex_unlock(&nv_dev->gem_lock);
+	return 0;
+}
+
+/* Map the staging allocation's BAR1 range under bar1_lock.  Returns 1 with the lock held on
+ * success, 0 when the aperture is unavailable (skip the copy), or a negative error. */
+static int nv_rs_gem_kepler_bar1_lock(struct nv_rs_gem_object *nv_gem,
+				      struct nv_rs_kms_memory *mem,
+				      void __iomem **io)
+{
+	mutex_lock(&mem->bar1_lock);
+	if (mem->bar1_revoked || mem->bar1_suspended || !mem->bar1_phys) {
+		mutex_unlock(&mem->bar1_lock);
+		*io = NULL;
+		return 0;
+	}
+	if (!nv_gem->bar1_wc) {
+		nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
+		if (!nv_gem->bar1_wc) {
+			mutex_unlock(&mem->bar1_lock);
+			return -ENOMEM;
+		}
+	}
+	*io = nv_gem->bar1_wc;
+	return 1;
+}
+
+static int nv_rs_gem_kepler_import_sync_bar1(struct nv_rs_gem_object *nv_gem)
+{
+	struct nv_rs_drm_device *nv_dev;
+	struct nv_rs_kms_memory *mem;
+	struct dma_buf *dmabuf;
+	struct sg_table *sgt;
+	struct scatterlist *sg;
+	void __iomem *io = NULL;
+	unsigned int i;
+	size_t copied = 0;
+	u64 size;
+	int ret;
+
+	if (!nv_gem || nv_gem->kind != NV_RS_GEM_DMABUF)
+		return 0;
+	nv_dev = nv_gem->nv_dev;
+	if (!nv_dev || nv_dev->caps.disp_class != 0x9170U)
+		return 0;
+	mem = READ_ONCE(nv_gem->kms_mem);
+	dmabuf = nv_gem->import_dmabuf;
+	sgt = nv_gem->import_sgt;
+	if (!mem || !mem->is_vidmem || mem->no_scanout)
+		return -EOPNOTSUPP;
+	if (!dmabuf || !sgt || !sgt->sgl || !sgt->nents)
+		return -EINVAL;
+	size = nv_gem->base.size;
+	if (!size || size > mem->size)
+		return -EINVAL;
+	ret = dma_buf_begin_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	if (ret)
+		return ret;
+	ret = nv_rs_gem_kepler_bar1_lock(nv_gem, mem, &io);
+	if (ret <= 0) {
+		dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+		return ret;
+	}
+	ret = 0;
+	for_each_sgtable_sg(sgt, sg, i) {
+		size_t len;
+
+		if (copied >= size)
+			break;
+		len = (size_t)min_t(u64, (u64)sg->length, size - copied);
+		if (!sg_page(sg)) {
+			ret = -EOPNOTSUPP;
+			break;
+		}
+		memcpy_toio(io + copied, sg_virt(sg), len);
+		copied += len;
+	}
+	if (!ret && copied != size)
+		ret = -EINVAL;
+	mutex_unlock(&mem->bar1_lock);
+	dma_buf_end_cpu_access(dmabuf, DMA_FROM_DEVICE);
+	if (!ret)
+		mb();
+	return ret;
+}
+
 /* The synthetic Kepler GPU writes video memory into the sparse shadow, while the real
  * display engine fetches pixels through BAR1. Copy the committed buffers into BAR1
  * before programming the head/cursor (stock divergence SD-1951f). fbdev keeps its own
@@ -1829,11 +1953,15 @@ static int nv_rs_gem_kepler_shadow_sync_bar1(struct nv_rs_gem_object *nv_gem)
 {
 	struct nv_rs_kms_memory *mem;
 	struct nv_rs_drm_device *nv_dev;
-	void __iomem *io;
+	void __iomem *io = NULL;
 	u64 i, pages, size;
 	int ret;
 
-	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS || nv_gem->is_fbdev_client)
+	if (!nv_gem)
+		return 0;
+	if (nv_gem->kind == NV_RS_GEM_DMABUF)
+		return nv_rs_gem_kepler_import_sync_bar1(nv_gem);
+	if (nv_gem->kind != NV_RS_GEM_NVKMS || nv_gem->is_fbdev_client)
 		return 0;
 	nv_dev = nv_gem->nv_dev;
 	if (!nv_dev || nv_dev->caps.disp_class != 0x9170U)
@@ -1851,19 +1979,9 @@ static int nv_rs_gem_kepler_shadow_sync_bar1(struct nv_rs_gem_object *nv_gem)
 		return ret;
 	size = nv_gem->base.size;
 	pages = READ_ONCE(nv_gem->kepler_shadow_pages);
-	mutex_lock(&mem->bar1_lock);
-	if (mem->bar1_revoked || !mem->bar1_phys) {
-		mutex_unlock(&mem->bar1_lock);
-		return 0;
-	}
-	if (!nv_gem->bar1_wc) {
-		nv_gem->bar1_wc = ioremap_wc(mem->bar1_phys, mem->size);
-		if (!nv_gem->bar1_wc) {
-			mutex_unlock(&mem->bar1_lock);
-			return -ENOMEM;
-		}
-	}
-	io = nv_gem->bar1_wc;
+	ret = nv_rs_gem_kepler_bar1_lock(nv_gem, mem, &io);
+	if (ret <= 0)
+		return ret;
 	for (i = 0; i < pages; i++) {
 		u64 off = i << PAGE_SHIFT;
 		u32 len = (u32)min_t(u64, PAGE_SIZE, size - off);
@@ -1919,8 +2037,12 @@ static struct sg_table *nv_rs_gem_get_sg_table(struct drm_gem_object *obj)
 		if (mem) {
 			if (mem->pages)
 				sgt = drm_prime_pages_to_sg(obj->dev, mem->pages, mem->page_count);
-			else if (mem->is_vidmem)
+			else if (mem->is_vidmem &&
+				 nv_gem->nv_dev &&
+				 nv_rs_modeset_kepler_shadow_supported(nv_gem->nv_dev->gpu_id))
 				sgt = nv_rs_gem_kepler_shadow_sg_table(obj, nv_gem, mem);
+			else if (mem->is_vidmem)
+				sgt = ERR_PTR(-EOPNOTSUPP);
 			else
 				sgt = ERR_PTR(-EINVAL);
 		}
@@ -2766,7 +2888,12 @@ static struct dma_buf *nv_rs_gem_prime_export(struct drm_gem_object *obj, int fl
 			return ERR_PTR(-ENODEV);
 		}
 		mem = nv_gem->kms_mem;
-		if (mem && mem->is_vidmem && !mem->pages) {
+		/* A synthetic Kepler VRAM allocation is backed by the sparse shadow
+		 * pages, not by a real BAR1 aperture: keep the generic PRIME export so
+		 * its ordinary pages are exported through get_sg_table (SD-1951i). */
+		if (mem && mem->is_vidmem && !mem->pages &&
+		    (!nv_gem->nv_dev ||
+		     !nv_rs_modeset_kepler_shadow_supported(nv_gem->nv_dev->gpu_id))) {
 			DEFINE_DMA_BUF_EXPORT_INFO(exp);
 			struct nv_rs_vidmem_dmabuf_entry *entry;
 			struct nv_rs_dmabuf_priv *priv;
@@ -2981,6 +3108,7 @@ static struct drm_gem_object *nv_rs_gem_prime_import_sg_table(
 	nv_gem->nv_dev = nv_dev;
 	nv_gem->kind = NV_RS_GEM_DMABUF;
 	nv_gem->import_sgt = sgt;
+	nv_gem->import_dmabuf = attach ? attach->dmabuf : NULL;
 	nv_gem->base.funcs = &nv_rs_gem_object_funcs;
 
 	ret = drm_gem_object_init(dev, &nv_gem->base, attach->dmabuf->size);
@@ -5367,10 +5495,16 @@ static bool nv_rs_has_window(const struct nv_rs_drm_device *nv_dev)
 static bool nv_rs_import_scannable(const struct nv_rs_drm_device *nv_dev,
 				   const struct nv_rs_gem_object *nv_gem)
 {
-	if (nv_gem->kind == NV_RS_GEM_DMABUF)
+	if (nv_gem->kind == NV_RS_GEM_DMABUF) {
+		/* Kepler B1 scanouts a DMA-BUF through a private VRAM staging copy
+		 * (SD-1951j), so any segment count is scannable there. */
+		if (nv_dev->caps.disp_class == 0x9170U)
+			return nv_gem->import_sgt && nv_gem->import_sgt->nents &&
+			       nv_gem->import_sgt->sgl;
 		return nv_gem->import_sgt->nents == 1 &&
 		       (!nv_rs_has_window(nv_dev) ||
 			nv_dev->caps.window_channel_class >= 0xc97eU);
+	}
 	return !nv_rs_has_window(nv_dev);
 }
 
@@ -5423,8 +5557,11 @@ static int nv_rs_fb_validate_gem_kms(struct nv_rs_drm_device *nv_dev,
 	if (!gem)
 		return -EINVAL;
 	if (gem->kind != NV_RS_GEM_NVKMS) {
-		if (kepler)
-			return -EOPNOTSUPP;
+		if (kepler) {
+			if (gem->kind != NV_RS_GEM_DMABUF)
+				return -EOPNOTSUPP;
+			return READ_ONCE(gem->kms_mem) ? 0 : -ENODEV;
+		}
 		return (gem->kind == NV_RS_GEM_DMABUF ||
 			gem->kind == NV_RS_GEM_USERMEMORY) ? 0 : -EINVAL;
 	}
@@ -5706,15 +5843,20 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			mode_cmd->modifier[i] : DRM_FORMAT_MOD_INVALID;
 	{
 		struct nv_rs_kms_device *kms = NULL;
+		bool kepler = nv_dev->caps.disp_class == 0x9170U;
 		bool need_kms = false;
 		int idx = 0;
 
 		/* ADDFB runs outside an nv_rs ioctl's drm_dev_enter(): the device and every
 		 * plane's KMS memory are read inside one section, and a detached backing
 		 * (no device or no KMS memory) is rejected. Lazy scanout binding runs for
-		 * every NVKMS plane, not only plane 0; foreign imports need no section. */
+		 * every NVKMS plane, not only plane 0; Kepler imports get their staging
+		 * VRAM allocation here too, while other foreign imports need no section. */
 		for (i = 0; i < num_planes; i++) {
-			if (to_nv_gem(objs[i])->kind == NV_RS_GEM_NVKMS) {
+			struct nv_rs_gem_object *gem = to_nv_gem(objs[i]);
+
+			if (gem->kind == NV_RS_GEM_NVKMS ||
+			    (kepler && gem->kind == NV_RS_GEM_DMABUF)) {
 				need_kms = true;
 				break;
 			}
@@ -5723,8 +5865,14 @@ static struct drm_framebuffer *nv_rs_fb_create(
 			kms = nv_rs_kms_enter(nv_dev, &idx);
 		ret = 0;
 		for (i = 0; i < num_planes; i++) {
-			ret = nv_rs_fb_validate_gem_kms(nv_dev, kms,
-							to_nv_gem(objs[i]), true);
+			struct nv_rs_gem_object *gem = to_nv_gem(objs[i]);
+
+			if (kepler && gem->kind == NV_RS_GEM_DMABUF) {
+				ret = nv_rs_gem_kepler_import_prepare(nv_dev, kms, gem);
+				if (ret)
+					break;
+			}
+			ret = nv_rs_fb_validate_gem_kms(nv_dev, kms, gem, true);
 			if (ret)
 				break;
 		}
@@ -6171,6 +6319,7 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 		struct drm_framebuffer *fb = new_state->fb;
 		struct nv_rs_drm_fb *nv_fb = to_nv_fb(fb);
 		const struct nv_rs_gem_object *gem = nv_fb->nv_gem;
+		bool kepler = nv_dev->caps.disp_class == 0x9170U;
 		u32 w = fb->width;
 
 		if (new_state->crtc_w > 256 || new_state->crtc_h > 256)
@@ -6183,7 +6332,10 @@ static int nv_rs_plane_atomic_check(struct drm_plane *plane,
 			 * SD-4866c). R580 nvEvoGetHeadSetControlCursorValueC3 requires a square
 			 * pitch-linear image, 256-byte rows even for 32x32, and a valid storage
 			 * pitch (nvkms-evo3.c:6511-6567, 6705-6709; nvkms-evo1.c:455-474). */
-			if (!gem || gem->kind != NV_RS_GEM_NVKMS || w != fb->height ||
+			if (!gem ||
+			    (gem->kind != NV_RS_GEM_NVKMS &&
+			     !(kepler && gem->kind == NV_RS_GEM_DMABUF)) ||
+			    w != fb->height ||
 			    fb->offsets[0] != 0U ||
 			    (w != 32 && w != 64 && w != 128 && w != 256) ||
 			    new_state->crtc_w != w || new_state->crtc_h != w ||
@@ -6973,6 +7125,7 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 	if (kms && crtc_state && crtc_state->active) {
 		struct drm_plane_state *ps = crtc->primary ? crtc->primary->state : NULL;
 		struct drm_plane_state *cs = crtc->cursor ? crtc->cursor->state : NULL;
+		bool kepler = nv_dev->caps.disp_class == 0x9170U;
 		int pre_rc = 0;
 		u32 ci;
 
@@ -7033,10 +7186,19 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 					     ps->fb->modifier : NV_RS_DRM_MOD_INVALID;
 			commit.fb_offset = ps->fb->offsets[0];
 			if (nv_fb->nv_gem) {
-				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
-				    nv_fb->nv_gem->import_sgt &&
-				    nv_fb->nv_gem->import_sgt->nents == 1 &&
-				    nv_fb->nv_gem->import_sgt->sgl)
+				if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF && kepler) {
+					struct nv_rs_kms_memory *mem =
+						READ_ONCE(nv_fb->nv_gem->kms_mem);
+
+					if (!mem) {
+						pre_rc = -ENODEV;
+						goto retain_fail;
+					}
+					commit.primary_mem = mem;
+				} else if (nv_fb->nv_gem->kind == NV_RS_GEM_DMABUF &&
+					   nv_fb->nv_gem->import_sgt &&
+					   nv_fb->nv_gem->import_sgt->nents == 1 &&
+					   nv_fb->nv_gem->import_sgt->sgl)
 					commit.primary_dma_addr =
 						sg_dma_address(nv_fb->nv_gem->import_sgt->sgl);
 				else if (nv_fb->nv_gem->kind == NV_RS_GEM_NVKMS) {
@@ -7081,7 +7243,9 @@ static void nv_rs_crtc_atomic_flush_kms(struct drm_crtc *crtc,
 			commit.cursor_modifier = cur_fb->has_modifier ?
 						 cs->fb->modifier :
 						 DRM_FORMAT_MOD_INVALID;
-			if (cur_fb->nv_gem && cur_fb->nv_gem->kind == NV_RS_GEM_NVKMS)
+			if (cur_fb->nv_gem &&
+			    (cur_fb->nv_gem->kind == NV_RS_GEM_NVKMS ||
+			     (kepler && cur_fb->nv_gem->kind == NV_RS_GEM_DMABUF)))
 				commit.cursor_mem = READ_ONCE(cur_fb->nv_gem->kms_mem);
 		}
 		{
@@ -8348,7 +8512,10 @@ static int nv_rs_drm_cursor_vmap(struct nv_rs_drm_device *nv_dev,
 		return -EINVAL;
 	nv_fb = to_nv_fb(fb);
 	nv_gem = nv_fb->nv_gem;
-	if (!nv_gem || nv_gem->kind != NV_RS_GEM_NVKMS)
+	if (!nv_gem ||
+	    (nv_gem->kind != NV_RS_GEM_NVKMS &&
+	     !(nv_gem->kind == NV_RS_GEM_DMABUF &&
+	       nv_dev->caps.disp_class == 0x9170U)))
 		return -EINVAL;
 	kms = nv_rs_kms_enter(nv_dev, &idx);
 	mem = (kms && !nv_gem->kms_disowned) ?

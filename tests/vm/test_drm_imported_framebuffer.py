@@ -26,6 +26,7 @@ typedef uint8_t u8;
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) do { (x) = (v); } while (0)
 #define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 #define NV_RS_HAVE_DRM_FB_CREATE_FORMAT_INFO 1
 #define DRM_MODE_FB_MODIFIERS 2
@@ -67,12 +68,19 @@ struct nv_rs_kms_memory {
     u32 pitch_in_blocks;
     u8 is_vidmem;
     u8 no_scanout;
+    u64 size;
+    u64 bar1_phys;
+    u64 vram_offset;
 };
+struct mutex { int locked; };
+static void mutex_lock(struct mutex *m) { m->locked = 1; }
+static void mutex_unlock(struct mutex *m) { m->locked = 0; }
 #include "nv_rs_surface_valid.h"
 #define DRM_FORMAT_MOD_INVALID NV_RS_DRM_MOD_INVALID
 struct nv_rs_gem_object { struct drm_gem_object base; int kind; struct nv_rs_kms_memory *kms_mem; struct sg_table *import_sgt; bool kms_disowned; };
 struct nv_rs_drm_device {
     struct nv_rs_kms_device *kms_dev;
+    struct mutex gem_lock;
     u64 modifiers[8];
     struct {
         uint8_t display_present;
@@ -99,9 +107,34 @@ static int mock_prepare_scanout(struct nv_rs_kms_device *dev, struct nv_rs_kms_m
     mem->prepared = 1;
     return 0;
 }
+static struct nv_rs_kms_memory mock_staging_mem;
+static int mock_alloc_calls;
+static int mock_free_calls;
+static int mock_alloc_fail;
+static struct nv_rs_kms_memory *mock_alloc_memory(struct nv_rs_kms_device *dev, u64 size,
+                                                   u8 block_linear, u8 compressible, u32 flags) {
+    (void)dev; (void)block_linear; (void)compressible; (void)flags;
+    mock_alloc_calls++;
+    if (mock_alloc_fail)
+        return NULL;
+    memset(&mock_staging_mem, 0, sizeof(mock_staging_mem));
+    mock_staging_mem.is_vidmem = 1;
+    mock_staging_mem.size = size;
+    mock_staging_mem.bar1_phys = 0x1000;
+    mock_staging_mem.vram_offset = 0x100000;
+    return &mock_staging_mem;
+}
+static void mock_free_memory(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem) {
+    (void)dev; (void)mem;
+    mock_free_calls++;
+}
 static struct {
     int (*prepare_scanout)(struct nv_rs_kms_device *dev, struct nv_rs_kms_memory *mem);
-} nv_kms = { .prepare_scanout = mock_prepare_scanout };
+    struct nv_rs_kms_memory *(*alloc_memory)(struct nv_rs_kms_device *, u64, u8, u8, u32);
+    void (*free_memory)(struct nv_rs_kms_device *, struct nv_rs_kms_memory *);
+} nv_kms = { .prepare_scanout = mock_prepare_scanout,
+             .alloc_memory = mock_alloc_memory,
+             .free_memory = mock_free_memory };
 #define to_nv_drm_dev(dev) (&(dev)->nv)
 #include "drm_kms_srcu_test.h"
 #define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
@@ -157,6 +190,44 @@ static void check(unsigned int planes, unsigned int segments, u64 first_len, u64
         free(fb);
     }
     assert(!native.base.refs && !buf.base.refs);
+}
+static void check_kepler_dmabuf(unsigned int segments, int expect_fb_error, int primary_error) {
+    struct nv_rs_kms_device kms_dev = { 0 };
+    struct drm_device dev = {
+        .nv = {
+            .kms_dev = &kms_dev,
+            .modifiers = { 0, DRM_FORMAT_MOD_INVALID },
+            .caps = { 1, 0x917cU, 0x9170U, 0x06U, 2U, 1U },
+        },
+    };
+    struct drm_format_info format = { .num_planes = 1, .hsub = 1, .vsub = 1 };
+    struct scatterlist sgl[2] = { { .len = 8192 }, { .len = 8192 } };
+    struct sg_table sgt = { .nents = segments, .sgl = sgl };
+    struct nv_rs_gem_object buf = { .base.size = 8192, .kind = NV_RS_GEM_DMABUF, .import_sgt = &sgt };
+    struct drm_file file = { .objects = { &buf } };
+    struct drm_mode_fb_cmd2 cmd = { .width = 32, .height = 32, .handles = { 1 }, .pitches = { 256 } };
+    struct drm_framebuffer *fb;
+    struct drm_plane plane = { .type = DRM_PLANE_TYPE_PRIMARY, .dev = &dev };
+
+    mock_alloc_calls = 0;
+    mock_free_calls = 0;
+    mock_alloc_fail = (expect_fb_error == -ENOMEM);
+    fb = nv_rs_fb_create(&dev, &file, &format, &cmd);
+    mock_alloc_fail = 0;
+    if (expect_fb_error) {
+        assert(fb == ERR_PTR(expect_fb_error));
+        assert(!buf.base.refs);
+        assert(mock_alloc_calls == 1);
+        return;
+    }
+    assert((intptr_t)fb > 0);
+    assert(mock_alloc_calls == 1);
+    assert(buf.kms_mem == &mock_staging_mem);
+    nv_rs_drm_atomic_state_t state = { .plane = { .crtc = &state.crtc, .fb = fb, .crtc_w = 32, .crtc_h = 32 } };
+    assert(nv_rs_plane_atomic_check(&plane, &state) == primary_error);
+    drm_gem_object_put(fb->obj[0]);
+    free(fb);
+    assert(!buf.base.refs);
 }
 static void check_window(int kind, unsigned int segments, uint8_t display_present, u32 window_class,
                          int primary_error, int cursor_error) {
@@ -316,6 +387,10 @@ int main(void) {
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0xc97e, 0, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 1, 1, 0xca7e, 0, -EINVAL);
     check_window(NV_RS_GEM_DMABUF, 2, 1, 0xc97e, -EINVAL, -EINVAL);
+    /* Kepler B1 stages any imported DMA-BUF plane in private VRAM (SD-1951j). */
+    check_kepler_dmabuf(1, 0, 0);
+    check_kepler_dmabuf(2, 0, 0);
+    check_kepler_dmabuf(1, -ENOMEM, 0);
     /* Explicit BL modifier on unscannable multi-segment dma-buf still registers
      * cleanly even with non-64B pitch or misaligned offset, and fails on atomic check. */
     check_unscannable_bl_dmabuf(64U, 32U, 260U, 0U);
@@ -417,6 +492,7 @@ class ImportedFramebufferTest(unittest.TestCase):
         callbacks = [extract_block(source, "struct nv_rs_drm_fb {", "\n};"),
                      extract_block(source, "static bool nv_rs_has_window(", "\n}"),
                      extract_block(source, "static bool nv_rs_import_scannable(", "\n}"),
+                     extract_block(source, "static int nv_rs_gem_kepler_import_prepare(", "\n}"),
                      extract_block(source, "static int nv_rs_fb_validate_gem_kms(", "\n}"),
                      extract_block(source, "static int nv_rs_drm_resolve_fb_layout(", "\n}"),
                      extract_block(source, "static struct drm_framebuffer *nv_rs_fb_create(", "\n}"),
@@ -438,6 +514,7 @@ PLANE_SIZE_MOCK = r'''
 typedef uint32_t u32;
 typedef uint64_t u64;
 #define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define WRITE_ONCE(x, v) do { (x) = (v); } while (0)
 #define INIT_LIST_HEAD(list) do { (list)->next = (list); (list)->prev = (list); } while (0)
 #define DRM_MODE_FB_MODIFIERS 2
 #define DRM_FORMAT_MOD_INVALID UINT64_MAX
@@ -549,6 +626,136 @@ class FramebufferPlaneSizeTest(unittest.TestCase):
                            input="\n".join([PLANE_SIZE_MOCK, plane_size, PLANE_SIZE_CASES]),
                            text=True, check=True)
             subprocess.run([probe], cwd=directory, check=True)
+
+
+IMPORT_SYNC_MOCK = r'''
+#include <assert.h>
+#include <errno.h>
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+typedef uint8_t u8;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __iomem
+#define READ_ONCE(x) (*(const volatile __typeof__(x) *)&(x))
+#define min_t(type, a, b) ((type)(a) < (type)(b) ? (type)(a) : (type)(b))
+#define for_each_sgtable_sg(sgt, sg, i) \
+    for ((sg) = (sgt)->sgl, (i) = 0; (i) < (sgt)->nents; (i)++, (sg)++)
+#define NV_RS_GEM_DMABUF 1
+#define DMA_FROM_DEVICE 2
+struct page { int unused; };
+struct dma_buf { int unused; };
+struct scaffold { struct page *page; void *virt; unsigned int length; };
+struct scatterlist { struct page *page; void *virt; unsigned int length; };
+struct sg_table { unsigned int nents; struct scatterlist *sgl; };
+struct mutex { int locked; };
+static void mutex_lock(struct mutex *m) { assert(!m->locked); m->locked = 1; }
+static void mutex_unlock(struct mutex *m) { assert(m->locked); m->locked = 0; }
+struct nv_rs_kms_memory {
+    u8 is_vidmem, no_scanout, bar1_revoked, bar1_suspended;
+    u64 size, bar1_phys;
+    struct mutex bar1_lock;
+};
+struct nv_rs_drm_device { struct { u32 disp_class; } caps; };
+struct nv_rs_gem_object {
+    struct drm_gem_object { u64 size; } base;
+    struct nv_rs_drm_device *nv_dev;
+    int kind;
+    struct nv_rs_kms_memory *kms_mem;
+    struct sg_table *import_sgt;
+    struct dma_buf *import_dmabuf;
+    void __iomem *bar1_wc;
+};
+static u8 bar1_bytes[8192];
+static int ioremap_calls, begin_calls, end_calls, page_checks;
+static void *ioremap_wc(u64 phys, u64 size) {
+    assert(phys == 0x2000 && size == 8192);
+    ioremap_calls++;
+    return bar1_bytes;
+}
+static int dma_buf_begin_cpu_access(struct dma_buf *dmabuf, int dir) {
+    assert(dmabuf && dir == DMA_FROM_DEVICE);
+    begin_calls++;
+    return 0;
+}
+static void dma_buf_end_cpu_access(struct dma_buf *dmabuf, int dir) {
+    assert(dmabuf && dir == DMA_FROM_DEVICE);
+    end_calls++;
+}
+static struct page *sg_page(struct scatterlist *sg) {
+    page_checks++;
+    return sg->page;
+}
+static void *sg_virt(struct scatterlist *sg) { return sg->virt; }
+static void memcpy_toio(void *dst, const void *src, size_t len) {
+    memcpy(dst, src, len);
+}
+static void mb(void) {}
+#define to_nv_gem(obj) ((struct nv_rs_gem_object *)(obj))
+'''
+IMPORT_SYNC_CASES = r'''
+int main(void) {
+    struct nv_rs_drm_device nv_dev = { .caps = { .disp_class = 0x9170U } };
+    struct nv_rs_kms_memory mem = {
+        .is_vidmem = 1, .size = 8192, .bar1_phys = 0x2000,
+        .bar1_lock = { .locked = 0 },
+    };
+    struct dma_buf dmabuf = { 0 };
+    u8 src_a[4096], src_b[4096];
+    for (int i = 0; i < 4096; i++) {
+        src_a[i] = (u8)(i * 3);
+        src_b[i] = (u8)(i * 7 + 1);
+    }
+    struct page page_objs[2] = { {0}, {0} };
+    struct scatterlist sgl[2] = {
+        { .page = &page_objs[0], .virt = src_a, .length = 4096 },
+        { .page = &page_objs[1], .virt = src_b, .length = 4096 },
+    };
+    struct sg_table sgt = { .nents = 2, .sgl = sgl };
+    struct nv_rs_gem_object gem = {
+        .base = { .size = 8192 },
+        .nv_dev = &nv_dev,
+        .kind = NV_RS_GEM_DMABUF,
+        .kms_mem = &mem,
+        .import_sgt = &sgt,
+        .import_dmabuf = &dmabuf,
+    };
+
+    assert(nv_rs_gem_kepler_import_sync_bar1(&gem) == 0);
+    assert(begin_calls == 1 && end_calls == 1 && ioremap_calls == 1);
+    assert(mem.bar1_lock.locked == 0);
+    assert(!memcmp(bar1_bytes, src_a, 4096) && !memcmp(bar1_bytes + 4096, src_b, 4096));
+    assert(gem.bar1_wc == bar1_bytes);
+
+    /* The cached BAR1 mapping is reused; a short sg_table fails after begin access. */
+    sgt.nents = 1;
+    assert(nv_rs_gem_kepler_import_sync_bar1(&gem) == -EINVAL);
+    assert(begin_calls == 2 && end_calls == 2 && ioremap_calls == 1);
+    assert(mem.bar1_lock.locked == 0);
+
+    /* A segment without a CPU page reports EOPNOTSUPP. */
+    sgl[0].page = NULL;
+    assert(nv_rs_gem_kepler_import_sync_bar1(&gem) == -EOPNOTSUPP);
+    assert(begin_calls == 3 && end_calls == 3 && mem.bar1_lock.locked == 0);
+    return 0;
+}
+'''
+
+
+class KeplerImportSyncTest(unittest.TestCase):
+    def test_bar1_staging_copy_and_error_paths(self):
+        source = DRIVER.read_text()
+        funcs = [extract_block(source, "static int nv_rs_gem_kepler_bar1_lock(", "\n}"),
+                 extract_block(source, "static int nv_rs_gem_kepler_import_sync_bar1(", "\n}")]
+        with tempfile.TemporaryDirectory() as directory:
+            probe = Path(directory) / "probe"
+            subprocess.run([*cc_cmd(), "-std=gnu11", "-Wall", "-Werror",
+                            "-x", "c", "-", "-o", str(probe)],
+                           input="\n".join([IMPORT_SYNC_MOCK, *funcs, IMPORT_SYNC_CASES]),
+                           text=True, check=True)
+            run_probe(probe, "kepler_import_sync", cwd=directory)
 
 
 if __name__ == "__main__":

@@ -73,13 +73,20 @@ static struct nv_rs_kms_device *nv_rs_kms_enter(struct nv_rs_drm_device *nv_dev,
     return nv_dev->kms_dev;
 }
 static void nv_rs_kms_exit(int idx) { assert(idx == 7); sections--; }
-static bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id) { (void)gpu_id; return false; }
+static bool mock_shadow_supported;
+static bool nv_rs_modeset_kepler_shadow_supported(u32 gpu_id) {
+    (void)gpu_id;
+    return mock_shadow_supported;
+}
 static struct sg_table table;
 static struct sg_table *nv_rs_gem_kepler_shadow_sg_table(struct drm_gem_object *obj,
                                                          struct nv_rs_gem_object *nv_gem,
                                                          struct nv_rs_kms_memory *mem) {
     (void)obj; (void)nv_gem; (void)mem;
-    return ERR_PTR(-EOPNOTSUPP);
+    if (!mock_shadow_supported)
+        return ERR_PTR(-EOPNOTSUPP);
+    table = (struct sg_table) { NULL, 2U };
+    return &table;
 }
 static struct sg_table *drm_prime_pages_to_sg(struct drm_device *dev, struct page **pages, unsigned int count) {
     assert(dev && pages && count);
@@ -143,6 +150,18 @@ int main(void) {
     check(&vidmem, -EOPNOTSUPP, -EOPNOTSUPP, -EOPNOTSUPP);
     check(&user, 0, 0, -EINVAL);
     check(&dmabuf, -EINVAL, -EINVAL, -EINVAL);
+
+    /* Synthetic Kepler shadow VRAM exports the sparse shadow pages through the
+     * generic pin/get_sg_table path (SD-1951i), even before removal. */
+    mock_shadow_supported = true;
+    assert(nv_rs_gem_pin(&vidmem.base) == 0);
+    {
+        struct sg_table *shadow_sgt = nv_rs_gem_get_sg_table(&vidmem.base);
+        assert(shadow_sgt == &table && table.pages == NULL && table.count == 2U);
+    }
+    assert(nv_rs_gem_vmap(&vidmem.base, &map) == -EOPNOTSUPP);
+    assert(!sections && !vidmem.nv_dev->gem_lock.held);
+    mock_shadow_supported = false;
 
     /* The removal has cleared the device: before its walk reaches an object, the object still holds its memory. */
     nv.kms_dev = NULL;
